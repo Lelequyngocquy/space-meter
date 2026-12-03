@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/spacemeter-core",
-    "crates/spacemeter-cli",
-    "crates/spacemeter-service",
-    "crates/spacemeter-tray",
-    "crates/spacemeter-ui",
+    "spacemeter-core",
+    "spacemeter-cli",
+    "spacemeter-service",
+    "spacemeter-tray",
+    "spacemeter-ui",
 ]
 
 [workspace.package]
