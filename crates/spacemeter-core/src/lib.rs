@@ -20,4 +20,4 @@ pub use ntfs::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, Backg
 pub use path_filter::{default_data_dir, normalize_windows_path, PathExcluder};
 pub use retention::{apply_retention, RetentionPolicy, RetentionReport};
 pub use root_cause::{default_rules_path, RootCauseCategory, RootCauseMatcher, RootCauseRule};
-pub use storage::{normalize_drive_letter, AggregatedFolderDelta, IgnoreRule, IntervalReport, Storage, SyncCommitBatch};
+pub use storage::{normalize_drive_letter, AggregatedFolderDelta, IgnoreRule, IntervalReport, Storage, SyncCommitBatch, TimelineBucket};

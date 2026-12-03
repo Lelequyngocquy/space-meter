@@ -136,6 +136,17 @@ pub struct IntervalReport {
     pub has_estimated: bool,
 }
 
+/// Aggregated timeline bar slot representing growth, freed space, and sync anomalies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimelineBucket {
+    pub start_ts: i64,
+    pub end_ts: i64,
+    pub growth_bytes: i64,
+    pub freed_bytes: i64,
+    pub has_resync_gap: bool,
+    pub has_estimated: bool,
+}
+
 /// Stored alert mute or ignore rule (permanent or temporary snooze).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoreRule {
@@ -489,6 +500,48 @@ impl Storage {
         )?;
         let resync_gaps = gap_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| r.get(0))?.collect::<std::result::Result<Vec<i64>, _>>()?;
         Ok(IntervalReport { volume_id, range, top_folders, top_files, tracked_delta_bytes, hidden_delta_bytes, resync_gaps, has_estimated })
+    }
+
+    /// Queries bucketed positive/negative delta surges and resync gaps for Timeline Scrubber rendering.
+    pub fn query_timeline(&self, volume_id: VolumeId, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>> {
+        let slots = bucket_count.clamp(1, 240);
+        let span = (range.end_ts - range.start_ts).max(1);
+        let step = ((span + slots as i64 - 1) / slots as i64).max(1);
+        let mut buckets: Vec<TimelineBucket> = (0..slots)
+            .map(|i| {
+                let start = range.start_ts + (i as i64) * step;
+                let end = (start + step).min(range.end_ts);
+                TimelineBucket { start_ts: start, end_ts: end, growth_bytes: 0, freed_bytes: 0, has_resync_gap: false, has_estimated: false }
+            })
+            .collect();
+        let mut delta_stmt = self.conn.prepare_cached(
+            "SELECT bucket_ts, delta_bytes, is_estimated FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3",
+        )?;
+        let delta_rows = delta_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+        })?;
+        for row in delta_rows {
+            let (ts, delta, est) = row?;
+            let idx = (((ts - range.start_ts).max(0) / step) as usize).min(slots - 1);
+            if delta > 0 {
+                buckets[idx].growth_bytes = buckets[idx].growth_bytes.saturating_add(delta);
+            } else if delta < 0 {
+                buckets[idx].freed_bytes = buckets[idx].freed_bytes.saturating_add(delta.saturating_abs());
+            }
+            if est != 0 {
+                buckets[idx].has_estimated = true;
+            }
+        }
+        let mut gap_stmt = self.conn.prepare_cached(
+            "SELECT ts FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3 AND sync_kind = 'resync_gap'",
+        )?;
+        let gap_rows = gap_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| r.get::<_, i64>(0))?;
+        for row in gap_rows {
+            let ts = row?;
+            let idx = (((ts - range.start_ts).max(0) / step) as usize).min(slots - 1);
+            buckets[idx].has_resync_gap = true;
+        }
+        Ok(buckets)
     }
 
     /// Looks up a tracked volume by drive letter (case-insensitive, e.g. "C:").

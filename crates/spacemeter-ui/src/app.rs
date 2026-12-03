@@ -1,16 +1,20 @@
-use crate::format::{format_bytes, format_relative_ts, used_ratio};
+use crate::format::{format_bytes, format_relative_ts, format_signed_bytes, used_ratio};
 use crate::i18n::{strings, toggle_language};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
 use crate::theme::{
-    nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER, FREED_SIGNAL,
-    GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
+    delta_color, nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER,
+    FREED_SIGNAL, GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
 };
+use crate::timeline::{view_estimated_banner, view_timeline_panel, TimelinePanelProps, TimelinePreset};
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
-use spacemeter_core::{normalize_drive_letter, AppConfig, AppLanguage, IgnoreRule};
+use spacemeter_core::{
+    normalize_drive_letter, AppConfig, AppLanguage, ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, SyncSummary,
+    TimelineBucket,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Startup parameters passed via CLI flags (including launches from `spacemeter-tray` and Toast buttons).
@@ -41,8 +45,16 @@ pub enum ActiveView {
 pub enum Message {
     RefreshNow,
     SnapshotLoaded(Result<ServiceSnapshot, IpcError>),
+    IntervalLoaded(Result<IntervalReport, IpcError>),
+    TimelineLoaded(Result<Vec<TimelineBucket>, IpcError>),
     SwitchView(ActiveView),
     SelectDrive(String),
+    SelectPreset(TimelinePreset),
+    TimelineRangeSelected(QueryRange),
+    TriggerLiveScan,
+    LiveScanDone(Result<SyncSummary, IpcError>),
+    TriggerConfirm(Option<String>),
+    ConfirmDone(Result<ConfirmSummary, IpcError>),
     ToggleLanguage,
     LanguagePersisted(Result<(), IpcError>),
 }
@@ -58,6 +70,13 @@ pub struct SpaceMeterApp {
     pub ignore_rules: Vec<IgnoreRule>,
     pub selected_drive: Option<String>,
     pub focus_path: Option<String>,
+    pub timeline_preset: TimelinePreset,
+    pub overview_range: QueryRange,
+    pub selected_range: QueryRange,
+    pub timeline_buckets: Vec<TimelineBucket>,
+    pub interval_report: Option<IntervalReport>,
+    pub is_syncing: bool,
+    pub is_confirming: bool,
     pub now_ts: i64,
     pub status_notice: Option<String>,
 }
@@ -68,6 +87,8 @@ impl SpaceMeterApp {
         let client = NamedPipeClient::new(options.pipe_name);
         let active_view = if options.open_settings { ActiveView::Settings } else { ActiveView::RootCause };
         let selected_drive = options.focus_drive.map(|d| normalize_drive_letter(&d));
+        let now_ts = unix_now();
+        let preset = TimelinePreset::Last1h;
         let app = Self {
             client: client.clone(),
             language: AppLanguage::Vi,
@@ -78,7 +99,14 @@ impl SpaceMeterApp {
             ignore_rules: Vec::new(),
             selected_drive,
             focus_path: options.focus_path,
-            now_ts: unix_now(),
+            timeline_preset: preset,
+            overview_range: preset.overview_range(now_ts),
+            selected_range: preset.selection_range(now_ts),
+            timeline_buckets: Vec::new(),
+            interval_report: None,
+            is_syncing: false,
+            is_confirming: false,
+            now_ts,
             status_notice: None,
         };
         let task = fetch_snapshot_task(client);
@@ -110,6 +138,10 @@ impl SpaceMeterApp {
                 if self.selected_drive.is_none() || !snap.status.volumes.iter().any(|v| Some(&v.drive_letter) == self.selected_drive.as_ref()) {
                     self.selected_drive = snap.status.volumes.first().map(|v| v.drive_letter.clone());
                 }
+                if self.timeline_preset != TimelinePreset::Custom {
+                    self.overview_range = self.timeline_preset.overview_range(self.now_ts);
+                    self.selected_range = self.timeline_preset.selection_range(self.now_ts);
+                }
                 self.status = Some(snap.status);
                 self.config = snap.config;
                 self.ignore_rules = snap.ignore_rules;
@@ -119,6 +151,26 @@ impl SpaceMeterApp {
                 self.status_notice = Some(err.to_string());
             }
         }
+    }
+
+    /// Returns whether the currently selected drive or interval contains unconfirmed `~Est` data.
+    pub fn has_unconfirmed_estimates(&self) -> bool {
+        if self.interval_report.as_ref().is_some_and(|r| r.has_estimated) {
+            return true;
+        }
+        let Some(drive) = &self.selected_drive else { return false; };
+        self.status
+            .as_ref()
+            .and_then(|st| st.volumes.iter().find(|v| &v.drive_letter == drive))
+            .is_some_and(|v| v.estimated_entries > 0)
+    }
+
+    fn reload_active_drive_data(&self) -> Task<Message> {
+        let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+        Task::batch([
+            fetch_interval_task(self.client.clone(), drive.clone(), self.selected_range),
+            fetch_timeline_task(self.client.clone(), drive, self.overview_range),
+        ])
     }
 
     /// Handles UI events and async IPC completions.
@@ -132,6 +184,24 @@ impl SpaceMeterApp {
             }
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
+                if self.connection == ConnectionState::Connected {
+                    self.reload_active_drive_data()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::IntervalLoaded(res) => {
+                match res {
+                    Ok(report) => self.interval_report = Some(report),
+                    Err(err) => self.status_notice = Some(err.to_string()),
+                }
+                Task::none()
+            }
+            Message::TimelineLoaded(res) => {
+                match res {
+                    Ok(buckets) => self.timeline_buckets = buckets,
+                    Err(err) => self.status_notice = Some(err.to_string()),
+                }
                 Task::none()
             }
             Message::SwitchView(view) => {
@@ -140,7 +210,46 @@ impl SpaceMeterApp {
             }
             Message::SelectDrive(drive) => {
                 self.selected_drive = Some(normalize_drive_letter(&drive));
-                Task::none()
+                self.reload_active_drive_data()
+            }
+            Message::SelectPreset(preset) => {
+                self.now_ts = unix_now();
+                self.timeline_preset = preset;
+                self.overview_range = preset.overview_range(self.now_ts);
+                self.selected_range = preset.selection_range(self.now_ts);
+                self.reload_active_drive_data()
+            }
+            Message::TimelineRangeSelected(range) => {
+                self.timeline_preset = TimelinePreset::Custom;
+                self.selected_range = range;
+                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+                fetch_interval_task(self.client.clone(), drive, range)
+            }
+            Message::TriggerLiveScan => {
+                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+                self.is_syncing = true;
+                let client = self.client.clone();
+                Task::perform(spawn_blocking(move || client.trigger_sync(&drive, false)), Message::LiveScanDone)
+            }
+            Message::LiveScanDone(res) => {
+                self.is_syncing = false;
+                if let Err(err) = res {
+                    self.status_notice = Some(err.to_string());
+                }
+                fetch_snapshot_task(self.client.clone())
+            }
+            Message::TriggerConfirm(path) => {
+                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+                self.is_confirming = true;
+                let client = self.client.clone();
+                Task::perform(spawn_blocking(move || client.trigger_confirm(&drive, path)), Message::ConfirmDone)
+            }
+            Message::ConfirmDone(res) => {
+                self.is_confirming = false;
+                if let Err(err) = res {
+                    self.status_notice = Some(err.to_string());
+                }
+                fetch_snapshot_task(self.client.clone())
             }
             Message::ToggleLanguage => {
                 self.language = toggle_language(self.language);
@@ -201,9 +310,14 @@ impl SpaceMeterApp {
             AppLanguage::Vi => "VI / EN",
             AppLanguage::En => "EN / VI",
         };
+        let scan_label = if self.is_syncing { s.btn_scanning } else { s.btn_scan_now };
+        let mut scan_btn = button(text(scan_label).size(13)).padding([7, 14]).style(primary_button);
+        if !self.is_syncing && self.connection == ConnectionState::Connected {
+            scan_btn = scan_btn.on_press(Message::TriggerLiveScan);
+        }
         let controls = row![
             button(text(lang_code).size(12).font(Font::MONOSPACE)).padding([7, 10]).style(nav_button(false)).on_press(Message::ToggleLanguage),
-            button(text(s.btn_retry).size(13)).padding([7, 12]).style(primary_button).on_press(Message::RefreshNow),
+            scan_btn,
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -235,6 +349,27 @@ impl SpaceMeterApp {
             let active = self.selected_drive.as_deref() == Some(vol.drive_letter.as_str());
             drive_row = drive_row.push(self.view_drive_pill(vol, active, s));
         }
+        let mut workspace = column![drive_row].spacing(12).width(Length::Fill);
+        if self.active_view != ActiveView::Settings {
+            let (has_gap, tracked, hidden) = self
+                .interval_report
+                .as_ref()
+                .map(|r| (!r.resync_gaps.is_empty(), r.tracked_delta_bytes, r.hidden_delta_bytes))
+                .unwrap_or((false, 0, 0));
+            workspace = workspace.push(view_timeline_panel(TimelinePanelProps {
+                buckets: &self.timeline_buckets,
+                overview: self.overview_range,
+                selected: self.selected_range,
+                active_preset: self.timeline_preset,
+                has_resync_gap: has_gap,
+                tracked_delta: tracked,
+                hidden_delta: hidden,
+                lang: self.language,
+            }));
+            if self.has_unconfirmed_estimates() {
+                workspace = workspace.push(view_estimated_banner(self.is_confirming, self.language));
+            }
+        }
         let metrics = row![
             text(format!("{}: {}", s.label_service_ram, format_bytes(status.working_set_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
             text(format!("{}: {}", s.label_db_size, format_bytes(status.db_size_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
@@ -245,18 +380,28 @@ impl SpaceMeterApp {
             ActiveView::Inspector => s.nav_inspector,
             ActiveView::Settings => s.nav_settings,
         };
-        let placeholder_card = container(
-            column![
-                text(active_label).size(18).color(INK_PRIMARY),
-                text(s.label_no_changes).size(13).color(INK_MUTED),
-                metrics,
-            ]
-            .spacing(10),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(panel_style);
-        scrollable(column![drive_row, placeholder_card].spacing(14).width(Length::Fill)).height(Length::Fill).into()
+        let mut preview_col = column![text(active_label).size(18).color(INK_PRIMARY)].spacing(8);
+        if let Some(report) = &self.interval_report {
+            if report.top_folders.is_empty() {
+                preview_col = preview_col.push(text(s.label_no_changes).size(13).color(INK_MUTED));
+            } else {
+                for folder in report.top_folders.iter().take(12) {
+                    preview_col = preview_col.push(
+                        row![
+                            text(&folder.path_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY),
+                            space::horizontal(),
+                            text(format_signed_bytes(folder.delta_bytes)).size(12).font(Font::MONOSPACE).color(delta_color(folder.delta_bytes)),
+                        ]
+                        .spacing(8),
+                    );
+                }
+            }
+        } else {
+            preview_col = preview_col.push(text(s.label_no_changes).size(13).color(INK_MUTED));
+        }
+        preview_col = preview_col.push(metrics);
+        workspace = workspace.push(container(preview_col).padding(16).width(Length::Fill).style(panel_style));
+        scrollable(workspace).height(Length::Fill).into()
     }
 
     fn view_drive_pill<'a>(&'a self, vol: &'a VolumeStatusDto, active: bool, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
@@ -283,6 +428,14 @@ impl SpaceMeterApp {
 
 fn fetch_snapshot_task(client: NamedPipeClient) -> Task<Message> {
     Task::perform(spawn_blocking(move || client.fetch_snapshot()), Message::SnapshotLoaded)
+}
+
+fn fetch_interval_task(client: NamedPipeClient, drive: String, range: QueryRange) -> Task<Message> {
+    Task::perform(spawn_blocking(move || client.query_interval(&drive, range, 500, 100)), Message::IntervalLoaded)
+}
+
+fn fetch_timeline_task(client: NamedPipeClient, drive: String, range: QueryRange) -> Task<Message> {
+    Task::perform(spawn_blocking(move || client.query_timeline(&drive, range, 72)), Message::TimelineLoaded)
 }
 
 fn unix_now() -> i64 {

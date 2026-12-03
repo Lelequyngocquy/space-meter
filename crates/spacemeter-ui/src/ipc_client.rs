@@ -1,5 +1,5 @@
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse, ServiceStatusDto, DEFAULT_PIPE_NAME};
-use spacemeter_core::{AppConfig, ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, SyncSummary, UserSettings};
+use spacemeter_core::{AppConfig, ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, SyncSummary, TimelineBucket, UserSettings};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,7 @@ pub struct ServiceSnapshot {
 pub trait ServiceClient: Send + Sync {
     fn fetch_snapshot(&self) -> Result<ServiceSnapshot, IpcError>;
     fn query_interval(&self, drive: &str, range: QueryRange, folder_limit: usize, file_limit: usize) -> Result<IntervalReport, IpcError>;
+    fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>, IpcError>;
     fn trigger_sync(&self, drive: &str, exact: bool) -> Result<SyncSummary, IpcError>;
     fn trigger_confirm(&self, drive: &str, path: Option<String>) -> Result<ConfirmSummary, IpcError>;
     fn update_user_config(&self, settings: UserSettings) -> Result<(), IpcError>;
@@ -106,6 +107,14 @@ impl ServiceClient for NamedPipeClient {
         match self.call(&req)? {
             IpcResponse::Interval(report) => Ok(report),
             other => Err(IpcError::Protocol(format!("unexpected interval response: {other:?}"))),
+        }
+    }
+
+    fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>, IpcError> {
+        let req = IpcRequest::QueryTimeline { drive: drive.to_string(), range, bucket_count };
+        match self.call(&req)? {
+            IpcResponse::Timeline(buckets) => Ok(buckets),
+            other => Err(IpcError::Protocol(format!("unexpected timeline response: {other:?}"))),
         }
     }
 

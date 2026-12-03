@@ -4,7 +4,7 @@ use crate::engine::{ConfirmSummary, SyncSummary};
 use crate::error::{CoreError, Result};
 use crate::model::QueryRange;
 use crate::ntfs::volume::{to_wide_null, OwnedHandle};
-use crate::storage::{IgnoreRule, IntervalReport};
+use crate::storage::{IgnoreRule, IntervalReport, TimelineBucket};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::thread;
 use std::time::Duration;
@@ -50,6 +50,7 @@ pub enum IpcRequest {
     Ping,
     GetStatus,
     QueryInterval { drive: String, range: QueryRange, folder_limit: usize, file_limit: usize },
+    QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
     TriggerSync { drive: String, exact: bool },
     TriggerConfirm { drive: String, path: Option<String> },
     SetPaused { paused: bool },
@@ -75,6 +76,7 @@ pub enum IpcResponse {
     Pong { version: String },
     Status(ServiceStatusDto),
     Interval(IntervalReport),
+    Timeline(Vec<TimelineBucket>),
     SyncDone(SyncSummary),
     ConfirmDone(ConfirmSummary),
     IgnoreRules(Vec<IgnoreRule>),
