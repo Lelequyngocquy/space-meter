@@ -45,12 +45,12 @@ pub struct ServiceStatusDto {
 }
 
 /// IPC request envelope sent from CLI, Tray, or UI clients to `spacemeter-service`.
+/// Wire rule: always append new variants at the end to preserve postcard discriminant compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
     QueryInterval { drive: String, range: QueryRange, folder_limit: usize, file_limit: usize },
-    QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
     TriggerSync { drive: String, exact: bool },
     TriggerConfirm { drive: String, path: Option<String> },
     SetPaused { paused: bool },
@@ -61,6 +61,7 @@ pub enum IpcRequest {
     UpdateUserConfig { settings: UserSettings },
     UpdateSystemConfig { settings: SystemSettings },
     PollAlerts { since_id: i64 },
+    QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
 }
 
 impl IpcRequest {
@@ -71,12 +72,12 @@ impl IpcRequest {
 }
 
 /// IPC response envelope returned by `spacemeter-service`.
+/// Wire rule: always append new variants at the end to preserve postcard discriminant compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcResponse {
     Pong { version: String },
     Status(ServiceStatusDto),
     Interval(IntervalReport),
-    Timeline(Vec<TimelineBucket>),
     SyncDone(SyncSummary),
     ConfirmDone(ConfirmSummary),
     IgnoreRules(Vec<IgnoreRule>),
@@ -85,6 +86,7 @@ pub enum IpcResponse {
     Ok,
     AccessDenied(String),
     Error(String),
+    Timeline(Vec<TimelineBucket>),
 }
 
 /// Encodes a serializable message into a 4-byte LE length-prefixed postcard frame.

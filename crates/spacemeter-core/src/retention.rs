@@ -75,6 +75,9 @@ pub fn apply_retention(storage: &mut Storage, now_ts: i64, policy: &RetentionPol
                 break;
             }
             cap_pruned_rows += deleted;
+            reclaim_free_pages(storage, false)?;
+        }
+        if cap_pruned_rows > 0 && storage.db_size_bytes()? > policy.max_db_bytes {
             reclaim_free_pages(storage, true)?;
         }
     }

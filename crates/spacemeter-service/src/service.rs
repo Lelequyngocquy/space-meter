@@ -35,7 +35,7 @@ pub fn run_service_dispatcher() -> Result<()> {
 pub fn install_service() -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
-        .map_err(|e| CoreError::Storage(format!("SCM open failed: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("SCM open failed (run PowerShell as Administrator): {e:?}")))?;
     let info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
@@ -56,7 +56,7 @@ pub fn install_service() -> Result<()> {
 /// Stops and removes `SpaceMeterService` cleanly from Windows SCM (requires Admin).
 pub fn uninstall_service() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|e| CoreError::Storage(format!("SCM open failed: {e}")))?;
+        .map_err(|e| CoreError::Storage(format!("SCM open failed (run PowerShell as Administrator): {e:?}")))?;
     let svc = manager
         .open_service(SERVICE_NAME, ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS)
         .map_err(|e| CoreError::Storage(format!("service open failed: {e}")))?;
@@ -77,16 +77,16 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
     let storage = Storage::open(&db_path)?;
     let scheduler = MultiVolumeScheduler::new(NtfsBackend::new(), WindowsIdleDetector, storage, config, PathExcluder::with_default_data_dir(), matcher, drives);
     let runtime = Arc::new(ServiceRuntime::new(scheduler, config_path));
-    {
-        let mut sched = runtime.scheduler.lock().unwrap();
-        let _ = sched.ensure_baselines(unix_now());
-    }
     let server = Arc::new(PipeServer::new(pipe_name, stop_flag.clone()));
     let pipe_server_ref = server.clone();
     let runtime_pipe = runtime.clone();
     let pipe_thread = thread::spawn(move || {
         let _ = pipe_server_ref.serve(runtime_pipe);
     });
+    {
+        let mut sched = runtime.scheduler.lock().unwrap();
+        let _ = sched.ensure_baselines(unix_now());
+    }
     let watchdog_secs = runtime.scheduler.lock().unwrap().config().system.watchdog_interval_secs.max(5);
     let mut elapsed_secs = 0u64;
     while !stop_flag.load(Ordering::SeqCst) {

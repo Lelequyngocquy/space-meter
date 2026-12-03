@@ -27,6 +27,9 @@ pub struct FixedNtfsVolume {
 /// RAII wrapper around a Win32 HANDLE that closes automatically on drop.
 pub struct OwnedHandle(pub HANDLE);
 
+// Safety: Win32 kernel HANDLEs are process-wide descriptors safe to move across threads.
+unsafe impl Send for OwnedHandle {}
+
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() && self.0 != INVALID_HANDLE_VALUE {

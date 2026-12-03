@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS volumes (
@@ -185,7 +185,7 @@ impl Storage {
         Ok(storage)
     }
 
-    /// Applies WAL, RAM cache cap, incremental vacuum, and schema v1 migrations.
+    /// Applies WAL, RAM cache cap, incremental vacuum, and schema v1/v2 migrations.
     fn configure_and_migrate(&mut self) -> Result<()> {
         let current_version: i32 = self.conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if current_version == 0 {
@@ -196,7 +196,16 @@ impl Storage {
         )?;
         if current_version < SCHEMA_VERSION {
             let tx = self.conn.transaction()?;
-            tx.execute_batch(SCHEMA_V1_SQL)?;
+            if current_version < 1 {
+                tx.execute_batch(SCHEMA_V1_SQL)?;
+            }
+            if current_version < 2 {
+                tx.execute_batch(
+                    "ALTER TABLE volumes ADD COLUMN file_count INTEGER NOT NULL DEFAULT 0; \
+                     ALTER TABLE volumes ADD COLUMN dir_count INTEGER NOT NULL DEFAULT 0; \
+                     ALTER TABLE volumes ADD COLUMN allocated_bytes INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -238,17 +247,29 @@ impl Storage {
         let existing_id: Option<VolumeId> = tx
             .query_row("SELECT volume_id FROM volumes WHERE drive_letter = ?1", params![drive_upper], |r| r.get(0))
             .optional()?;
+        let mut file_count = 0i64;
+        let mut dir_count = 0i64;
+        let mut total_clusters = 0u64;
+        for entry in entries {
+            if entry.is_dir {
+                dir_count += 1;
+            } else {
+                file_count += 1;
+            }
+            total_clusters = total_clusters.saturating_add(entry.allocated_clusters.0 as u64);
+        }
+        let allocated_bytes = total_clusters.saturating_mul(volume.cluster_size as u64) as i64;
         let volume_id = if let Some(id) = existing_id {
             tx.execute(
-                "UPDATE volumes SET volume_guid = ?1, journal_id = ?2, last_usn = ?3, cluster_size = ?4, enabled = ?5, last_sync_ts = ?6 WHERE volume_id = ?7",
-                params![volume.volume_guid, volume.journal_id as i64, volume.last_usn, volume.cluster_size as i64, i32::from(volume.enabled), volume.last_sync_ts, id],
+                "UPDATE volumes SET volume_guid = ?1, journal_id = ?2, last_usn = ?3, cluster_size = ?4, enabled = ?5, last_sync_ts = ?6, file_count = ?7, dir_count = ?8, allocated_bytes = ?9 WHERE volume_id = ?10",
+                params![volume.volume_guid, volume.journal_id as i64, volume.last_usn, volume.cluster_size as i64, i32::from(volume.enabled), volume.last_sync_ts, file_count, dir_count, allocated_bytes, id],
             )?;
             tx.execute("DELETE FROM frn_index WHERE volume_id = ?1", params![id])?;
             id
         } else {
             tx.execute(
-                "INSERT INTO volumes (drive_letter, volume_guid, journal_id, last_usn, cluster_size, enabled, last_sync_ts) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![drive_upper, volume.volume_guid, volume.journal_id as i64, volume.last_usn, volume.cluster_size as i64, i32::from(volume.enabled), volume.last_sync_ts],
+                "INSERT INTO volumes (drive_letter, volume_guid, journal_id, last_usn, cluster_size, enabled, last_sync_ts, file_count, dir_count, allocated_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![drive_upper, volume.volume_guid, volume.journal_id as i64, volume.last_usn, volume.cluster_size as i64, i32::from(volume.enabled), volume.last_sync_ts, file_count, dir_count, allocated_bytes],
             )?;
             tx.last_insert_rowid()
         };
@@ -281,8 +302,8 @@ impl Storage {
     pub fn commit_sync_batch(&mut self, batch: &SyncCommitBatch) -> Result<()> {
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
-            "UPDATE volumes SET journal_id = ?1, last_usn = ?2, last_sync_ts = ?3 WHERE volume_id = ?4",
-            params![batch.journal_id as i64, batch.new_last_usn, batch.sync_ts, batch.volume_id],
+            "UPDATE volumes SET journal_id = ?1, last_usn = ?2, last_sync_ts = ?3, allocated_bytes = MAX(0, allocated_bytes + ?4) WHERE volume_id = ?5",
+            params![batch.journal_id as i64, batch.new_last_usn, batch.sync_ts, batch.snapshot.tracked_delta_bytes, batch.volume_id],
         )?;
         if updated != 1 {
             return Err(CoreError::VolumeNotFound(format!("volume_id={}", batch.volume_id)));
@@ -612,7 +633,28 @@ impl Storage {
         Ok(map)
     }
 
-    /// Computes total indexed file count, directory count, and total allocated bytes.
+    /// Counts estimated FRN entries in O(1) using the partial `idx_frn_estimated` index.
+    pub fn count_estimated_frns(&self, volume_id: VolumeId) -> Result<u64> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM frn_index WHERE volume_id = ?1 AND is_estimated = 1",
+            params![volume_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Reads O(1) cached file/dir/allocated counters plus indexed estimated count (avoids full FRN scans).
+    pub fn fast_volume_stats(&self, volume_id: VolumeId) -> Result<(u64, u64, u64, u64)> {
+        let (files, dirs, alloc): (i64, i64, i64) = self.conn.query_row(
+            "SELECT file_count, dir_count, allocated_bytes FROM volumes WHERE volume_id = ?1",
+            params![volume_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let estimated = self.count_estimated_frns(volume_id)?;
+        Ok((files.max(0) as u64, dirs.max(0) as u64, alloc.max(0) as u64, estimated))
+    }
+
+    /// Computes exact indexed file count, directory count, and total allocated bytes via scan.
     pub fn volume_index_stats(&self, volume_id: VolumeId, cluster_size: u32) -> Result<(u64, u64, u64, u64)> {
         let (files, dirs, clusters, estimated): (i64, i64, i64, i64) = self.conn.query_row(
             "SELECT COALESCE(SUM(CASE WHEN is_dir = 0 THEN 1 ELSE 0 END), 0), \

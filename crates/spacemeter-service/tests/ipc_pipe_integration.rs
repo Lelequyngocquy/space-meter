@@ -91,6 +91,13 @@ fn named_pipe_allows_user_queries_sync_confirm_and_blocks_non_admin_system_confi
     assert!(matches!(upd_sys, IpcResponse::AccessDenied(_) | IpcResponse::Ok));
     let allowed_on_admin = runtime.handle_request(IpcRequest::UpdateSystemConfig { settings: SystemSettings::default() }, true);
     assert_eq!(allowed_on_admin, IpcResponse::Ok);
+    {
+        let _busy_guard = runtime.scheduler.lock().unwrap();
+        let busy_status = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetStatus).unwrap();
+        assert!(matches!(busy_status, IpcResponse::Status(s) if s.volumes.is_empty()));
+        let busy_cfg = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetConfig).unwrap();
+        assert!(matches!(busy_cfg, IpcResponse::Config(_)));
+    }
     server.signal_stop();
     handle.join().unwrap();
 }

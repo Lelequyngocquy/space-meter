@@ -152,7 +152,7 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
             }
             if self.config.user.idle_confirm_enabled && self.idle_detector.idle_seconds() >= self.config.user.idle_threshold_secs {
                 if let Some(vol) = self.storage.get_volume_by_drive(&drive)? {
-                    let (_, _, _, est_count) = self.storage.volume_index_stats(vol.volume_id, vol.cluster_size)?;
+                    let est_count = self.storage.count_estimated_frns(vol.volume_id)?;
                     if est_count > 0 {
                         let confirmed = {
                             let mut engine = SyncEngine::new(&self.backend, &mut self.storage, self.excluder.clone(), SyncConfig::default())

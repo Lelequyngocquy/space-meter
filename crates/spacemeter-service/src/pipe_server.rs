@@ -3,13 +3,14 @@ use crate::scheduler::MultiVolumeScheduler;
 use spacemeter_core::ipc::{read_frame_handle, write_frame_handle, IpcRequest, IpcResponse, ServiceStatusDto, VolumeStatusDto};
 use spacemeter_core::ntfs::volume::{to_wide_null, OwnedHandle};
 use spacemeter_core::{
-    current_process_memory_bytes, normalize_drive_letter, AlertEvent, CoreError, Result, VolumeBackend,
+    current_process_memory_bytes, normalize_drive_letter, AlertEvent, AppConfig, CoreError, Result, VolumeBackend,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, LocalFree, BOOL, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -33,13 +34,20 @@ const MAX_BUFFERED_ALERTS: usize = 128;
 pub struct ServiceRuntime<B: VolumeBackend, I: IdleDetector> {
     pub scheduler: Mutex<MultiVolumeScheduler<B, I>>,
     pub config_path: PathBuf,
+    cached_config: Mutex<AppConfig>,
     alerts: Mutex<VecDeque<AlertEvent>>,
 }
 
 impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
     /// Wraps a scheduler and its config file path for concurrent IPC + tick access.
     pub fn new(scheduler: MultiVolumeScheduler<B, I>, config_path: PathBuf) -> Self {
-        Self { scheduler: Mutex::new(scheduler), config_path, alerts: Mutex::new(VecDeque::new()) }
+        let initial_cfg = scheduler.config().clone();
+        Self {
+            scheduler: Mutex::new(scheduler),
+            config_path,
+            cached_config: Mutex::new(initial_cfg),
+            alerts: Mutex::new(VecDeque::new()),
+        }
     }
 
     /// Pushes newly fired alerts into the bounded in-memory ring buffer for Tray/UI polling.
@@ -72,12 +80,24 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
         match req {
             IpcRequest::Ping => Ok(IpcResponse::Pong { version: env!("CARGO_PKG_VERSION").to_string() }),
             IpcRequest::GetStatus => {
-                let sched = self.scheduler.lock().unwrap();
+                let (ws, peak) = current_process_memory_bytes();
+                let Ok(sched) = self.scheduler.try_lock() else {
+                    return Ok(IpcResponse::Status(ServiceStatusDto {
+                        paused: false,
+                        db_size_bytes: 0,
+                        working_set_bytes: ws,
+                        peak_ram_bytes: peak,
+                        volumes: Vec::new(),
+                    }));
+                };
                 let vols = sched.storage().list_volumes()?;
                 let mut dto_vols = Vec::with_capacity(vols.len());
                 for vol in vols {
-                    let (files, directories, allocated_bytes, estimated_entries) = sched.storage().volume_index_stats(vol.volume_id, vol.cluster_size)?;
+                    let (files, directories, cached_alloc, estimated_entries) = sched.storage().fast_volume_stats(vol.volume_id)?;
                     let snap = sched.storage().latest_snapshot(vol.volume_id)?;
+                    let total_bytes = snap.as_ref().map(|s| s.total_bytes).unwrap_or(0);
+                    let free_bytes = snap.as_ref().map(|s| s.free_bytes).unwrap_or(0);
+                    let allocated_bytes = if cached_alloc > 0 { cached_alloc } else { total_bytes.saturating_sub(free_bytes) };
                     dto_vols.push(VolumeStatusDto {
                         drive_letter: vol.drive_letter,
                         last_usn: vol.last_usn,
@@ -86,12 +106,11 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                         directories,
                         estimated_entries,
                         allocated_bytes,
-                        total_bytes: snap.as_ref().map(|s| s.total_bytes).unwrap_or(0),
-                        free_bytes: snap.as_ref().map(|s| s.free_bytes).unwrap_or(0),
+                        total_bytes,
+                        free_bytes,
                         last_hidden_delta_bytes: snap.as_ref().map(|s| s.hidden_delta_bytes).unwrap_or(0),
                     });
                 }
-                let (ws, peak) = current_process_memory_bytes();
                 Ok(IpcResponse::Status(ServiceStatusDto {
                     paused: sched.is_paused(),
                     db_size_bytes: sched.storage().db_size_bytes()?,
@@ -131,7 +150,9 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::ListIgnoreRules => {
-                let sched = self.scheduler.lock().unwrap();
+                let Ok(sched) = self.scheduler.try_lock() else {
+                    return Ok(IpcResponse::IgnoreRules(Vec::new()));
+                };
                 Ok(IpcResponse::IgnoreRules(sched.storage().list_active_ignore_rules(now)?))
             }
             IpcRequest::AddIgnoreRule { pattern, ttl_secs } => {
@@ -144,15 +165,13 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 let _ = sched.storage_mut().remove_ignore_rule(&pattern)?;
                 Ok(IpcResponse::Ok)
             }
-            IpcRequest::GetConfig => {
-                let sched = self.scheduler.lock().unwrap();
-                Ok(IpcResponse::Config(sched.config().clone()))
-            }
+            IpcRequest::GetConfig => Ok(IpcResponse::Config(self.cached_config.lock().unwrap().clone())),
             IpcRequest::UpdateUserConfig { settings } => {
                 let mut sched = self.scheduler.lock().unwrap();
                 let mut cfg = sched.config().clone();
                 cfg.user = settings;
                 cfg.save(&self.config_path)?;
+                *self.cached_config.lock().unwrap() = cfg.clone();
                 sched.set_config(cfg);
                 Ok(IpcResponse::Ok)
             }
@@ -161,6 +180,7 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 let mut cfg = sched.config().clone();
                 cfg.system = settings;
                 cfg.save(&self.config_path)?;
+                *self.cached_config.lock().unwrap() = cfg.clone();
                 sched.set_config(cfg);
                 Ok(IpcResponse::Ok)
             }
@@ -239,8 +259,8 @@ impl PipeServer {
         }
     }
 
-    /// Runs the pipe accept and request-handling loop until `stop_flag` is set.
-    pub fn serve<B: VolumeBackend, I: IdleDetector>(&self, runtime: Arc<ServiceRuntime<B, I>>) -> Result<()> {
+    /// Runs the multi-instance pipe accept loop with zero gap between client connections.
+    pub fn serve<B: VolumeBackend + 'static, I: IdleDetector + 'static>(&self, runtime: Arc<ServiceRuntime<B, I>>) -> Result<()> {
         let sd = build_pipe_security_descriptor()?;
         let pipe_w = to_wide_null(&self.pipe_name);
         let sa = SECURITY_ATTRIBUTES {
@@ -248,41 +268,51 @@ impl PipeServer {
             lpSecurityDescriptor: sd.0.0,
             bInheritHandle: BOOL(0),
         };
-        let handle = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(pipe_w.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                PIPE_UNLIMITED_INSTANCES,
-                65_536,
-                65_536,
-                0,
-                Some(&sa),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err(CoreError::Io(std::io::Error::last_os_error()));
-        }
-        let owned = OwnedHandle(handle);
+        let mut current = create_pipe_instance(&pipe_w, &sa)?;
         while !self.stop_flag.load(Ordering::SeqCst) {
-            let connected = match unsafe { ConnectNamedPipe(owned.0, None) } {
+            let connected = match unsafe { ConnectNamedPipe(current.0, None) } {
                 Ok(()) => true,
                 Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
             };
             if !connected || self.stop_flag.load(Ordering::SeqCst) {
-                let _ = unsafe { DisconnectNamedPipe(owned.0) };
+                let _ = unsafe { DisconnectNamedPipe(current.0) };
                 break;
             }
-            let req: Result<IpcRequest> = read_frame_handle(owned.0);
-            if let Ok(request) = req {
-                let is_admin = is_pipe_client_admin(owned.0);
-                let resp = runtime.handle_request(request, is_admin);
-                let _ = write_frame_handle(owned.0, &resp);
-            }
-            let _ = unsafe { DisconnectNamedPipe(owned.0) };
+            let next_instance = create_pipe_instance(&pipe_w, &sa)?;
+            let client_handle = std::mem::replace(&mut current, next_instance);
+            let rt = runtime.clone();
+            thread::spawn(move || {
+                let req: Result<IpcRequest> = read_frame_handle(client_handle.0);
+                if let Ok(request) = req {
+                    let is_admin = is_pipe_client_admin(client_handle.0);
+                    let resp = rt.handle_request(request, is_admin);
+                    let _ = write_frame_handle(client_handle.0, &resp);
+                }
+                let _ = unsafe { DisconnectNamedPipe(client_handle.0) };
+                drop(client_handle);
+            });
         }
         Ok(())
     }
+}
+
+fn create_pipe_instance(pipe_w: &[u16], sa: &SECURITY_ATTRIBUTES) -> Result<OwnedHandle> {
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(pipe_w.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_UNLIMITED_INSTANCES,
+            65_536,
+            65_536,
+            0,
+            Some(sa),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(CoreError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(OwnedHandle(handle))
 }
 
 fn unix_now() -> i64 {
