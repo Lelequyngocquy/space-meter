@@ -236,28 +236,28 @@ impl PipeServer {
     pub fn serve<B: VolumeBackend, I: IdleDetector>(&self, runtime: Arc<ServiceRuntime<B, I>>) -> Result<()> {
         let sd = build_pipe_security_descriptor()?;
         let pipe_w = to_wide_null(&self.pipe_name);
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0.0,
+            bInheritHandle: BOOL(0),
+        };
+        let handle = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(pipe_w.as_ptr()),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                65_536,
+                65_536,
+                0,
+                Some(&sa),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(CoreError::Io(std::io::Error::last_os_error()));
+        }
+        let owned = OwnedHandle(handle);
         while !self.stop_flag.load(Ordering::SeqCst) {
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd.0.0,
-                bInheritHandle: BOOL(0),
-            };
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(pipe_w.as_ptr()),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    PIPE_UNLIMITED_INSTANCES,
-                    65_536,
-                    65_536,
-                    0,
-                    Some(&sa),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(CoreError::Io(std::io::Error::last_os_error()));
-            }
-            let owned = OwnedHandle(handle);
             let connected = match unsafe { ConnectNamedPipe(owned.0, None) } {
                 Ok(()) => true,
                 Err(_) => unsafe { GetLastError() == ERROR_PIPE_CONNECTED },
