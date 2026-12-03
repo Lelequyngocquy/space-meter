@@ -1,4 +1,5 @@
-use crate::model::{ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, VolumeId};
+use crate::model::{ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, VolumeInfo};
+use crate::root_cause::RootCauseMatcher;
 use std::collections::{HashMap, HashSet};
 
 /// Result of reconciling a fresh MFT baseline against a previously stored FRN index.
@@ -13,14 +14,16 @@ pub struct ReconciliationDiff {
 
 /// Computes exact net deltas between old indexed FRNs and a newly scanned MFT baseline.
 pub fn reconcile_mft_diff(
-    volume_id: VolumeId,
-    drive_letter: &str,
-    cluster_size: u32,
+    vol: &VolumeInfo,
     bucket_ts: i64,
     notable_file_threshold: u64,
     old_map: &HashMap<Frn, FrnEntry>,
     new_entries: &[FrnEntry],
+    root_cause: &RootCauseMatcher,
 ) -> ReconciliationDiff {
+    let volume_id = vol.volume_id;
+    let drive_letter = vol.drive_letter.as_str();
+    let cluster_size = vol.cluster_size;
     let new_map: HashMap<Frn, &FrnEntry> = new_entries.iter().map(|e| (e.frn, e)).collect();
     let mut dir_deltas: HashMap<Frn, (i64, i64)> = HashMap::new();
     let mut upserted_frns = Vec::new();
@@ -82,7 +85,8 @@ pub fn reconcile_mft_diff(
             continue;
         }
         let path_hint = resolve_dir_path(drive_letter, dir_frn, &new_map, old_map);
-        folder_deltas.push(FolderDelta { volume_id, bucket_ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status: EstimateStatus::Exact, root_cause_id: None });
+        let root_cause_id = root_cause.match_path(&path_hint).map(|r| r.id.clone());
+        folder_deltas.push(FolderDelta { volume_id, bucket_ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status: EstimateStatus::Exact, root_cause_id });
     }
     let _ = ClusterCount(0);
     ReconciliationDiff { upserted_frns, deleted_frns, folder_deltas, file_events, tracked_delta_bytes }

@@ -12,6 +12,7 @@ use crate::model::{
 };
 use crate::ntfs::BackgroundPriorityGuard;
 use crate::path_filter::PathExcluder;
+use crate::root_cause::RootCauseMatcher;
 use crate::storage::{normalize_drive_letter, Storage, SyncCommitBatch};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -71,13 +72,25 @@ pub struct SyncEngine<'a, B: VolumeBackend> {
     storage: &'a mut Storage,
     excluder: PathExcluder,
     config: SyncConfig,
+    root_cause: RootCauseMatcher,
     dirty_open_files: HashSet<Frn>,
 }
 
 impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
     /// Creates a new sync engine bound to a volume backend and persistent storage.
     pub fn new(backend: &'a B, storage: &'a mut Storage, excluder: PathExcluder, config: SyncConfig) -> Self {
-        Self { backend, storage, excluder, config, dirty_open_files: HashSet::new() }
+        Self { backend, storage, excluder, config, root_cause: RootCauseMatcher::builtin(), dirty_open_files: HashSet::new() }
+    }
+
+    /// Overrides the active root-cause matcher (e.g. after loading user `rules.toml`).
+    pub fn with_root_cause_matcher(mut self, matcher: RootCauseMatcher) -> Self {
+        self.root_cause = matcher;
+        self
+    }
+
+    /// Returns read-only access to the active root-cause matcher.
+    pub fn root_cause_matcher(&self) -> &RootCauseMatcher {
+        &self.root_cause
     }
 
     /// Returns read-only access to the underlying SQLite storage.
@@ -305,7 +318,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                 continue;
             }
             let path_hint = self.storage.resolve_path(vol.volume_id, &drive, dir_frn)?;
-            correction_deltas.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None });
+            let root_cause_id = self.root_cause.match_path(&path_hint).map(|r| r.id.clone());
+            correction_deltas.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id });
         }
         let confirmed_dirs_vec: Option<Vec<Frn>> = allowed_dirs.map(|s| s.into_iter().collect());
         let snapshot = if total_correction != 0 {
@@ -445,7 +459,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let old_map = self.storage.load_all_frns(vol.volume_id)?;
         let raw_entries = self.backend.scan_baseline(&vol.drive_letter)?;
         let new_entries = self.excluder.filter_baseline_entries(&vol.drive_letter, raw_entries);
-        let diff = reconcile_mft_diff(vol.volume_id, &vol.drive_letter, vol.cluster_size, ts, self.config.notable_file_threshold_bytes, &old_map, &new_entries);
+        let diff = reconcile_mft_diff(vol, ts, self.config.notable_file_threshold_bytes, &old_map, &new_entries, &self.root_cause);
         let os_used_delta = prev_snap.map(|s| (s.free_bytes as i64) - (space.free_bytes as i64)).unwrap_or(diff.tracked_delta_bytes);
         let hidden_delta_bytes = os_used_delta - diff.tracked_delta_bytes;
         let snapshot = VolumeSnapshot {
@@ -497,7 +511,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             }
             let path_hint = self.storage.resolve_path(vol.volume_id, &vol.drive_letter, dir_frn)?;
             let estimate_status = if is_est { EstimateStatus::Estimated } else { EstimateStatus::Exact };
-            result.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status, root_cause_id: None });
+            let root_cause_id = self.root_cause.match_path(&path_hint).map(|r| r.id.clone());
+            result.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status, root_cause_id });
         }
         Ok(result)
     }
