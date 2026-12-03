@@ -1,11 +1,12 @@
 use spacemeter_core::{
-    AggregatedFolderDelta, AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, IntervalReport,
-    PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, UsnJournalState, VolumeBackend,
-    VolumeSpaceInfo,
+    AggregatedFolderDelta, AppConfig, AppLanguage, ClusterCount, EstimateStatus, FileEventKind, Frn, FrnEntry,
+    IntervalReport, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, UsnJournalState,
+    VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
+use spacemeter_ui::theme::{GROWTH_RED, REDUCTION_GREEN};
 use spacemeter_ui::{
-    build_explorer_args, build_root_cause_cards, folder_ignore_pattern, resolve_root_cause_detail, InspectedTarget,
+    build_explorer_args, file_event_badge, folder_ignore_pattern, resolve_root_cause_detail, InspectedTarget,
     LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp,
 };
 use std::sync::atomic::AtomicBool;
@@ -82,21 +83,19 @@ fn root_cause_view_groups_bilingual_cards_and_executes_safe_readonly_actions() {
         has_estimated: false,
     };
     let matcher = RootCauseMatcher::builtin();
-    let vi_cards = build_root_cause_cards(&report, &matcher, AppLanguage::Vi);
-    let en_cards = build_root_cause_cards(&report, &matcher, AppLanguage::En);
-    assert_eq!(vi_cards.len(), 3);
-    assert_eq!(vi_cards[0].id, "windows_update");
-    assert_ne!(vi_cards[0].title, en_cards[0].title);
-    assert_ne!(vi_cards[0].safe_hint, en_cards[0].safe_hint);
-    assert_eq!(vi_cards[2].id, "hidden_system_vss");
+    assert_eq!(file_event_badge(FileEventKind::Create), ("GROW", GROWTH_RED));
+    assert_eq!(file_event_badge(FileEventKind::Delete), ("FREE", REDUCTION_GREEN));
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     app.apply_snapshot(Ok(snap));
     let _ = app.update(Message::IntervalLoaded(Ok(report.clone())));
     let _ = app.update(Message::SelectInspectFolder { drive: "C:".to_string(), path: r"C:\Windows\SoftwareDistribution\Download".to_string() });
     assert_eq!(app.inspected_target, Some(InspectedTarget::Folder { drive: "C:".to_string(), path: r"C:\Windows\SoftwareDistribution\Download".to_string() }));
-    let detail = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), &matcher, AppLanguage::Vi);
-    assert_eq!(detail.rule_id, "windows_update");
-    assert_eq!(detail.net_delta_bytes, 1_800_000_000);
+    let detail_vi = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), &matcher, AppLanguage::Vi);
+    let detail_en = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), &matcher, AppLanguage::En);
+    assert_eq!(detail_vi.rule_id, "windows_update");
+    assert_eq!(detail_vi.net_delta_bytes, 1_800_000_000);
+    assert_ne!(detail_vi.title, detail_en.title);
+    assert_ne!(detail_vi.safe_hint, detail_en.safe_hint);
     server.signal_stop();
     let _ = handle.join();
 }

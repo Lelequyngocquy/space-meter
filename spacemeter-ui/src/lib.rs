@@ -16,8 +16,8 @@ pub use elevation::{apply_system_config_file, save_system_settings_selective, Ap
 pub use i18n::{strings, toggle_language, Strings};
 pub use ipc_client::{ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot};
 pub use root_cause_view::{
-    build_explorer_args, build_root_cause_cards, folder_ignore_pattern, resolve_root_cause_detail, InspectedTarget,
-    RootCauseCard, RootCauseDetail, SafeOsActions, WindowsSafeActions,
+    build_explorer_args, file_event_badge, folder_ignore_pattern, resolve_root_cause_detail, InspectedTarget,
+    RootCauseDetail, SafeOsActions, WindowsSafeActions,
 };
 pub use settings_view::{validate_rules_toml, SettingsDraft};
 pub use timeline::{

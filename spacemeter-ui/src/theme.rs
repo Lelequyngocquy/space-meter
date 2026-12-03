@@ -18,11 +18,6 @@ pub const REDUCTION_GREEN: Color = Color::from_rgb(0.247, 0.725, 0.314);
 pub const SELECTION_BLUE: Color = Color::from_rgb(0.345, 0.651, 1.000);
 pub const ESTIMATE_AMBER: Color = Color::from_rgb(0.890, 0.702, 0.255);
 pub const FOLDER_GOLD: Color = Color::from_rgb(0.898, 0.725, 0.298);
-pub const GROWTH_SIGNAL: Color = GROWTH_RED;
-pub const FREED_SIGNAL: Color = REDUCTION_GREEN;
-pub const ADDED_GREEN: Color = REDUCTION_GREEN;
-pub const REMOVED_RED: Color = GROWTH_RED;
-pub const ACCENT_STEEL: Color = SELECTION_BLUE;
 
 /// High-contrast 16-color palette for optional multi-folder line overlays.
 pub const SERIES_PALETTE: [Color; 16] = [

@@ -4,7 +4,7 @@ use crate::i18n::strings;
 use crate::loading::view_panel_loading;
 use crate::theme::{
     badge_style, delta_color, divider_style, nav_button, panel_style, slate_input, tag_pill_style, tree_row_button,
-    BORDER, ESTIMATE_AMBER, FOLDER_GOLD, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+    BORDER, ESTIMATE_AMBER, FOLDER_GOLD, INK_MUTED, INK_PRIMARY, SELECTION_BLUE,
 };
 use iced::border::Radius;
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
@@ -390,11 +390,6 @@ fn folder_chip_style(_theme: &iced::Theme) -> container::Style {
         shadow: Shadow::default(),
         snap: true,
     }
-}
-
-/// Ensures our semantic growth/reduction color constants stay linked to `docs/ui.txt`.
-pub const fn tree_growth_reduction_colors() -> (Color, Color) {
-    (GROWTH_RED, REDUCTION_GREEN)
 }
 
 #[cfg(test)]

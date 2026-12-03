@@ -83,7 +83,6 @@ pub enum Message {
     SearchQueryChanged(String),
     TreeToggleExpand(String),
     SelectInspectFolder { drive: String, path: String },
-    SelectInspectHidden(String),
     CloseInspectDrawer,
     TriggerLiveScan,
     LiveScanDone(Result<SyncSummary, IpcError>),
@@ -128,8 +127,6 @@ pub struct SpaceMeterApp {
     pub ignore_rules: Vec<IgnoreRule>,
     pub selected_drive: Option<String>,
     pub max_depth: usize,
-    pub tree_sort_mode: TreeSortMode,
-    pub tree_expand_all: bool,
     pub tree_expanded_paths: HashSet<String>,
     pub search_query: String,
     pub inspected_target: Option<InspectedTarget>,
@@ -181,8 +178,6 @@ impl SpaceMeterApp {
             ignore_rules: Vec::new(),
             selected_drive,
             max_depth: 5,
-            tree_sort_mode: TreeSortMode::Magnitude,
-            tree_expand_all: false,
             tree_expanded_paths: HashSet::new(),
             search_query: String::new(),
             inspected_target,
@@ -396,10 +391,6 @@ impl SpaceMeterApp {
             }
             Message::SelectInspectFolder { drive, path } => {
                 self.inspected_target = Some(InspectedTarget::Folder { drive, path });
-                Task::none()
-            }
-            Message::SelectInspectHidden(drive) => {
-                self.inspected_target = Some(InspectedTarget::HiddenSystem { drive });
                 Task::none()
             }
             Message::CloseInspectDrawer => {
@@ -658,10 +649,7 @@ impl SpaceMeterApp {
             matcher: &self.matcher,
             lang: self.language,
         });
-        let selected_path = match &self.inspected_target {
-            Some(InspectedTarget::Folder { path, .. }) => Some(path.as_str()),
-            _ => None,
-        };
+        let selected_path = self.inspected_target.as_ref().map(|InspectedTarget::Folder { path, .. }| path.as_str());
         let tree_panel = view_delta_tree_panel(DeltaTreeProps {
             drive,
             report: self.interval_report.as_ref(),
@@ -670,8 +658,8 @@ impl SpaceMeterApp {
             max_depth: self.max_depth,
             search_query: &self.search_query,
             expanded_paths: &self.tree_expanded_paths,
-            expand_all: self.tree_expand_all,
-            sort_mode: self.tree_sort_mode,
+            expand_all: false,
+            sort_mode: TreeSortMode::Magnitude,
             selected_path,
             matcher: &self.matcher,
             lang: self.language,

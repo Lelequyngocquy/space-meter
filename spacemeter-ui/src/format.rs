@@ -113,15 +113,6 @@ pub fn format_interval_header(start_ts: i64, end_ts: i64) -> String {
     format!("{} -> {} ({dur})", format_12h_datetime(start_ts), format_12h_datetime(end_ts))
 }
 
-/// Computes used capacity ratio in `[0.0, 1.0]` safely without division by zero.
-pub fn used_ratio(total_bytes: u64, free_bytes: u64) -> f32 {
-    if total_bytes == 0 {
-        return 0.0;
-    }
-    let used = total_bytes.saturating_sub(free_bytes);
-    (used as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32
-}
-
 /// Pure civil date/time split from Unix seconds (Howard Hinnant algorithm, zero external crates).
 fn split_unix_utc(ts: i64) -> (i64, u32, u32, u32, u32) {
     let days = ts.div_euclid(86_400);
@@ -158,6 +149,5 @@ mod tests {
         assert_eq!(format_short_datetime(1_700_000_000), "Nov 14, 22:13");
         assert_eq!(format_relative_ts(0, 1000, AppLanguage::En), "never");
         assert_eq!(format_relative_ts(970, 1000, AppLanguage::Vi), "vừa xong");
-        assert!((used_ratio(100, 25) - 0.75).abs() < 1e-5);
     }
 }

@@ -1,8 +1,8 @@
 use crate::app::Message;
 use crate::i18n::strings;
 use crate::theme::{
-    amber_button, badge_style, nav_button, panel_style, primary_button, slate_input, strip_style, ACCENT_STEEL,
-    ESTIMATE_AMBER, FREED_SIGNAL, GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
+    amber_button, badge_style, nav_button, panel_style, primary_button, slate_input, strip_style, ESTIMATE_AMBER,
+    GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
 use iced::widget::{button, checkbox, column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Font, Length};
@@ -127,7 +127,7 @@ pub fn view_settings<'a>(props: SettingsViewProps<'a>) -> Element<'a, Message> {
     let right_col = column![system_card, rules_card].spacing(12).width(Length::FillPortion(4));
     let mut header = row![text(s.nav_settings).size(18).color(INK_PRIMARY), space::horizontal()].align_y(Alignment::Center);
     if let Some(msg) = props.notice {
-        header = header.push(container(text(msg).size(12).color(FREED_SIGNAL)).padding([4, 10]).style(badge_style(FREED_SIGNAL)));
+        header = header.push(container(text(msg).size(12).color(REDUCTION_GREEN)).padding([4, 10]).style(badge_style(REDUCTION_GREEN)));
     }
     column![header, row![left_col, right_col].spacing(14).width(Length::Fill)].spacing(12).width(Length::Fill).into()
 }
@@ -256,10 +256,10 @@ fn view_rules_toml_card<'a>(draft: &'a SettingsDraft, lang: AppLanguage) -> Elem
     ]
     .spacing(8);
     if let Some((ok, msg)) = &draft.rules_validation {
-        let col_sig = if *ok { FREED_SIGNAL } else { GROWTH_SIGNAL };
+        let col_sig = if *ok { REDUCTION_GREEN } else { GROWTH_RED };
         col = col.push(container(text(msg).size(11).font(Font::MONOSPACE).color(col_sig)).padding([6, 8]).width(Length::Fill).style(badge_style(col_sig)));
     } else {
-        col = col.push(text("TOML").size(11).color(ACCENT_STEEL));
+        col = col.push(text("TOML").size(11).color(SELECTION_BLUE));
     }
     container(col).padding(16).width(Length::Fill).style(panel_style).into()
 }
