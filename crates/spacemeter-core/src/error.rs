@@ -17,6 +17,8 @@ pub enum CoreError {
     InvalidQueryRange { start_ts: i64, end_ts: i64 },
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
     #[error("platform io error: {0}")]
     Io(#[from] std::io::Error),
 }
