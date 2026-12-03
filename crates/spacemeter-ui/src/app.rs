@@ -1,10 +1,10 @@
 use crate::elevation::{save_system_settings_selective, ApplyOutcome, WindowsUacElevator};
-use crate::format::{format_bytes, format_count_commas, format_interval_header, format_signed_bytes};
+use crate::format::{format_bytes, format_count_commas, format_interval_header, format_relative_ts, format_signed_bytes};
 use crate::i18n::{strings, toggle_language};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
-use crate::loading::{advance_loading_phase, view_panel_loading, view_top_loading_strip};
+use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_panel_loading};
 use crate::root_cause_view::{
     resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
 };
@@ -686,11 +686,10 @@ impl SpaceMeterApp {
             lang: self.language,
         });
         let split_lower = row![tree_panel, treemap_panel].spacing(12).width(Length::Fill);
-        let mut body = column![top_bar].spacing(10).width(Length::Fill);
-        if let Some(load_label) = self.loading_message() {
-            body = body.push(view_top_loading_strip(load_label, self.loading_phase));
-        }
-        body = body.push(line_chart);
+        let sync_ts = self.active_volume().map(|v| v.last_sync_ts).unwrap_or(0);
+        let sync_info = format!("({}: {})", s.label_last_sync, format_relative_ts(sync_ts, self.now_ts, self.language));
+        let status_strip = view_fixed_status_strip(self.loading_message(), s.loading_ready, sync_info, self.loading_phase);
+        let mut body = column![top_bar, status_strip, line_chart].spacing(10).width(Length::Fill);
         if self.has_unconfirmed_estimates() {
             body = body.push(view_estimated_banner(drive.to_string(), self.is_confirming, self.language));
         }

@@ -1,10 +1,10 @@
 use crate::app::Message;
-use crate::theme::{BORDER, INK_MUTED, SELECTION_BLUE};
+use crate::theme::{BORDER, INK_MUTED, REDUCTION_GREEN, SELECTION_BLUE};
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke};
-use iced::widget::{column, container, row, text};
-use iced::{Alignment, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::widget::{column, container, row, space, text};
+use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use std::f32::consts::TAU;
 
 /// Rotating Windows 11 Fluent circular spinner rendered smoothly on `Canvas`.
@@ -69,17 +69,44 @@ pub fn view_panel_loading<'a>(label: &'a str, phase: f32) -> Element<'a, Message
         .into()
 }
 
-/// Renders a slim Fluent indeterminate loading strip with inline status message beneath the Top Bar.
-pub fn view_top_loading_strip<'a>(label: &'a str, phase: f32) -> Element<'a, Message> {
-    let spinner: Element<'a, Message> = Canvas::new(FluentSpinner { phase }).width(Length::Fixed(14.0)).height(Length::Fixed(14.0)).into();
-    let bar: Element<'a, Message> = Canvas::new(IndeterminateBar { phase }).width(Length::Fill).height(Length::Fixed(3.0)).into();
-    column![
-        bar,
-        row![spinner, text(label).size(11).color(SELECTION_BLUE)].spacing(6).align_y(Alignment::Center),
-    ]
-    .spacing(4)
-    .width(Length::Fill)
-    .into()
+/// Renders a fixed-height Fluent status/loading strip under the Top Bar (zero vertical layout shift).
+pub fn view_fixed_status_strip<'a>(
+    loading_label: Option<&'a str>,
+    ready_label: &'a str,
+    last_sync_info: String,
+    phase: f32,
+) -> Element<'a, Message> {
+    let (top_bar, status_row): (Element<'a, Message>, Element<'a, Message>) = if let Some(active) = loading_label {
+        let bar: Element<'a, Message> = Canvas::new(IndeterminateBar { phase }).width(Length::Fill).height(Length::Fixed(3.0)).into();
+        let spinner: Element<'a, Message> = Canvas::new(FluentSpinner { phase }).width(Length::Fixed(14.0)).height(Length::Fixed(14.0)).into();
+        let line: Element<'a, Message> = row![spinner, text(active).size(11.5).color(SELECTION_BLUE)].spacing(6).align_y(Alignment::Center).into();
+        (bar, line)
+    } else {
+        let done_bar: Element<'a, Message> = container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(3.0))
+            .style(|_theme: &Theme| container::Style {
+                text_color: None,
+                background: Some(Background::Color(Color { a: 0.75, ..REDUCTION_GREEN })),
+                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: Radius::from(2.0) },
+                shadow: Shadow::default(),
+                snap: true,
+            })
+            .into();
+        let line: Element<'a, Message> = row![
+            text("●").size(10.5).color(REDUCTION_GREEN),
+            text(ready_label).size(11.5).color(REDUCTION_GREEN),
+            text(last_sync_info).size(11.0).color(INK_MUTED),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into();
+        (done_bar, line)
+    };
+    container(column![top_bar, status_row].spacing(4).width(Length::Fill))
+        .height(Length::Fixed(24.0))
+        .width(Length::Fill)
+        .into()
 }
 
 /// Advances normalized animation phase cleanly within `[0.0, 1.0)` per tick.
