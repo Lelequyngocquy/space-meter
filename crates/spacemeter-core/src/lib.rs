@@ -1,9 +1,11 @@
+pub mod engine;
 pub mod error;
 pub mod model;
 pub mod ntfs;
 pub mod path_filter;
 pub mod storage;
 
+pub use engine::{SyncConfig, SyncEngine, SyncSummary};
 pub use error::{CoreError, Result};
 pub use model::*;
 pub use ntfs::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, FixedNtfsVolume, NtfsBackend};

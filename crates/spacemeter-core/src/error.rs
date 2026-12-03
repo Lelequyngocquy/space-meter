@@ -13,6 +13,8 @@ pub enum CoreError {
     VolumeNotFound(String),
     #[error("unsupported filesystem on {volume}: {fs_name}")]
     UnsupportedFilesystem { volume: String, fs_name: String },
+    #[error("USN journal wrapped or invalid on {volume}; MFT reconciliation required")]
+    UsnJournalWrapped { volume: String },
     #[error("invalid query range: start {start_ts} exceeds end {end_ts}")]
     InvalidQueryRange { start_ts: i64, end_ts: i64 },
     #[error("storage error: {0}")]

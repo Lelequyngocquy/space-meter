@@ -1,4 +1,5 @@
 pub mod mft;
+pub mod usn;
 pub mod volume;
 
 pub use volume::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, FixedNtfsVolume};
@@ -30,8 +31,8 @@ impl VolumeBackend for NtfsBackend {
         mft::scan_ntfs_mft_baseline(drive_letter)
     }
 
-    fn read_usn_since(&self, _drive_letter: &str, _journal_id: u64, start_usn: i64) -> Result<(Vec<RawUsnRecord>, i64)> {
-        Ok((Vec::new(), start_usn))
+    fn read_usn_since(&self, drive_letter: &str, journal_id: u64, start_usn: i64) -> Result<(Vec<RawUsnRecord>, i64)> {
+        usn::read_usn_journal_since(drive_letter, journal_id, start_usn)
     }
 
     fn query_allocated_size(&self, drive_letter: &str, frn: Frn) -> Result<Option<(u64, u16)>> {
