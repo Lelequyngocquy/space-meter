@@ -9,3 +9,6 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 spacemeter-core = { path = "../spacemeter-core" }
+
+[dev-dependencies]
+tempfile.workspace = true

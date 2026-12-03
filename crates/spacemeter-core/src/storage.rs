@@ -584,6 +584,41 @@ impl Storage {
         Ok(row)
     }
 
+    /// Resolves a normalized directory path (e.g. "C:\\Users\\Dev") to its directory FRN.
+    pub fn find_dir_frn_by_path(&self, volume_id: VolumeId, drive_letter: &str, target_path: &str) -> Result<Option<Frn>> {
+        let norm_drive = normalize_drive_letter(drive_letter);
+        let norm_target = crate::path_filter::normalize_windows_path(target_path);
+        let Some(root_frn) = self.find_root_frn(volume_id)? else { return Ok(None); };
+        let stripped = norm_target
+            .strip_prefix(&norm_drive)
+            .or_else(|| norm_target.strip_prefix(&norm_drive.to_ascii_lowercase()))
+            .unwrap_or(&norm_target)
+            .trim_matches('\\');
+        if stripped.is_empty() {
+            return Ok(Some(root_frn));
+        }
+        let mut current = root_frn;
+        for segment in stripped.split('\\').filter(|s| !s.is_empty()) {
+            let children = self.list_children(volume_id, current)?;
+            let found = children.into_iter().find(|c| c.is_dir && c.name.eq_ignore_ascii_case(segment));
+            let Some(next) = found else { return Ok(None); };
+            current = next.frn;
+        }
+        Ok(Some(current))
+    }
+
+    fn find_root_frn(&self, volume_id: VolumeId) -> Result<Option<Frn>> {
+        let row: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT frn FROM frn_index WHERE volume_id = ?1 AND is_dir = 1 AND (frn = parent_frn OR (frn & 281474976710655) = 5) LIMIT 1",
+                params![volume_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|v| Frn(v as u64)))
+    }
+
     /// Resolves a display path for an FRN by walking parent links inside `frn_index`.
     pub fn resolve_path(&self, volume_id: VolumeId, drive_letter: &str, target: Frn) -> Result<String> {
         let drive = normalize_drive_letter(drive_letter);

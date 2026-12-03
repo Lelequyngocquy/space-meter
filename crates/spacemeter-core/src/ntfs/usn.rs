@@ -1,6 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::model::{Frn, RawUsnRecord};
-use crate::ntfs::volume::open_raw_volume_handle;
+use crate::ntfs::volume::{decode_utf16le_bytes, open_raw_volume_handle};
 use crate::storage::normalize_drive_letter;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -65,8 +65,7 @@ pub fn parse_usn_response_buffer(buf: &[u8]) -> (i64, Vec<RawUsnRecord>) {
             let name_start = offset + name_off;
             let name_end = name_start + name_len;
             if name_end <= offset + rec_len {
-                let utf16: Vec<u16> = buf[name_start..name_end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                let file_name = String::from_utf16_lossy(&utf16);
+                let file_name = decode_utf16le_bytes(&buf[name_start..name_end]);
                 records.push(RawUsnRecord {
                     usn,
                     timestamp_unix: filetime_to_unix_secs(timestamp_ft),

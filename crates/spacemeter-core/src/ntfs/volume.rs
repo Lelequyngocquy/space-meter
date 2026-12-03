@@ -42,6 +42,12 @@ pub fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Decodes little-endian UTF-16 byte slice into a Rust string.
+pub fn decode_utf16le_bytes(bytes: &[u8]) -> String {
+    let utf16: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    String::from_utf16_lossy(&utf16)
+}
+
 /// Formats root path like "C:\\" from a drive string.
 pub fn root_path(drive_letter: &str) -> String {
     format!(r"{}\", normalize_drive_letter(drive_letter))

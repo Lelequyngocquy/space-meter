@@ -1,6 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::model::{ClusterCount, EstimateStatus, Frn, FrnEntry, UsnJournalState};
-use crate::ntfs::volume::{open_raw_volume_handle, open_volume_root_handle, query_filesystem_name, root_path, OwnedHandle};
+use crate::ntfs::volume::{decode_utf16le_bytes, open_raw_volume_handle, open_volume_root_handle, query_filesystem_name, root_path, OwnedHandle};
 use crate::storage::normalize_drive_letter;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -167,8 +167,7 @@ pub fn parse_mft_record(raw: &[u8], fallback_record_num: u64, decode_runs: bool)
                     let namespace = body[65];
                     let name_end = 66 + name_chars * 2;
                     if name_end <= body.len() {
-                        let utf16: Vec<u16> = body[66..name_end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                        let name = String::from_utf16_lossy(&utf16);
+                        let name = decode_utf16le_bytes(&body[66..name_end]);
                         let priority = match namespace {
                             1 | 3 => 3,
                             0 => 2,
@@ -464,8 +463,7 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
                 let name_start = offset + rec.FileNameOffset as usize;
                 let name_end = name_start + rec.FileNameLength as usize;
                 if name_end <= offset + rec_len {
-                    let utf16: Vec<u16> = out_buf[name_start..name_end].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-                    let name = String::from_utf16_lossy(&utf16);
+                    let name = decode_utf16le_bytes(&out_buf[name_start..name_end]);
                     let frn = Frn(rec.FileReferenceNumber);
                     let (alloc_bytes, links) = if is_dir {
                         (0, 1)
@@ -493,6 +491,7 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
 mod tests {
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
     fn build_synthetic_mft_record(
         rec_num: u32,
         seq: u16,

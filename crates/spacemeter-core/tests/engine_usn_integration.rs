@@ -156,7 +156,7 @@ fn real_windows_open_file_by_id_tracks_live_open_growth_and_hardlinks() {
     let dir = tempdir().unwrap();
     let file_path = dir.path().join("live_open.bin");
     let link_path = dir.path().join("live_hardlink.bin");
-    let mut file = OpenOptions::new().create(true).write(true).read(true).open(&file_path).unwrap();
+    let mut file = OpenOptions::new().create(true).truncate(true).write(true).read(true).open(&file_path).unwrap();
     file.write_all(&vec![0xAAu8; 64 * 1024]).unwrap();
     file.flush().unwrap();
     std::fs::hard_link(&file_path, &link_path).unwrap();
