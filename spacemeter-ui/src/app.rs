@@ -24,9 +24,9 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, space,
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    build_grid_timestamps, default_rules_path, enumerate_fixed_ntfs_volumes, normalize_drive_letter,
-    selection_index_range, AppConfig, AppLanguage, AutoUpdateMode, ConfirmSummary, FolderSeriesReport, IgnoreRule,
-    IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
+    build_grid_timestamps, default_rules_path, derive_interval_report, enumerate_fixed_ntfs_volumes,
+    normalize_drive_letter, selection_index_range, AppConfig, AppLanguage, AutoUpdateMode, ConfirmSummary,
+    FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -351,18 +351,11 @@ impl SpaceMeterApp {
         let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
         let segments = self.active_segment_count();
         self.is_loading_timeline = true;
-        let series_task = fetch_folder_series_task(self.client.clone(), drive.clone(), self.overview_range, self.max_depth, segments);
-        if let Some(sub_range) = self.active_interval_range() {
-            self.selected_range = sub_range;
-            self.expected_interval_range = Some(sub_range);
+        if self.interval_report.is_none() && !self.chart_selection.is_single_point() {
             self.is_loading_interval = true;
-            Task::batch([fetch_interval_task(self.client.clone(), drive, sub_range), series_task])
-        } else {
-            self.expected_interval_range = None;
-            self.interval_report = None;
-            self.is_loading_interval = false;
-            series_task
         }
+        self.expected_interval_range = None;
+        fetch_folder_series_task(self.client.clone(), drive, self.overview_range, 10, segments)
     }
 
     /// Handles UI events and async IPC completions.
@@ -415,10 +408,20 @@ impl SpaceMeterApp {
             }
             Message::FolderSeriesLoaded(res) => {
                 self.is_loading_timeline = false;
+                self.is_loading_interval = false;
+                self.expected_interval_range = None;
                 match res {
                     Ok(report) => {
                         let pt_len = report.point_timestamps.len().max(2);
-                        self.chart_selection = IndexSelection::new(self.chart_selection.x1, self.chart_selection.x2, pt_len);
+                        let sel = IndexSelection::new(self.chart_selection.x1, self.chart_selection.x2, pt_len);
+                        self.chart_selection = sel;
+                        if let Some(sub_range) = selection_index_range(&report.point_timestamps, sel.x1, sel.x2) {
+                            self.selected_range = sub_range;
+                        } else {
+                            let t_slice = report.point_timestamps.get(sel.x1).copied().unwrap_or(self.overview_range.end_ts);
+                            self.selected_range = QueryRange { start_ts: t_slice, end_ts: t_slice };
+                        }
+                        self.interval_report = derive_interval_report(&report, sel.x1, sel.x2);
                         self.folder_series = Some(report);
                     }
                     Err(err) => self.status_notice = Some(err.to_string()),
@@ -447,6 +450,7 @@ impl SpaceMeterApp {
                 self.overview_range = chart_r;
                 self.selected_range = chart_r;
                 self.inspected_target = None;
+                self.folder_series = None;
                 self.interval_report = None;
                 self.chart_selection = IndexSelection::full(preset.point_count());
                 self.reload_active_drive_data()
@@ -461,8 +465,22 @@ impl SpaceMeterApp {
                 if normalized != IndexSelection::full(points.len()) {
                     self.timeline_preset = TimelinePreset::Custom;
                 }
+                if normalized.is_single_point() {
+                    self.inspected_target = None;
+                }
+                if let Some(series_rep) = &self.folder_series {
+                    if let Some(sub_range) = selection_index_range(&series_rep.point_timestamps, normalized.x1, normalized.x2) {
+                        self.selected_range = sub_range;
+                    } else {
+                        let t_slice = series_rep.point_timestamps.get(normalized.x1).copied().unwrap_or(self.overview_range.end_ts);
+                        self.selected_range = QueryRange { start_ts: t_slice, end_ts: t_slice };
+                    }
+                    self.expected_interval_range = None;
+                    self.is_loading_interval = false;
+                    self.interval_report = derive_interval_report(series_rep, normalized.x1, normalized.x2);
+                    return Task::none();
+                }
                 self.interval_report = None;
-                self.inspected_target = None;
                 match selection_index_range(&points, normalized.x1, normalized.x2) {
                     Some(sub_range) => {
                         self.selected_range = sub_range;
@@ -487,11 +505,11 @@ impl SpaceMeterApp {
                 }
                 self.max_depth = clamped;
                 self.hidden_series.clear();
-                if self.connection == ConnectionState::Connected {
+                if self.folder_series.is_none() && self.connection == ConnectionState::Connected {
                     if let Some(drive) = self.selected_drive.clone() {
                         self.is_loading_timeline = true;
                         let segments = self.active_segment_count();
-                        return fetch_folder_series_task(self.client.clone(), drive, self.overview_range, self.max_depth, segments);
+                        return fetch_folder_series_task(self.client.clone(), drive, self.overview_range, 10, segments);
                     }
                 }
                 Task::none()

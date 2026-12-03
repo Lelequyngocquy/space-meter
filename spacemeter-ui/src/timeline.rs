@@ -286,7 +286,11 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 };
                 state.drag = Some(drag);
                 state.preview = Some(initial_preview);
-                Some(canvas::Action::request_redraw().and_capture())
+                if initial_preview != self.selection {
+                    Some(canvas::Action::publish(Message::ChartSelectionChanged(initial_preview)).and_capture())
+                } else {
+                    Some(canvas::Action::request_redraw().and_capture())
+                }
             }
             mouse::Event::CursorMoved { .. } => {
                 if let Some(drag) = state.drag {
@@ -303,7 +307,10 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                             }
                             DragKind::NewInterval { anchor_idx } => IndexSelection::new(anchor_idx, idx, n),
                         };
-                        state.preview = Some(next);
+                        if state.preview != Some(next) {
+                            state.preview = Some(next);
+                            return Some(canvas::Action::publish(Message::ChartSelectionChanged(next)).and_capture());
+                        }
                     }
                     Some(canvas::Action::request_redraw().and_capture())
                 } else if cursor.is_over(bounds) {
@@ -315,7 +322,11 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
                 state.drag.take()?;
                 let committed = state.preview.take().unwrap_or(self.selection);
-                Some(canvas::Action::publish(Message::ChartSelectionChanged(committed)).and_capture())
+                if committed != self.selection {
+                    Some(canvas::Action::publish(Message::ChartSelectionChanged(committed)).and_capture())
+                } else {
+                    Some(canvas::Action::request_redraw().and_capture())
+                }
             }
             _ => None,
         }
@@ -549,7 +560,16 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         .map(|r| r.point_timestamps.clone())
         .filter(|v| v.len() >= 2)
         .unwrap_or_else(|| build_grid_timestamps(props.fallback_range, props.fallback_segments));
-    let series_vec = props.series_report.map(|r| r.series.clone()).unwrap_or_default();
+    let series_vec: Vec<FolderSeriesDto> = props
+        .series_report
+        .map(|r| {
+            if props.max_depth <= 5 && !r.series_l5.is_empty() {
+                r.series_l5.clone()
+            } else {
+                r.series.clone()
+            }
+        })
+        .unwrap_or_default();
     let mut legend_row = row![].spacing(6).align_y(Alignment::Center);
     for (idx, item) in series_vec.iter().take(12).enumerate() {
         let visible = !props.hidden_series.contains(&item.path);
