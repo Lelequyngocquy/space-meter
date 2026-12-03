@@ -122,6 +122,15 @@ pub enum Message {
     LanguagePersisted(Result<(), IpcError>),
 }
 
+/// Fingerprint of a volume's latest persisted USN state used to skip idle 30s reloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveSyncSig {
+    pub drive: String,
+    pub last_usn: i64,
+    pub last_sync_ts: i64,
+    pub estimated_entries: u64,
+}
+
 /// Root `iced` application state matching the Fluent Dark mockup in `docs/ui.txt`.
 pub struct SpaceMeterApp {
     client: NamedPipeClient,
@@ -133,6 +142,8 @@ pub struct SpaceMeterApp {
     pub config: AppConfig,
     pub ignore_rules: Vec<IgnoreRule>,
     pub selected_drive: Option<String>,
+    pub loaded_drive_sig: Option<DriveSyncSig>,
+    pub force_next_reload: bool,
     pub max_depth: usize,
     pub tree_expanded_paths: HashSet<String>,
     pub search_query: String,
@@ -188,6 +199,8 @@ impl SpaceMeterApp {
             config: default_cfg,
             ignore_rules: Vec::new(),
             selected_drive,
+            loaded_drive_sig: None,
+            force_next_reload: false,
             max_depth: 5,
             tree_expanded_paths: HashSet::new(),
             search_query: String::new(),
@@ -277,7 +290,7 @@ impl SpaceMeterApp {
                 if self.selected_drive.is_none() || !snap.status.volumes.iter().any(|v| Some(&v.drive_letter) == self.selected_drive.as_ref()) {
                     self.selected_drive = snap.status.volumes.first().map(|v| v.drive_letter.clone());
                 }
-                if self.timeline_preset != TimelinePreset::Custom {
+                if self.folder_series.is_none() && self.timeline_preset != TimelinePreset::Custom {
                     let chart_r = self.timeline_preset.chart_range(self.now_ts);
                     self.overview_range = chart_r;
                     self.selected_range = chart_r;
@@ -347,12 +360,26 @@ impl SpaceMeterApp {
         self.status.as_ref()?.volumes.iter().find(|v| v.drive_letter == drive)
     }
 
+    fn current_drive_sync_sig(&self) -> Option<DriveSyncSig> {
+        let vol = self.active_volume()?;
+        Some(DriveSyncSig {
+            drive: vol.drive_letter.clone(),
+            last_usn: vol.last_usn,
+            last_sync_ts: vol.last_sync_ts,
+            estimated_entries: vol.estimated_entries,
+        })
+    }
+
     fn reload_active_drive_data(&mut self) -> Task<Message> {
         let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+        self.loaded_drive_sig = self.current_drive_sync_sig();
+        self.force_next_reload = false;
         let segments = self.active_segment_count();
-        self.is_loading_timeline = true;
-        if self.interval_report.is_none() && !self.chart_selection.is_single_point() {
-            self.is_loading_interval = true;
+        if self.folder_series.is_none() {
+            self.is_loading_timeline = true;
+            if self.interval_report.is_none() && !self.chart_selection.is_single_point() {
+                self.is_loading_interval = true;
+            }
         }
         self.expected_interval_range = None;
         fetch_folder_series_task(self.client.clone(), drive, self.overview_range, 10, segments)
@@ -374,7 +401,17 @@ impl SpaceMeterApp {
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
                 if self.connection == ConnectionState::Connected {
-                    self.reload_active_drive_data()
+                    let sig = self.current_drive_sync_sig();
+                    let needs_reload = self.force_next_reload || self.folder_series.is_none() || sig != self.loaded_drive_sig;
+                    if needs_reload {
+                        if self.folder_series.is_some() && self.timeline_preset != TimelinePreset::Custom {
+                            let chart_r = self.timeline_preset.chart_range(self.now_ts);
+                            self.overview_range = chart_r;
+                        }
+                        self.reload_active_drive_data()
+                    } else {
+                        Task::none()
+                    }
                 } else {
                     self.is_loading_interval = false;
                     self.is_loading_timeline = false;
@@ -554,6 +591,7 @@ impl SpaceMeterApp {
             }
             Message::LiveScanDone(res) => {
                 self.is_syncing = false;
+                self.force_next_reload = true;
                 if let Err(err) = res {
                     self.status_notice = Some(err.to_string());
                 }
@@ -566,6 +604,7 @@ impl SpaceMeterApp {
             }
             Message::ConfirmDone(res) => {
                 self.is_confirming = false;
+                self.force_next_reload = true;
                 if let Err(err) = res {
                     self.status_notice = Some(err.to_string());
                 }
