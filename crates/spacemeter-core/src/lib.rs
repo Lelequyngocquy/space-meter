@@ -1,13 +1,23 @@
+pub mod alerts;
+pub mod config;
 pub mod engine;
 pub mod error;
+pub mod ipc;
 pub mod model;
 pub mod ntfs;
 pub mod path_filter;
+pub mod retention;
+pub mod root_cause;
 pub mod storage;
 
+pub use alerts::{evaluate_alerts, AlertEvent, AlertKind};
+pub use config::{default_config_path, AppConfig, AppLanguage, AutoUpdateMode, SystemSettings, UserSettings};
 pub use engine::{ConfirmSummary, SyncConfig, SyncEngine, SyncSummary};
 pub use error::{CoreError, Result};
+pub use ipc::{IpcClient, IpcRequest, IpcResponse, ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 pub use model::*;
 pub use ntfs::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, BackgroundPriorityGuard, FixedNtfsVolume, NtfsBackend};
 pub use path_filter::{default_data_dir, normalize_windows_path, PathExcluder};
-pub use storage::{normalize_drive_letter, AggregatedFolderDelta, IntervalReport, Storage, SyncCommitBatch};
+pub use retention::{apply_retention, RetentionPolicy, RetentionReport};
+pub use root_cause::{default_rules_path, RootCauseCategory, RootCauseMatcher, RootCauseRule};
+pub use storage::{normalize_drive_letter, AggregatedFolderDelta, IgnoreRule, IntervalReport, Storage, SyncCommitBatch};
