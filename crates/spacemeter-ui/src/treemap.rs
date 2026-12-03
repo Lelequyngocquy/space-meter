@@ -1,0 +1,276 @@
+use crate::app::Message;
+use crate::format::format_signed_bytes;
+use crate::i18n::strings;
+use crate::theme::{
+    panel_style, CANVAS_BG, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+    SURFACE,
+};
+use iced::border::Radius;
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::{column, container, row, text};
+use iced::{Alignment, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
+use spacemeter_core::{truncate_path_to_depth, AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport};
+use std::collections::HashMap;
+
+/// Normalized leaf tile rendered inside `Delta Treemap (Space Change %)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreemapItem {
+    pub path: String,
+    pub label: String,
+    pub delta_bytes: i64,
+    pub is_estimated: bool,
+}
+
+/// Positioned rectangle tile in the Delta Treemap layout.
+#[derive(Debug, Clone)]
+pub struct TreemapRect {
+    pub path: String,
+    pub label: String,
+    pub delta_bytes: i64,
+    pub is_estimated: bool,
+    pub rect: Rectangle,
+    pub rank_ratio: f32,
+}
+
+/// Builds deduplicated depth-rolled `TreemapItem` entries sorted by `|Delta Change|` descending.
+pub fn build_treemap_items(folders: &[AggregatedFolderDelta], max_depth: usize) -> Vec<TreemapItem> {
+    let mut grouped: HashMap<String, (i64, bool)> = HashMap::new();
+    for f in folders {
+        if f.delta_bytes == 0 {
+            continue;
+        }
+        let key = truncate_path_to_depth(&f.path_hint, max_depth.clamp(1, 20));
+        if key.is_empty() {
+            continue;
+        }
+        let entry = grouped.entry(key).or_insert((0, false));
+        entry.0 = entry.0.saturating_add(f.delta_bytes);
+        if f.estimate_status == EstimateStatus::Estimated {
+            entry.1 = true;
+        }
+    }
+    let mut items: Vec<TreemapItem> = grouped
+        .into_iter()
+        .filter(|(_, (delta, _))| *delta != 0)
+        .map(|(path, (delta_bytes, is_estimated))| TreemapItem { label: short_treemap_label(&path), path, delta_bytes, is_estimated })
+        .collect();
+    items.sort_by(|a, b| b.delta_bytes.unsigned_abs().cmp(&a.delta_bytes.unsigned_abs()).then_with(|| a.path.cmp(&b.path)));
+    items.truncate(28);
+    items
+}
+
+/// Computes a balanced binary-partition Treemap whose tile area strictly equals `|Delta Change|`.
+pub fn compute_treemap_layout(items: &[TreemapItem], bounds: Rectangle) -> Vec<TreemapRect> {
+    if items.is_empty() || bounds.width <= 6.0 || bounds.height <= 6.0 {
+        return Vec::new();
+    }
+    let max_mag = items.iter().map(|i| i.delta_bytes.unsigned_abs()).max().unwrap_or(1).max(1) as f32;
+    let refs: Vec<&TreemapItem> = items.iter().collect();
+    let mut out = Vec::with_capacity(items.len());
+    partition_tiles(&refs, bounds, max_mag, &mut out);
+    out
+}
+
+fn partition_tiles(items: &[&TreemapItem], rect: Rectangle, max_mag: f32, out: &mut Vec<TreemapRect>) {
+    if items.is_empty() || rect.width < 3.0 || rect.height < 3.0 {
+        return;
+    }
+    if items.len() == 1 {
+        let it = items[0];
+        let rank_ratio = (it.delta_bytes.unsigned_abs() as f32 / max_mag).clamp(0.15, 1.0);
+        out.push(TreemapRect { path: it.path.clone(), label: it.label.clone(), delta_bytes: it.delta_bytes, is_estimated: it.is_estimated, rect, rank_ratio });
+        return;
+    }
+    let total: f64 = items.iter().map(|i| i.delta_bytes.unsigned_abs().max(1) as f64).sum::<f64>().max(1.0);
+    let mut acc = 0.0;
+    let mut split = 1usize;
+    for (idx, it) in items.iter().enumerate() {
+        acc += it.delta_bytes.unsigned_abs().max(1) as f64;
+        if acc >= total * 0.5 || idx + 1 == items.len() - 1 {
+            split = (idx + 1).clamp(1, items.len() - 1);
+            break;
+        }
+    }
+    let left_w: f64 = items[..split].iter().map(|i| i.delta_bytes.unsigned_abs().max(1) as f64).sum();
+    let ratio = (left_w / total).clamp(0.08, 0.92) as f32;
+    let (r1, r2) = if rect.width >= rect.height {
+        let w1 = rect.width * ratio;
+        (Rectangle::new(Point::new(rect.x, rect.y), Size::new(w1, rect.height)), Rectangle::new(Point::new(rect.x + w1, rect.y), Size::new(rect.width - w1, rect.height)))
+    } else {
+        let h1 = rect.height * ratio;
+        (Rectangle::new(Point::new(rect.x, rect.y), Size::new(rect.width, h1)), Rectangle::new(Point::new(rect.x, rect.y + h1), Size::new(rect.width, rect.height - h1)))
+    };
+    partition_tiles(&items[..split], r1, max_mag, out);
+    partition_tiles(&items[split..], r2, max_mag, out);
+}
+
+fn short_treemap_label(path: &str) -> String {
+    let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    } else {
+        path.to_string()
+    }
+}
+
+fn tile_color(delta_bytes: i64, rank_ratio: f32, hovered: bool) -> Color {
+    let boost = if hovered { 0.10 } else { 0.0 };
+    if delta_bytes > 0 {
+        let r = (0.50 + 0.45 * rank_ratio + boost).min(1.0);
+        let g = (0.18 + 0.16 * rank_ratio + boost * 0.5).min(0.65);
+        let b = (0.18 + 0.12 * rank_ratio + boost * 0.4).min(0.60);
+        Color::from_rgb(r, g, b)
+    } else {
+        let r = (0.14 + 0.08 * rank_ratio + boost * 0.4).min(0.45);
+        let g = (0.36 + 0.28 * rank_ratio + boost).min(0.85);
+        let b = (0.20 + 0.12 * rank_ratio + boost * 0.5).min(0.55);
+        Color::from_rgb(r, g, b)
+    }
+}
+
+/// Interactive `Delta Treemap (Space Change %)` canvas widget matching `docs/ui.txt`.
+pub struct DeltaTreemapCanvas {
+    pub drive: String,
+    pub items: Vec<TreemapItem>,
+    pub selected_path: Option<String>,
+}
+
+impl canvas::Program<Message> for DeltaTreemapCanvas {
+    type State = ();
+
+    fn update(&self, _state: &mut Self::State, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Message>> {
+        let Event::Mouse(mouse_event) = event else { return None; };
+        match mouse_event {
+            mouse::Event::CursorMoved { .. } => {
+                if cursor.is_over(bounds) { Some(canvas::Action::request_redraw()) } else { None }
+            }
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let pos = cursor.position_in(bounds)?;
+                let tiles = compute_treemap_layout(&self.items, Rectangle::new(Point::ORIGIN, bounds.size()));
+                let hit = tiles.into_iter().find(|t| t.rect.contains(pos))?;
+                Some(canvas::Action::publish(Message::SelectInspectFolder { drive: self.drive.clone(), path: hit.path }).and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(&self, _state: &Self::State, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, cursor: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), SURFACE);
+        let hover_pos = cursor.position_in(bounds);
+        let tiles = compute_treemap_layout(&self.items, Rectangle::new(Point::ORIGIN, bounds.size()));
+        let mut tooltip: Option<(String, i64)> = None;
+        for tile in &tiles {
+            let inset = Rectangle::new(Point::new(tile.rect.x + 2.0, tile.rect.y + 2.0), Size::new((tile.rect.width - 4.0).max(1.0), (tile.rect.height - 4.0).max(1.0)));
+            let hovered = hover_pos.is_some_and(|p| inset.contains(p));
+            let selected = self.selected_path.as_deref() == Some(tile.path.as_str());
+            let shape = Path::rounded_rectangle(inset.position(), inset.size(), Radius::from(5.0));
+            frame.fill(&shape, tile_color(tile.delta_bytes, tile.rank_ratio, hovered));
+            let border_col = if selected { SELECTION_BLUE } else if hovered { INK_PRIMARY } else if tile.is_estimated { ESTIMATE_AMBER } else { CANVAS_BG };
+            frame.stroke(&shape, Stroke::default().with_color(border_col).with_width(if selected || hovered { 2.0 } else { 1.0 }));
+            if inset.width >= 78.0 && inset.height >= 44.0 {
+                let max_chars = ((inset.width - 12.0) / 6.8).max(5.0) as usize;
+                let line1 = truncate_label(&tile.label, max_chars);
+                let line2 = format!("({})", format_signed_bytes(tile.delta_bytes));
+                let est_w1 = line1.chars().count() as f32 * 6.4;
+                let est_w2 = line2.chars().count() as f32 * 6.4;
+                let cx = inset.x + inset.width * 0.5;
+                let cy = inset.y + inset.height * 0.5;
+                frame.fill_text(Text { content: line1, position: Point::new((cx - est_w1 * 0.5).max(inset.x + 6.0), cy - 14.0), color: INK_PRIMARY, size: iced::Pixels(12.0), ..Text::default() });
+                frame.fill_text(Text { content: line2, position: Point::new((cx - est_w2 * 0.5).max(inset.x + 6.0), cy + 3.0), color: Color::from_rgba(0.95, 0.97, 0.99, 0.90), size: iced::Pixels(11.5), font: Font::MONOSPACE, ..Text::default() });
+            }
+            if hovered {
+                tooltip = Some((tile.path.clone(), tile.delta_bytes));
+            }
+        }
+        if let Some((path, delta)) = tooltip {
+            let tip = format!("{}  ({})", truncate_label(&path, 52), format_signed_bytes(delta));
+            let tw = (tip.chars().count() as f32 * 6.6 + 16.0).min(bounds.width - 10.0);
+            let pill = Path::rounded_rectangle(Point::new(5.0, bounds.height - 26.0), Size::new(tw, 21.0), Radius::from(5.0));
+            frame.fill(&pill, Color::from_rgba(0.051, 0.067, 0.090, 0.94));
+            frame.stroke(&pill, Stroke::default().with_color(SELECTION_BLUE).with_width(1.0));
+            frame.fill_text(Text { content: tip, position: Point::new(12.0, bounds.height - 22.0), color: INK_PRIMARY, size: iced::Pixels(11.0), font: Font::MONOSPACE, ..Text::default() });
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(&self, _state: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        if cursor.is_over(bounds) { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars || max_chars <= 3 {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 3).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Renders the right-side `Delta Treemap (Space Change %)` panel matching `docs/ui.txt`.
+pub fn view_delta_treemap_panel<'a>(
+    drive: &'a str,
+    report: Option<&'a IntervalReport>,
+    max_depth: usize,
+    selected_path: Option<&'a str>,
+    lang: AppLanguage,
+) -> Element<'a, Message> {
+    let s = strings(lang);
+    let title = text(s.treemap_panel_title).size(15).color(INK_PRIMARY);
+    let items = report.map(|r| build_treemap_items(&r.top_folders, max_depth)).unwrap_or_default();
+    let body: Element<'a, Message> = if items.is_empty() {
+        container(text(s.label_no_changes).size(12).color(INK_MUTED)).center_x(Length::Fill).center_y(Length::Fill).into()
+    } else {
+        Canvas::new(DeltaTreemapCanvas {
+            drive: drive.to_string(),
+            items,
+            selected_path: selected_path.map(ToString::to_string),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    };
+    let legend = container(
+        row![
+            text(s.treemap_legend_red).size(11).color(GROWTH_RED),
+            text("|").size(11).color(INK_MUTED),
+            text(s.treemap_legend_green).size(11).color(REDUCTION_GREEN),
+            text("|").size(11).color(INK_MUTED),
+            text(s.treemap_legend_area).size(11).color(INK_MUTED),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .center_x(Length::Fill);
+    container(column![title, body, legend].spacing(10).width(Length::Fill).height(Length::Fill))
+        .padding(14)
+        .width(Length::FillPortion(47))
+        .height(Length::Fixed(375.0))
+        .style(panel_style)
+        .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spacemeter_core::Frn;
+
+    #[test]
+    fn computes_treemap_area_proportional_to_absolute_delta() {
+        let folders = vec![
+            AggregatedFolderDelta { dir_frn: Frn(1), path_hint: r"C:\Docker\wsl".to_string(), delta_bytes: 8_100_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            AggregatedFolderDelta { dir_frn: Frn(2), path_hint: r"C:\Windows\SoftwareDistribution".to_string(), delta_bytes: -1_900_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+        ];
+        let items = build_treemap_items(&folders, 5);
+        assert_eq!(items.len(), 2);
+        let rects = compute_treemap_layout(&items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 300.0)));
+        assert_eq!(rects.len(), 2);
+        let a0 = rects[0].rect.width * rects[0].rect.height;
+        let a1 = rects[1].rect.width * rects[1].rect.height;
+        assert!((a0 + a1 - 150_000.0).abs() < 1.0);
+        assert!(a0 > a1 * 3.5);
+    }
+}
