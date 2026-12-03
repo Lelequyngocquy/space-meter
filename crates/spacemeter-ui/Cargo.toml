@@ -1,0 +1,26 @@
+[package]
+name = "spacemeter-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "spacemeter_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spacemeter-ui"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+iced.workspace = true
+serde.workspace = true
+spacemeter-core = { path = "../spacemeter-core" }
+toml.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+spacemeter-service = { path = "../spacemeter-service" }
+tempfile.workspace = true

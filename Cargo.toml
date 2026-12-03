@@ -5,6 +5,7 @@ members = [
     "crates/spacemeter-cli",
     "crates/spacemeter-service",
     "crates/spacemeter-tray",
+    "crates/spacemeter-ui",
 ]
 
 [workspace.package]
@@ -15,6 +16,7 @@ authors = ["SpaceMeter Contributors"]
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "canvas", "advanced-shaping", "smol"] }
 postcard = { version = "1", features = ["alloc"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
