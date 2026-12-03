@@ -1,3 +1,5 @@
+use crate::model::{Frn, FrnEntry};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Returns default SpaceMeter data directory (%ProgramData%\SpaceMeter).
@@ -77,6 +79,43 @@ impl PathExcluder {
         }
         false
     }
+
+    /// Filters out baseline entries whose resolved paths lie under excluded prefixes.
+    pub fn filter_baseline_entries(&self, drive_letter: &str, entries: Vec<FrnEntry>) -> Vec<FrnEntry> {
+        let lookup: HashMap<Frn, (Frn, &str)> = entries.iter().map(|e| (e.frn, (e.parent_frn, e.name.as_str()))).collect();
+        let mut cache: HashMap<Frn, String> = HashMap::with_capacity(entries.len() / 4);
+        let excluded_frns: HashSet<Frn> = entries
+            .iter()
+            .filter_map(|e| {
+                let resolved = resolve_in_memory_path(drive_letter, e.frn, &lookup, &mut cache);
+                if self.is_excluded(&resolved) { Some(e.frn) } else { None }
+            })
+            .collect();
+        entries.into_iter().filter(|e| !excluded_frns.contains(&e.frn)).collect()
+    }
+}
+
+fn resolve_in_memory_path(drive_letter: &str, target: Frn, lookup: &HashMap<Frn, (Frn, &str)>, cache: &mut HashMap<Frn, String>) -> String {
+    if let Some(hit) = cache.get(&target) {
+        return hit.clone();
+    }
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut curr = target;
+    while visited.insert(curr) {
+        let Some(&(parent, name)) = lookup.get(&curr) else { break; };
+        if !name.is_empty() && name != "." && name != "\\" {
+            chain.push(name);
+        }
+        if parent == curr || parent.0 == 0 {
+            break;
+        }
+        curr = parent;
+    }
+    chain.reverse();
+    let full = if chain.is_empty() { format!(r"{drive_letter}\") } else { format!(r"{drive_letter}\{}", chain.join(r"\")) };
+    cache.insert(target, full.clone());
+    full
 }
 
 #[cfg(test)]
