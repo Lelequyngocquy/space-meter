@@ -188,6 +188,10 @@ impl Storage {
         self.db_path.as_deref()
     }
 
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Returns total bytes on disk for database + WAL + SHM files.
     pub fn db_size_bytes(&self) -> Result<u64> {
         let Some(path) = &self.db_path else { return Ok(0); };
