@@ -4,7 +4,7 @@ use spacemeter_core::{
     RootCauseMatcher, Storage, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
-use spacemeter_ui::{LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp, TimelinePreset};
+use spacemeter_ui::{IndexSelection, LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp, TimelinePreset};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -105,15 +105,15 @@ fn timeline_scrubber_live_scan_and_confirm_upgrade_estimated_storm_to_exact() {
     let started = Instant::now();
     let range = QueryRange { start_ts: now - 3600, end_ts: now + 60 };
     let report = client.query_interval("C:", range, 100, 50).unwrap();
-    let buckets = client.query_timeline("C:", range, 48).unwrap();
+    let series = client.query_folder_series("C:", range, 5, 24).unwrap();
     assert!(started.elapsed() < Duration::from_millis(100));
     assert!(report.has_estimated);
-    assert_eq!(buckets.len(), 48);
-    assert!(buckets.iter().any(|b| b.growth_bytes > 0 && b.has_estimated));
+    assert_eq!(series.point_timestamps.len(), 25);
+    assert!(series.has_estimated);
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     app.apply_snapshot(client.fetch_snapshot());
     let _ = app.update(Message::IntervalLoaded(Ok(report)));
-    let _ = app.update(Message::TimelineLoaded(Ok(buckets)));
+    let _ = app.update(Message::FolderSeriesLoaded(Ok(series)));
     assert!(app.has_unconfirmed_estimates());
     let confirm = client.trigger_confirm("C:", None).unwrap();
     assert!(confirm.confirmed_frns >= 500);
@@ -122,7 +122,7 @@ fn timeline_scrubber_live_scan_and_confirm_upgrade_estimated_storm_to_exact() {
     assert_eq!(exact_report.top_folders[0].delta_bytes, 600 * 8192);
     let _ = app.update(Message::SelectPreset(TimelinePreset::Last24h));
     assert_eq!(app.timeline_preset, TimelinePreset::Last24h);
-    let _ = app.update(Message::TimelineRangeSelected(QueryRange { start_ts: now - 900, end_ts: now - 300 }));
+    let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(2, 10, 25)));
     assert_eq!(app.timeline_preset, TimelinePreset::Custom);
     server.signal_stop();
     let _ = handle.join();

@@ -110,7 +110,7 @@ fn ui_client_connects_over_named_pipe_handles_offline_and_switches_language_dyna
     let _ = app.update(Message::LoadingTick);
     assert!(app.loading_phase > prev_phase);
     let _ = app.update(Message::IntervalLoaded(Err(IpcError::Protocol("transient".to_string()))));
-    let _ = app.update(Message::TimelineLoaded(Ok(Vec::new())));
+    let _ = app.update(Message::FolderSeriesLoaded(Err(IpcError::Protocol("transient".to_string()))));
     assert!(!app.is_loading_any());
     assert!(app.loading_message().is_none());
     let _ = app.update(Message::SelectDrive(DriveChoice { drive_letter: "C:".to_string(), total_bytes: 0 }));

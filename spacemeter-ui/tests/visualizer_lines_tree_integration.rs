@@ -7,9 +7,9 @@ use spacemeter_core::{
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::theme::{delta_color, GROWTH_RED, REDUCTION_GREEN};
 use spacemeter_ui::{
-    build_changed_depth_tree, build_treemap_items, compute_treemap_layout, extract_peak_callouts,
-    resolve_root_cause_detail, DriveChoice, InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient,
-    SpaceMeterApp, TreeBuildConfig, TreeSortMode,
+    build_changed_depth_tree, build_treemap_items, compute_treemap_layout, resolve_root_cause_detail, DriveChoice,
+    InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp, TreeBuildConfig,
+    TreeSortMode,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -119,14 +119,13 @@ fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_tree
     let _ = client.trigger_sync("C:", true).unwrap();
     let range = QueryRange { start_ts: now - 7200, end_ts: now + 60 };
     let interval = client.query_interval("C:", range, 200, 50).unwrap();
-    let buckets = client.query_timeline("C:", range, 36).unwrap();
+    let series = client.query_folder_series("C:", range, 10, 24).unwrap();
     assert_eq!(interval.total_added_bytes, (120 * MIB) as i64);
     assert_eq!(interval.total_removed_bytes, -((40 * MIB) as i64));
     assert_eq!(interval.tracked_delta_bytes, (80 * MIB) as i64);
     assert!(interval.monitored_events >= 2);
+    assert_eq!(series.series.len(), 2);
     let matcher = RootCauseMatcher::builtin();
-    let callouts = extract_peak_callouts(&buckets, &matcher, AppLanguage::En);
-    assert!(!callouts.is_empty());
     let tree_rows = build_changed_depth_tree(
         &interval.top_folders,
         &TreeBuildConfig {

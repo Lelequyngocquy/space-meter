@@ -13,7 +13,7 @@ use crate::theme::{
     divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme,
     strip_style, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
-use crate::timeline::{view_estimated_banner, view_timeline_panel, TimelinePanelProps, TimelinePreset};
+use crate::timeline::{view_estimated_banner, view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode};
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
 use iced::clipboard;
@@ -22,7 +22,7 @@ use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
     default_rules_path, enumerate_fixed_ntfs_volumes, normalize_drive_letter, AppConfig, AppLanguage, AutoUpdateMode,
-    ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary, TimelineBucket,
+    ConfirmSummary, FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -74,12 +74,15 @@ pub enum Message {
     LoadingTick,
     SnapshotLoaded(Result<ServiceSnapshot, IpcError>),
     IntervalLoaded(Result<IntervalReport, IpcError>),
-    TimelineLoaded(Result<Vec<TimelineBucket>, IpcError>),
+    FolderSeriesLoaded(Result<FolderSeriesReport, IpcError>),
     SwitchView(ActiveView),
     SelectDrive(DriveChoice),
     SelectPreset(TimelinePreset),
-    TimelineRangeSelected(QueryRange),
+    ChartSelectionChanged(IndexSelection),
     SetMaxDepth(usize),
+    SetChartScale(YScaleMode),
+    ToggleSeriesVisibility(String),
+    ShowAllSeries,
     SearchQueryChanged(String),
     TreeToggleExpand(String),
     SelectInspectFolder { drive: String, path: String },
@@ -132,9 +135,12 @@ pub struct SpaceMeterApp {
     pub inspected_target: Option<InspectedTarget>,
     pub timeline_preset: TimelinePreset,
     pub overview_range: QueryRange,
+    pub chart_selection: IndexSelection,
+    pub chart_scale_mode: YScaleMode,
+    pub hidden_series: HashSet<String>,
     pub selected_range: QueryRange,
     pub interval_report: Option<IntervalReport>,
-    pub timeline_buckets: Vec<TimelineBucket>,
+    pub folder_series: Option<FolderSeriesReport>,
     pub settings_draft: SettingsDraft,
     pub available_drives: Vec<String>,
     pub saving_system_settings: bool,
@@ -182,10 +188,13 @@ impl SpaceMeterApp {
             search_query: String::new(),
             inspected_target,
             timeline_preset: preset,
-            overview_range: preset.overview_range(now_ts),
-            selected_range: preset.selection_range(now_ts),
+            overview_range: preset.chart_range(now_ts),
+            chart_selection: IndexSelection::full(preset.point_count()),
+            chart_scale_mode: YScaleMode::Linear,
+            hidden_series: HashSet::new(),
+            selected_range: preset.chart_range(now_ts),
             interval_report: None,
-            timeline_buckets: Vec::new(),
+            folder_series: None,
             available_drives,
             saving_system_settings: false,
             settings_hydrated: false,
@@ -263,8 +272,10 @@ impl SpaceMeterApp {
                     self.selected_drive = snap.status.volumes.first().map(|v| v.drive_letter.clone());
                 }
                 if self.timeline_preset != TimelinePreset::Custom {
-                    self.overview_range = self.timeline_preset.overview_range(self.now_ts);
-                    self.selected_range = self.timeline_preset.selection_range(self.now_ts);
+                    let chart_r = self.timeline_preset.chart_range(self.now_ts);
+                    self.overview_range = chart_r;
+                    self.selected_range = chart_r;
+                    self.chart_selection = IndexSelection::full(self.timeline_preset.point_count());
                 }
                 for vol in &snap.status.volumes {
                     let norm = normalize_drive_letter(&vol.drive_letter);
@@ -305,9 +316,10 @@ impl SpaceMeterApp {
         let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
         self.is_loading_interval = true;
         self.is_loading_timeline = true;
+        let segments = self.timeline_preset.segment_count();
         Task::batch([
             fetch_interval_task(self.client.clone(), drive.clone(), self.selected_range),
-            fetch_timeline_task(self.client.clone(), drive, self.overview_range),
+            fetch_folder_series_task(self.client.clone(), drive, self.overview_range, self.max_depth, segments),
         ])
     }
 
@@ -342,10 +354,10 @@ impl SpaceMeterApp {
                 }
                 Task::none()
             }
-            Message::TimelineLoaded(res) => {
+            Message::FolderSeriesLoaded(res) => {
                 self.is_loading_timeline = false;
                 match res {
-                    Ok(buckets) => self.timeline_buckets = buckets,
+                    Ok(report) => self.folder_series = Some(report),
                     Err(err) => self.status_notice = Some(err.to_string()),
                 }
                 Task::none()
@@ -358,25 +370,40 @@ impl SpaceMeterApp {
                 self.selected_drive = Some(normalize_drive_letter(&choice.drive_letter));
                 self.inspected_target = None;
                 self.interval_report = None;
-                self.timeline_buckets.clear();
+                self.folder_series = None;
+                self.hidden_series.clear();
                 self.reload_active_drive_data()
             }
             Message::SelectPreset(preset) => {
                 self.now_ts = unix_now();
                 self.timeline_preset = preset;
-                self.overview_range = preset.overview_range(self.now_ts);
-                self.selected_range = preset.selection_range(self.now_ts);
+                let chart_r = preset.chart_range(self.now_ts);
+                self.overview_range = chart_r;
+                self.selected_range = chart_r;
+                self.chart_selection = IndexSelection::full(preset.point_count());
                 self.reload_active_drive_data()
             }
-            Message::TimelineRangeSelected(range) => {
-                self.timeline_preset = TimelinePreset::Custom;
-                self.selected_range = range;
-                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
-                self.is_loading_interval = true;
-                fetch_interval_task(self.client.clone(), drive, range)
+            Message::ChartSelectionChanged(sel) => {
+                self.chart_selection = sel;
+                Task::none()
             }
             Message::SetMaxDepth(depth) => {
                 self.max_depth = depth.clamp(1, 10);
+                self.hidden_series.clear();
+                Task::none()
+            }
+            Message::SetChartScale(mode) => {
+                self.chart_scale_mode = mode;
+                Task::none()
+            }
+            Message::ToggleSeriesVisibility(path) => {
+                if !self.hidden_series.remove(&path) {
+                    self.hidden_series.insert(path);
+                }
+                Task::none()
+            }
+            Message::ShowAllSeries => {
+                self.hidden_series.clear();
                 Task::none()
             }
             Message::SearchQueryChanged(q) => {
@@ -638,15 +665,19 @@ impl SpaceMeterApp {
             return column![top_bar, settings_panel].spacing(12).width(Length::Fill).height(Length::Fill).into();
         }
         let drive = self.selected_drive.as_deref().unwrap_or("C:");
-        let has_gap = self.interval_report.as_ref().is_some_and(|r| !r.resync_gaps.is_empty());
+        let has_gap = self.folder_series.as_ref().is_some_and(|r| !r.resync_gaps.is_empty())
+            || self.interval_report.as_ref().is_some_and(|r| !r.resync_gaps.is_empty());
         let line_chart = view_timeline_panel(TimelinePanelProps {
-            buckets: &self.timeline_buckets,
-            overview: self.overview_range,
-            selected: self.selected_range,
+            series_report: self.folder_series.as_ref(),
+            fallback_range: self.overview_range,
+            fallback_segments: self.timeline_preset.segment_count(),
+            selection: self.chart_selection,
+            max_depth: self.max_depth,
+            scale_mode: self.chart_scale_mode,
+            hidden_series: &self.hidden_series,
             has_resync_gap: has_gap,
             is_loading: self.is_loading_timeline || self.is_syncing,
             loading_phase: self.loading_phase,
-            matcher: &self.matcher,
             lang: self.language,
         });
         let selected_path = self.inspected_target.as_ref().map(|InspectedTarget::Folder { path, .. }| path.as_str());
@@ -794,8 +825,8 @@ fn fetch_interval_task(client: NamedPipeClient, drive: String, range: QueryRange
     Task::perform(spawn_blocking(move || client.query_interval(&drive, range, 500, 100)), Message::IntervalLoaded)
 }
 
-fn fetch_timeline_task(client: NamedPipeClient, drive: String, range: QueryRange) -> Task<Message> {
-    Task::perform(spawn_blocking(move || client.query_timeline(&drive, range, 48)), Message::TimelineLoaded)
+fn fetch_folder_series_task(client: NamedPipeClient, drive: String, range: QueryRange, max_depth: usize, segments: usize) -> Task<Message> {
+    Task::perform(spawn_blocking(move || client.query_folder_series(&drive, range, max_depth, segments)), Message::FolderSeriesLoaded)
 }
 
 fn unix_now() -> i64 {
