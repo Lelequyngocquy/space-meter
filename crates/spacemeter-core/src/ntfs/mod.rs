@@ -1,7 +1,9 @@
 pub mod mft;
+pub mod priority;
 pub mod usn;
 pub mod volume;
 
+pub use priority::BackgroundPriorityGuard;
 pub use volume::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, FixedNtfsVolume};
 
 use crate::error::Result;

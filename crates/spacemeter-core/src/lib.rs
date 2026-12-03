@@ -5,9 +5,9 @@ pub mod ntfs;
 pub mod path_filter;
 pub mod storage;
 
-pub use engine::{SyncConfig, SyncEngine, SyncSummary};
+pub use engine::{ConfirmSummary, SyncConfig, SyncEngine, SyncSummary};
 pub use error::{CoreError, Result};
 pub use model::*;
-pub use ntfs::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, FixedNtfsVolume, NtfsBackend};
+pub use ntfs::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, BackgroundPriorityGuard, FixedNtfsVolume, NtfsBackend};
 pub use path_filter::{default_data_dir, normalize_windows_path, PathExcluder};
 pub use storage::{normalize_drive_letter, AggregatedFolderDelta, IntervalReport, Storage, SyncCommitBatch};

@@ -1,13 +1,16 @@
 pub mod coalesce;
+pub mod estimator;
 pub mod reconcile;
 
 use crate::engine::coalesce::{coalesce_usn_records, is_watched_long_lived_file, CoalescedFrnChange};
+use crate::engine::estimator::{build_estimation_plan, compute_calibration_scale, should_use_estimation};
 use crate::engine::reconcile::reconcile_mft_diff;
 use crate::error::{CoreError, Result};
 use crate::model::{
     ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, SyncKind, VolumeBackend,
     VolumeInfo, VolumeSnapshot,
 };
+use crate::ntfs::BackgroundPriorityGuard;
 use crate::path_filter::PathExcluder;
 use crate::storage::{normalize_drive_letter, Storage, SyncCommitBatch};
 use serde::{Deserialize, Serialize};
@@ -43,6 +46,15 @@ pub struct SyncSummary {
     pub new_last_usn: i64,
 }
 
+/// Summary returned after upgrading estimated entries to exact measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmSummary {
+    pub drive_letter: String,
+    pub confirmed_frns: usize,
+    pub removed_missing_frns: usize,
+    pub correction_delta_bytes: i64,
+}
+
 /// Coordinates NTFS/backend volume syncing, edge cases, and atomic SQLite commits.
 pub struct SyncEngine<'a, B: VolumeBackend> {
     backend: &'a B,
@@ -56,6 +68,11 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
     /// Creates a new sync engine bound to a volume backend and persistent storage.
     pub fn new(backend: &'a B, storage: &'a mut Storage, excluder: PathExcluder, config: SyncConfig) -> Self {
         Self { backend, storage, excluder, config, dirty_open_files: HashSet::new() }
+    }
+
+    /// Returns read-only access to the underlying SQLite storage.
+    pub fn storage(&self) -> &Storage {
+        self.storage
     }
 
     /// Returns currently tracked long-lived open FRNs awaiting close events.
@@ -103,8 +120,20 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         Ok(vol_info)
     }
 
-    /// Runs an incremental USN sync cycle, falling back to MFT reconciliation on USN wrap-around.
+    /// Runs an incremental USN sync cycle (Estimate-First on file storms unless `force_exact`).
     pub fn sync_volume(&mut self, drive_letter: &str, sync_kind: SyncKind, now_ts: Option<i64>) -> Result<SyncSummary> {
+        self.sync_volume_with_mode(drive_letter, sync_kind, false, now_ts)
+    }
+
+    /// Runs an incremental USN sync cycle with explicit control over Exact vs Estimate-First mode.
+    pub fn sync_volume_with_mode(
+        &mut self,
+        drive_letter: &str,
+        sync_kind: SyncKind,
+        force_exact: bool,
+        now_ts: Option<i64>,
+    ) -> Result<SyncSummary> {
+        let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
         let drive = normalize_drive_letter(drive_letter);
         let vol = self.storage.get_volume_by_drive(&drive)?.ok_or_else(|| CoreError::VolumeNotFound(drive.clone()))?;
         let ts = now_ts.unwrap_or_else(unix_now);
@@ -123,32 +152,71 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             Err(err) => return Err(err),
         };
         let (changes, cancelled_transient) = coalesce_usn_records(&records);
-        let mut dir_deltas: HashMap<Frn, (i64, i64)> = HashMap::new();
+        let mut dir_deltas: HashMap<Frn, (i64, i64, bool)> = HashMap::new();
         let mut upserted_frns: Vec<FrnEntry> = Vec::new();
         let mut deleted_frns: Vec<Frn> = Vec::new();
         let mut file_events: Vec<FileEvent> = Vec::new();
         let mut touched_frns: HashSet<Frn> = HashSet::new();
         let mut tracked_delta_bytes = 0i64;
-        for change in &changes {
-            touched_frns.insert(change.frn);
-            self.apply_exact_change(
-                &vol,
-                change,
-                ts,
-                &mut dir_deltas,
-                &mut upserted_frns,
-                &mut deleted_frns,
-                &mut file_events,
-                &mut tracked_delta_bytes,
-            )?;
+        let mut estimated_entries = 0usize;
+        let os_used_delta = prev_snap.as_ref().map(|s| (s.free_bytes as i64) - (space.free_bytes as i64));
+        if should_use_estimation(changes.len(), force_exact, &self.config) {
+            let plan = build_estimation_plan(&changes, &self.config);
+            for idx in plan.exact_indices {
+                let change = &changes[idx];
+                touched_frns.insert(change.frn);
+                self.apply_exact_change(&vol, change, ts, &mut dir_deltas, &mut upserted_frns, &mut deleted_frns, &mut file_events, &mut tracked_delta_bytes)?;
+            }
+            let mut raw_est_records: Vec<(Frn, &CoalescedFrnChange, ClusterCount, i64)> = Vec::new();
+            let mut raw_est_total_bytes = 0i64;
+            for (dir_frn, storm) in plan.storm_dirs {
+                let mut sample_clusters_sum = 0u64;
+                let mut sample_measured = 0u64;
+                for idx in storm.sample_indices {
+                    let change = &changes[idx];
+                    touched_frns.insert(change.frn);
+                    let before_len = upserted_frns.len();
+                    self.apply_exact_change(&vol, change, ts, &mut dir_deltas, &mut upserted_frns, &mut deleted_frns, &mut file_events, &mut tracked_delta_bytes)?;
+                    if upserted_frns.len() > before_len {
+                        sample_clusters_sum += upserted_frns.last().unwrap().allocated_clusters.0 as u64;
+                        sample_measured += 1;
+                    }
+                }
+                let mean_clusters = if sample_measured > 0 { (sample_clusters_sum / sample_measured).min(u32::MAX as u64) as u32 } else { 1 };
+                for idx in storm.unsampled_indices {
+                    let change = &changes[idx];
+                    touched_frns.insert(change.frn);
+                    let old_clusters = self.storage.get_frn(vol.volume_id, change.frn)?.map(|o| o.allocated_clusters).unwrap_or(ClusterCount(0));
+                    let est_clusters = ClusterCount(mean_clusters);
+                    let raw_delta = ClusterCount::delta_bytes(old_clusters, est_clusters, vol.cluster_size);
+                    raw_est_total_bytes += raw_delta;
+                    raw_est_records.push((dir_frn, change, old_clusters, mean_clusters as i64));
+                }
+            }
+            let scale = compute_calibration_scale(os_used_delta, tracked_delta_bytes, raw_est_total_bytes);
+            for (dir_frn, change, old_clusters, mean_clusters) in raw_est_records {
+                let scaled = ((mean_clusters as f64) * scale).round().clamp(0.0, u32::MAX as f64) as u32;
+                let est_clusters = ClusterCount(scaled);
+                let delta = ClusterCount::delta_bytes(old_clusters, est_clusters, vol.cluster_size);
+                let slot = dir_deltas.entry(dir_frn).or_insert((0, 0, false));
+                slot.0 += delta;
+                slot.2 = true;
+                tracked_delta_bytes += delta;
+                estimated_entries += 1;
+                upserted_frns.push(FrnEntry { frn: change.frn, parent_frn: dir_frn, name: change.latest_name.clone(), allocated_clusters: est_clusters, is_dir: false, estimate_status: EstimateStatus::Estimated, hardlink_count: 1 });
+            }
+        } else {
+            for change in &changes {
+                touched_frns.insert(change.frn);
+                self.apply_exact_change(&vol, change, ts, &mut dir_deltas, &mut upserted_frns, &mut deleted_frns, &mut file_events, &mut tracked_delta_bytes)?;
+            }
         }
         let extra_dirty: Vec<Frn> = self.dirty_open_files.iter().copied().filter(|f| !touched_frns.contains(f)).collect();
         for frn in extra_dirty {
             self.probe_dirty_open_frn(&vol, frn, ts, &mut dir_deltas, &mut upserted_frns, &mut file_events, &mut tracked_delta_bytes)?;
         }
         let folder_deltas = self.materialize_folder_deltas(&vol, ts, &dir_deltas)?;
-        let os_used_delta = prev_snap.as_ref().map(|s| (s.free_bytes as i64) - (space.free_bytes as i64)).unwrap_or(tracked_delta_bytes);
-        let hidden_delta_bytes = os_used_delta - tracked_delta_bytes;
+        let hidden_delta_bytes = os_used_delta.unwrap_or(tracked_delta_bytes) - tracked_delta_bytes;
         let snapshot = VolumeSnapshot {
             volume_id: vol.volume_id,
             ts,
@@ -179,9 +247,85 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             file_events_count: file_events.len(),
             cancelled_transient_count: cancelled_transient,
             dirty_open_tracked: self.dirty_open_files.len(),
-            estimated_entries: 0,
+            estimated_entries,
             new_last_usn,
         })
+    }
+
+    /// Upgrades estimated FRN entries (volume-wide or under `target_dir_frn`) to exact measurements.
+    pub fn confirm_estimates(&mut self, drive_letter: &str, target_dir_frn: Option<Frn>, now_ts: Option<i64>) -> Result<ConfirmSummary> {
+        let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
+        let drive = normalize_drive_letter(drive_letter);
+        let vol = self.storage.get_volume_by_drive(&drive)?.ok_or_else(|| CoreError::VolumeNotFound(drive.clone()))?;
+        let ts = now_ts.unwrap_or_else(unix_now);
+        let allowed_dirs = match target_dir_frn {
+            Some(root_dir) => Some(self.collect_subtree_dirs(vol.volume_id, root_dir)?),
+            None => None,
+        };
+        let estimated = self.storage.list_estimated_frns(vol.volume_id)?;
+        let mut updated_frns = Vec::new();
+        let mut deleted_frns = Vec::new();
+        let mut dir_corrections: HashMap<Frn, i64> = HashMap::new();
+        let mut total_correction = 0i64;
+        for entry in estimated {
+            if let Some(ref allowed) = allowed_dirs {
+                if !allowed.contains(&entry.parent_frn) {
+                    continue;
+                }
+            }
+            match self.backend.query_allocated_size(&drive, entry.frn)? {
+                Some((exact_bytes, hardlinks)) => {
+                    let exact_clusters = ClusterCount::from_bytes(exact_bytes, vol.cluster_size)?;
+                    let diff = ClusterCount::delta_bytes(entry.allocated_clusters, exact_clusters, vol.cluster_size);
+                    if diff != 0 {
+                        *dir_corrections.entry(entry.parent_frn).or_insert(0) += diff;
+                        total_correction += diff;
+                    }
+                    updated_frns.push(FrnEntry { frn: entry.frn, parent_frn: entry.parent_frn, name: entry.name, allocated_clusters: exact_clusters, is_dir: entry.is_dir, estimate_status: EstimateStatus::Exact, hardlink_count: hardlinks });
+                }
+                None => {
+                    let old_bytes = entry.allocated_clusters.to_bytes(vol.cluster_size) as i64;
+                    if old_bytes != 0 {
+                        *dir_corrections.entry(entry.parent_frn).or_insert(0) -= old_bytes;
+                        total_correction -= old_bytes;
+                    }
+                    deleted_frns.push(entry.frn);
+                }
+            }
+        }
+        let mut correction_deltas = Vec::with_capacity(dir_corrections.len());
+        for (dir_frn, delta_bytes) in dir_corrections {
+            if delta_bytes == 0 {
+                continue;
+            }
+            let path_hint = self.storage.resolve_path(vol.volume_id, &drive, dir_frn)?;
+            correction_deltas.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None });
+        }
+        let confirmed_dirs_vec: Option<Vec<Frn>> = allowed_dirs.map(|s| s.into_iter().collect());
+        let snapshot = if total_correction != 0 {
+            let space = self.backend.query_space(&drive)?;
+            Some(VolumeSnapshot { volume_id: vol.volume_id, ts, total_bytes: space.total_bytes, free_bytes: space.free_bytes, tracked_delta_bytes: total_correction, hidden_delta_bytes: -total_correction, sync_kind: SyncKind::Live })
+        } else {
+            None
+        };
+        self.storage.commit_confirmation(vol.volume_id, &updated_frns, &deleted_frns, confirmed_dirs_vec.as_deref(), &correction_deltas, snapshot.as_ref())?;
+        Ok(ConfirmSummary { drive_letter: drive, confirmed_frns: updated_frns.len(), removed_missing_frns: deleted_frns.len(), correction_delta_bytes: total_correction })
+    }
+
+    fn collect_subtree_dirs(&self, volume_id: i64, root_dir: Frn) -> Result<HashSet<Frn>> {
+        let mut dirs = HashSet::new();
+        let mut stack = vec![root_dir];
+        while let Some(cur) = stack.pop() {
+            if !dirs.insert(cur) {
+                continue;
+            }
+            for child in self.storage.list_children(volume_id, cur)? {
+                if child.is_dir {
+                    stack.push(child.frn);
+                }
+            }
+        }
+        Ok(dirs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -190,7 +334,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         vol: &VolumeInfo,
         change: &CoalescedFrnChange,
         ts: i64,
-        dir_deltas: &mut HashMap<Frn, (i64, i64)>,
+        dir_deltas: &mut HashMap<Frn, (i64, i64, bool)>,
         upserted_frns: &mut Vec<FrnEntry>,
         deleted_frns: &mut Vec<Frn>,
         file_events: &mut Vec<FileEvent>,
@@ -209,7 +353,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             if let Some(old) = old_opt {
                 let old_bytes = old.allocated_clusters.to_bytes(vol.cluster_size) as i64;
                 if old_bytes > 0 {
-                    dir_deltas.entry(old.parent_frn).or_default().0 -= old_bytes;
+                    dir_deltas.entry(old.parent_frn).or_insert((0, 0, false)).0 -= old_bytes;
                     *tracked_delta_bytes -= old_bytes;
                     if old_bytes as u64 >= self.config.notable_file_threshold_bytes {
                         file_events.push(FileEvent { volume_id: vol.volume_id, bucket_ts: ts, frn: old.frn, parent_frn: old.parent_frn, file_name: old.name, delta_bytes: -old_bytes, event_kind: FileEventKind::Delete, estimate_status: old.estimate_status });
@@ -225,8 +369,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                     let subtree_clusters = self.storage.subtree_allocated_clusters(vol.volume_id, change.frn)?;
                     let moved_bytes = (subtree_clusters * vol.cluster_size as u64) as i64;
                     if moved_bytes > 0 {
-                        dir_deltas.entry(src_parent).or_default().1 -= moved_bytes;
-                        dir_deltas.entry(change.latest_parent).or_default().1 += moved_bytes;
+                        dir_deltas.entry(src_parent).or_insert((0, 0, false)).1 -= moved_bytes;
+                        dir_deltas.entry(change.latest_parent).or_insert((0, 0, false)).1 += moved_bytes;
                     }
                 }
             }
@@ -252,8 +396,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         if moved_across_dirs {
             if let Some(src_parent) = old_parent {
                 if old_bytes > 0 {
-                    dir_deltas.entry(src_parent).or_default().1 -= old_bytes;
-                    dir_deltas.entry(change.latest_parent).or_default().1 += old_bytes;
+                    dir_deltas.entry(src_parent).or_insert((0, 0, false)).1 -= old_bytes;
+                    dir_deltas.entry(change.latest_parent).or_insert((0, 0, false)).1 += old_bytes;
                     if old_bytes as u64 >= self.config.notable_file_threshold_bytes {
                         file_events.push(FileEvent { volume_id: vol.volume_id, bucket_ts: ts, frn: change.frn, parent_frn: change.latest_parent, file_name: change.latest_name.clone(), delta_bytes: old_bytes, event_kind: FileEventKind::Move, estimate_status: EstimateStatus::Exact });
                     }
@@ -261,7 +405,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             }
         }
         if net_delta != 0 {
-            dir_deltas.entry(change.latest_parent).or_default().0 += net_delta;
+            dir_deltas.entry(change.latest_parent).or_insert((0, 0, false)).0 += net_delta;
             *tracked_delta_bytes += net_delta;
             if net_delta.unsigned_abs() >= self.config.notable_file_threshold_bytes {
                 let kind = if old_opt.is_none() { FileEventKind::Create } else if net_delta > 0 { FileEventKind::Grow } else { FileEventKind::Shrink };
@@ -277,7 +421,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         vol: &VolumeInfo,
         frn: Frn,
         ts: i64,
-        dir_deltas: &mut HashMap<Frn, (i64, i64)>,
+        dir_deltas: &mut HashMap<Frn, (i64, i64, bool)>,
         upserted_frns: &mut Vec<FrnEntry>,
         file_events: &mut Vec<FileEvent>,
         tracked_delta_bytes: &mut i64,
@@ -292,7 +436,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let new_clusters = ClusterCount::from_bytes(new_alloc_bytes, vol.cluster_size)?;
         let net_delta = ClusterCount::delta_bytes(old.allocated_clusters, new_clusters, vol.cluster_size);
         if net_delta != 0 {
-            dir_deltas.entry(old.parent_frn).or_default().0 += net_delta;
+            dir_deltas.entry(old.parent_frn).or_insert((0, 0, false)).0 += net_delta;
             *tracked_delta_bytes += net_delta;
             if net_delta.unsigned_abs() >= self.config.notable_file_threshold_bytes {
                 let kind = if net_delta > 0 { FileEventKind::Grow } else { FileEventKind::Shrink };
@@ -359,14 +503,15 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         })
     }
 
-    fn materialize_folder_deltas(&self, vol: &VolumeInfo, ts: i64, dir_deltas: &HashMap<Frn, (i64, i64)>) -> Result<Vec<FolderDelta>> {
+    fn materialize_folder_deltas(&self, vol: &VolumeInfo, ts: i64, dir_deltas: &HashMap<Frn, (i64, i64, bool)>) -> Result<Vec<FolderDelta>> {
         let mut result = Vec::with_capacity(dir_deltas.len());
-        for (&dir_frn, &(delta_bytes, moved_bytes)) in dir_deltas {
+        for (&dir_frn, &(delta_bytes, moved_bytes, is_est)) in dir_deltas {
             if delta_bytes == 0 && moved_bytes == 0 {
                 continue;
             }
             let path_hint = self.storage.resolve_path(vol.volume_id, &vol.drive_letter, dir_frn)?;
-            result.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status: EstimateStatus::Exact, root_cause_id: None });
+            let estimate_status = if is_est { EstimateStatus::Estimated } else { EstimateStatus::Exact };
+            result.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status, root_cause_id: None });
         }
         Ok(result)
     }
