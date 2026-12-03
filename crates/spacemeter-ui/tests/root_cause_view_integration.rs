@@ -1,0 +1,96 @@
+use spacemeter_core::{
+    AggregatedFolderDelta, AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, IntervalReport,
+    PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, UsnJournalState, VolumeBackend,
+    VolumeSpaceInfo,
+};
+use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
+use spacemeter_ui::{
+    build_explorer_args, build_root_cause_cards, folder_ignore_pattern, ActiveView, LaunchOptions, Message,
+    NamedPipeClient, ServiceClient, SpaceMeterApp,
+};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use tempfile::tempdir;
+
+struct ZeroIdle;
+impl IdleDetector for ZeroIdle {
+    fn idle_seconds(&self) -> u64 {
+        0
+    }
+}
+
+struct StaticBackend;
+impl VolumeBackend for StaticBackend {
+    fn query_space(&self, _drive_letter: &str) -> Result<VolumeSpaceInfo> {
+        Ok(VolumeSpaceInfo { total_bytes: 250 * 1_073_741_824, free_bytes: 120 * 1_073_741_824, cluster_size: 4096 })
+    }
+    fn query_usn_journal(&self, _drive_letter: &str) -> Result<UsnJournalState> {
+        Ok(UsnJournalState { journal_id: 1, first_usn: 0, next_usn: 10, lowest_valid_usn: 0 })
+    }
+    fn scan_baseline(&self, _drive_letter: &str) -> Result<Vec<FrnEntry>> {
+        Ok(vec![FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 }])
+    }
+    fn read_usn_since(&self, _drive_letter: &str, _journal_id: u64, start_usn: i64) -> Result<(Vec<RawUsnRecord>, i64)> {
+        Ok((Vec::new(), start_usn))
+    }
+    fn query_allocated_size(&self, _drive_letter: &str, _frn: Frn) -> Result<Option<(u64, u16)>> {
+        Ok(None)
+    }
+}
+
+#[test]
+fn root_cause_view_groups_bilingual_cards_and_executes_safe_readonly_actions() {
+    let dir = tempdir().unwrap();
+    let sample_file = dir.path().join("ext4.vhdx");
+    std::fs::write(&sample_file, b"readonly").unwrap();
+    assert_eq!(build_explorer_args(sample_file.to_str().unwrap()), vec![format!("/select,{}", sample_file.display())]);
+    assert_eq!(build_explorer_args(dir.path().to_str().unwrap()), vec![dir.path().to_string_lossy().to_string()]);
+    assert!(sample_file.exists());
+    let storage = Storage::open(dir.path().join("rc_view.db")).unwrap();
+    let mut sched = MultiVolumeScheduler::new(StaticBackend, ZeroIdle, storage, AppConfig::default(), PathExcluder::with_default_data_dir(), RootCauseMatcher::builtin(), vec!["C:".to_string()]);
+    sched.ensure_baselines(1000).unwrap();
+    let runtime = Arc::new(ServiceRuntime::new(sched, dir.path().join("config.toml")));
+    let pipe_name = format!(r"\\.\pipe\SpaceMeterRootCauseUi_{}", std::process::id());
+    let server = Arc::new(PipeServer::new(&pipe_name, Arc::new(AtomicBool::new(false))));
+    let srv_ref = server.clone();
+    let rt_ref = runtime.clone();
+    let handle = thread::spawn(move || {
+        let _ = srv_ref.serve(rt_ref);
+    });
+    thread::sleep(Duration::from_millis(80));
+    let client = NamedPipeClient::new(&pipe_name);
+    let pattern = folder_ignore_pattern(r"D:\Workspace\target");
+    client.add_ignore_rule(pattern.clone(), None).unwrap();
+    let snap = client.fetch_snapshot().unwrap();
+    assert!(snap.ignore_rules.iter().any(|r| r.pattern == pattern));
+    let report = IntervalReport {
+        volume_id: 1,
+        range: QueryRange { start_ts: 1000, end_ts: 4600 },
+        top_folders: vec![
+            AggregatedFolderDelta { dir_frn: Frn(20), path_hint: r"C:\Users\dev\AppData\Local\NVIDIA\DXCache".to_string(), delta_bytes: 900_000_000, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: Some("gpu_shader_cache".to_string()) },
+            AggregatedFolderDelta { dir_frn: Frn(21), path_hint: r"C:\Windows\SoftwareDistribution\Download".to_string(), delta_bytes: 1_800_000_000, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+        ],
+        top_files: Vec::new(),
+        tracked_delta_bytes: 2_700_000_000,
+        hidden_delta_bytes: 400_000_000,
+        resync_gaps: Vec::new(),
+        has_estimated: false,
+    };
+    let matcher = RootCauseMatcher::builtin();
+    let vi_cards = build_root_cause_cards(&report, &matcher, AppLanguage::Vi);
+    let en_cards = build_root_cause_cards(&report, &matcher, AppLanguage::En);
+    assert_eq!(vi_cards.len(), 3);
+    assert_eq!(vi_cards[0].id, "windows_update");
+    assert_ne!(vi_cards[0].title, en_cards[0].title);
+    assert_ne!(vi_cards[0].safe_hint, en_cards[0].safe_hint);
+    assert_eq!(vi_cards[2].id, "hidden_system_vss");
+    let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
+    app.apply_snapshot(Ok(snap));
+    let _ = app.update(Message::InspectPath(Some(r"C:\Windows\SoftwareDistribution\Download".to_string())));
+    assert_eq!(app.active_view, ActiveView::Inspector);
+    assert_eq!(app.focus_path.as_deref(), Some(r"C:\Windows\SoftwareDistribution\Download"));
+    server.signal_stop();
+    let _ = handle.join();
+}

@@ -3,17 +3,19 @@ use crate::i18n::{strings, toggle_language};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
+use crate::root_cause_view::{view_root_cause, SafeOsActions, WindowsSafeActions};
 use crate::theme::{
     delta_color, nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER,
     FREED_SIGNAL, GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
 };
 use crate::timeline::{view_estimated_banner, view_timeline_panel, TimelinePanelProps, TimelinePreset};
+use iced::clipboard;
 use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    normalize_drive_letter, AppConfig, AppLanguage, ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, SyncSummary,
-    TimelineBucket,
+    default_rules_path, normalize_drive_letter, AppConfig, AppLanguage, ConfirmSummary, IgnoreRule, IntervalReport,
+    QueryRange, RootCauseMatcher, SyncSummary, TimelineBucket,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -55,6 +57,11 @@ pub enum Message {
     LiveScanDone(Result<SyncSummary, IpcError>),
     TriggerConfirm(Option<String>),
     ConfirmDone(Result<ConfirmSummary, IpcError>),
+    OpenInExplorer(String),
+    CopyPath(String),
+    IgnorePath(String),
+    IgnoreSaved(Result<(), IpcError>),
+    InspectPath(Option<String>),
     ToggleLanguage,
     LanguagePersisted(Result<(), IpcError>),
 }
@@ -62,6 +69,7 @@ pub enum Message {
 /// Root `iced` application state for SpaceMeter Desktop GUI.
 pub struct SpaceMeterApp {
     client: NamedPipeClient,
+    pub matcher: RootCauseMatcher,
     pub language: AppLanguage,
     pub active_view: ActiveView,
     pub connection: ConnectionState,
@@ -89,8 +97,10 @@ impl SpaceMeterApp {
         let selected_drive = options.focus_drive.map(|d| normalize_drive_letter(&d));
         let now_ts = unix_now();
         let preset = TimelinePreset::Last1h;
+        let (matcher, _) = RootCauseMatcher::load_with_user_toml(&default_rules_path());
         let app = Self {
             client: client.clone(),
+            matcher,
             language: AppLanguage::Vi,
             active_view,
             connection: ConnectionState::Connecting,
@@ -251,6 +261,35 @@ impl SpaceMeterApp {
                 }
                 fetch_snapshot_task(self.client.clone())
             }
+            Message::OpenInExplorer(path) => {
+                if let Err(err) = WindowsSafeActions.open_in_explorer(&path) {
+                    self.status_notice = Some(err.to_string());
+                }
+                Task::none()
+            }
+            Message::CopyPath(path) => {
+                self.status_notice = Some(strings(self.language).settings_copied_ok.to_string());
+                clipboard::write(path)
+            }
+            Message::IgnorePath(pattern) => {
+                if pattern.is_empty() {
+                    return Task::none();
+                }
+                let client = self.client.clone();
+                Task::perform(spawn_blocking(move || client.add_ignore_rule(pattern, None)), Message::IgnoreSaved)
+            }
+            Message::IgnoreSaved(res) => {
+                match res {
+                    Ok(()) => self.status_notice = Some(strings(self.language).settings_saved_ok.to_string()),
+                    Err(err) => self.status_notice = Some(err.to_string()),
+                }
+                fetch_snapshot_task(self.client.clone())
+            }
+            Message::InspectPath(path) => {
+                self.focus_path = path;
+                self.active_view = ActiveView::Inspector;
+                Task::none()
+            }
             Message::ToggleLanguage => {
                 self.language = toggle_language(self.language);
                 self.config.user.language = self.language;
@@ -370,37 +409,36 @@ impl SpaceMeterApp {
                 workspace = workspace.push(view_estimated_banner(self.is_confirming, self.language));
             }
         }
-        let metrics = row![
-            text(format!("{}: {}", s.label_service_ram, format_bytes(status.working_set_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
-            text(format!("{}: {}", s.label_db_size, format_bytes(status.db_size_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
-        ]
-        .spacing(18);
-        let active_label = match self.active_view {
-            ActiveView::RootCause => s.nav_root_cause,
-            ActiveView::Inspector => s.nav_inspector,
-            ActiveView::Settings => s.nav_settings,
-        };
-        let mut preview_col = column![text(active_label).size(18).color(INK_PRIMARY)].spacing(8);
-        if let Some(report) = &self.interval_report {
-            if report.top_folders.is_empty() {
-                preview_col = preview_col.push(text(s.label_no_changes).size(13).color(INK_MUTED));
-            } else {
-                for folder in report.top_folders.iter().take(12) {
-                    preview_col = preview_col.push(
-                        row![
-                            text(&folder.path_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY),
-                            space::horizontal(),
-                            text(format_signed_bytes(folder.delta_bytes)).size(12).font(Font::MONOSPACE).color(delta_color(folder.delta_bytes)),
-                        ]
-                        .spacing(8),
-                    );
-                }
+        match self.active_view {
+            ActiveView::RootCause => {
+                workspace = workspace.push(view_root_cause(self.interval_report.as_ref(), &self.matcher, self.language, self.status_notice.as_deref()));
             }
-        } else {
-            preview_col = preview_col.push(text(s.label_no_changes).size(13).color(INK_MUTED));
+            ActiveView::Inspector | ActiveView::Settings => {
+                let metrics = row![
+                    text(format!("{}: {}", s.label_service_ram, format_bytes(status.working_set_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
+                    text(format!("{}: {}", s.label_db_size, format_bytes(status.db_size_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
+                ]
+                .spacing(18);
+                let active_label = if self.active_view == ActiveView::Inspector { s.nav_inspector } else { s.nav_settings };
+                let mut preview_col = column![text(active_label).size(18).color(INK_PRIMARY)].spacing(8);
+                if let Some(report) = &self.interval_report {
+                    for folder in report.top_folders.iter().take(12) {
+                        preview_col = preview_col.push(
+                            row![
+                                text(&folder.path_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY),
+                                space::horizontal(),
+                                text(format_signed_bytes(folder.delta_bytes)).size(12).font(Font::MONOSPACE).color(delta_color(folder.delta_bytes)),
+                            ]
+                            .spacing(8),
+                        );
+                    }
+                } else {
+                    preview_col = preview_col.push(text(s.label_no_changes).size(13).color(INK_MUTED));
+                }
+                preview_col = preview_col.push(metrics);
+                workspace = workspace.push(container(preview_col).padding(16).width(Length::Fill).style(panel_style));
+            }
         }
-        preview_col = preview_col.push(metrics);
-        workspace = workspace.push(container(preview_col).padding(16).width(Length::Fill).style(panel_style));
         scrollable(workspace).height(Length::Fill).into()
     }
 
