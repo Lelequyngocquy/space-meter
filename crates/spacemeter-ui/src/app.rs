@@ -1,11 +1,13 @@
-use crate::format::{format_bytes, format_relative_ts, format_signed_bytes, used_ratio};
+use crate::charts::ChartMode;
+use crate::format::{format_bytes, format_relative_ts, used_ratio};
 use crate::i18n::{strings, toggle_language};
+use crate::inspector_view::{view_inspector, InspectorState, SortOrder};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
 use crate::root_cause_view::{view_root_cause, SafeOsActions, WindowsSafeActions};
 use crate::theme::{
-    delta_color, nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER,
+    nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER,
     FREED_SIGNAL, GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
 };
 use crate::timeline::{view_estimated_banner, view_timeline_panel, TimelinePanelProps, TimelinePreset};
@@ -62,6 +64,13 @@ pub enum Message {
     IgnorePath(String),
     IgnoreSaved(Result<(), IpcError>),
     InspectPath(Option<String>),
+    InspectorSearchChanged(String),
+    InspectorSortChanged(SortOrder),
+    InspectorChartMode(ChartMode),
+    InspectorToggleExpand(String),
+    InspectorDrillDown(Option<String>),
+    InspectorDrillUp,
+    InspectorSelectPath(String),
     ToggleLanguage,
     LanguagePersisted(Result<(), IpcError>),
 }
@@ -78,6 +87,7 @@ pub struct SpaceMeterApp {
     pub ignore_rules: Vec<IgnoreRule>,
     pub selected_drive: Option<String>,
     pub focus_path: Option<String>,
+    pub inspector: InspectorState,
     pub timeline_preset: TimelinePreset,
     pub overview_range: QueryRange,
     pub selected_range: QueryRange,
@@ -98,6 +108,10 @@ impl SpaceMeterApp {
         let now_ts = unix_now();
         let preset = TimelinePreset::Last1h;
         let (matcher, _) = RootCauseMatcher::load_with_user_toml(&default_rules_path());
+        let mut inspector = InspectorState::default();
+        if let Some(p) = &options.focus_path {
+            inspector.drill_into(Some(p.clone()));
+        }
         let app = Self {
             client: client.clone(),
             matcher,
@@ -109,6 +123,7 @@ impl SpaceMeterApp {
             ignore_rules: Vec::new(),
             selected_drive,
             focus_path: options.focus_path,
+            inspector,
             timeline_preset: preset,
             overview_range: preset.overview_range(now_ts),
             selected_range: preset.selection_range(now_ts),
@@ -220,6 +235,7 @@ impl SpaceMeterApp {
             }
             Message::SelectDrive(drive) => {
                 self.selected_drive = Some(normalize_drive_letter(&drive));
+                self.inspector.drill_into(None);
                 self.reload_active_drive_data()
             }
             Message::SelectPreset(preset) => {
@@ -286,8 +302,37 @@ impl SpaceMeterApp {
                 fetch_snapshot_task(self.client.clone())
             }
             Message::InspectPath(path) => {
-                self.focus_path = path;
+                self.focus_path = path.clone();
+                self.inspector.drill_into(path);
                 self.active_view = ActiveView::Inspector;
+                Task::none()
+            }
+            Message::InspectorSearchChanged(query) => {
+                self.inspector.search_query = query;
+                Task::none()
+            }
+            Message::InspectorSortChanged(order) => {
+                self.inspector.sort_order = order;
+                Task::none()
+            }
+            Message::InspectorChartMode(mode) => {
+                self.inspector.chart_mode = mode;
+                Task::none()
+            }
+            Message::InspectorToggleExpand(path) => {
+                self.inspector.toggle_expand(&path);
+                Task::none()
+            }
+            Message::InspectorDrillDown(path) => {
+                self.inspector.drill_into(path);
+                Task::none()
+            }
+            Message::InspectorDrillUp => {
+                self.inspector.drill_up();
+                Task::none()
+            }
+            Message::InspectorSelectPath(path) => {
+                self.inspector.selected_path = Some(path);
                 Task::none()
             }
             Message::ToggleLanguage => {
@@ -413,30 +458,16 @@ impl SpaceMeterApp {
             ActiveView::RootCause => {
                 workspace = workspace.push(view_root_cause(self.interval_report.as_ref(), &self.matcher, self.language, self.status_notice.as_deref()));
             }
-            ActiveView::Inspector | ActiveView::Settings => {
+            ActiveView::Inspector => {
+                workspace = workspace.push(view_inspector(self.interval_report.as_ref(), &self.inspector, self.language));
+            }
+            ActiveView::Settings => {
                 let metrics = row![
                     text(format!("{}: {}", s.label_service_ram, format_bytes(status.working_set_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
                     text(format!("{}: {}", s.label_db_size, format_bytes(status.db_size_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
                 ]
                 .spacing(18);
-                let active_label = if self.active_view == ActiveView::Inspector { s.nav_inspector } else { s.nav_settings };
-                let mut preview_col = column![text(active_label).size(18).color(INK_PRIMARY)].spacing(8);
-                if let Some(report) = &self.interval_report {
-                    for folder in report.top_folders.iter().take(12) {
-                        preview_col = preview_col.push(
-                            row![
-                                text(&folder.path_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY),
-                                space::horizontal(),
-                                text(format_signed_bytes(folder.delta_bytes)).size(12).font(Font::MONOSPACE).color(delta_color(folder.delta_bytes)),
-                            ]
-                            .spacing(8),
-                        );
-                    }
-                } else {
-                    preview_col = preview_col.push(text(s.label_no_changes).size(13).color(INK_MUTED));
-                }
-                preview_col = preview_col.push(metrics);
-                workspace = workspace.push(container(preview_col).padding(16).width(Length::Fill).style(panel_style));
+                workspace = workspace.push(container(column![text(s.nav_settings).size(18).color(INK_PRIMARY), metrics].spacing(10)).padding(16).width(Length::Fill).style(panel_style));
             }
         }
         scrollable(workspace).height(Length::Fill).into()
