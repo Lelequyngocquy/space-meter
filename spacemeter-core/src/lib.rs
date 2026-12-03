@@ -21,7 +21,7 @@ pub use path_filter::{default_data_dir, normalize_windows_path, PathExcluder};
 pub use retention::{apply_retention, RetentionPolicy, RetentionReport};
 pub use root_cause::{default_rules_path, RootCauseCategory, RootCauseMatcher, RootCauseRule};
 pub use storage::{
-    build_grid_timestamps, normalize_drive_letter, selection_index_range, truncate_path_to_depth,
-    AggregatedFolderDelta, FolderSeriesDto, FolderSeriesReport, IgnoreRule, IntervalReport, Storage, SyncCommitBatch,
-    TimelineBucket,
+    build_grid_timestamps, derive_interval_report, normalize_drive_letter, selection_index_range,
+    truncate_path_to_depth, AggregatedFolderDelta, FolderSeriesDto, FolderSeriesReport, IgnoreRule, IntervalReport,
+    Storage, SyncCommitBatch, TimelineBucket,
 };

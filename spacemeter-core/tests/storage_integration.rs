@@ -1,6 +1,7 @@
 use spacemeter_core::{
-    selection_index_range, truncate_path_to_depth, ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta,
-    Frn, FrnEntry, QueryRange, Storage, SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
+    derive_interval_report, selection_index_range, truncate_path_to_depth, ClusterCount, EstimateStatus, FileEvent,
+    FileEventKind, FolderDelta, Frn, FrnEntry, QueryRange, Storage, SyncCommitBatch, SyncKind, VolumeInfo,
+    VolumeSnapshot,
 };
 use std::time::Instant;
 use tempfile::tempdir;
@@ -171,6 +172,12 @@ fn reconstructs_real_folder_point_sizes_matching_interval_queries_across_any_x1_
         for x2 in (x1 + 1)..=4 {
             let sub_range = selection_index_range(&series_report.point_timestamps, x1, x2).unwrap();
             let interval = storage.query_interval(vol_id, sub_range, 50, 20).unwrap();
+            let derived = derive_interval_report(&series_report, x1, x2).unwrap();
+            assert_eq!(derived.range, interval.range);
+            assert_eq!(derived.tracked_delta_bytes, interval.tracked_delta_bytes);
+            assert_eq!(derived.total_added_bytes, interval.total_added_bytes);
+            assert_eq!(derived.total_removed_bytes, interval.total_removed_bytes);
+            assert_eq!(derived.top_folders.len(), interval.top_folders.len());
             for s in &series_report.series {
                 let expected = s.point_sizes[x2] as i64 - s.point_sizes[x1] as i64;
                 let actual: i64 = interval

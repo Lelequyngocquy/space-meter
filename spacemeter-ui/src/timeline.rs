@@ -644,6 +644,7 @@ mod tests {
             estimate_status: EstimateStatus::Exact,
             root_cause_id: None,
             bucket_deltas: vec![50 * mib as i64],
+            bucket_moved: vec![0],
             point_sizes: vec![0, 50 * mib],
         };
         assert_eq!(compute_positive_y_ceiling(&[s_small], &HashSet::new()), 55 * mib);
@@ -656,6 +657,7 @@ mod tests {
             estimate_status: EstimateStatus::Exact,
             root_cause_id: None,
             bucket_deltas: vec![0, 8 * gib as i64, 0],
+            bucket_moved: vec![0, 0, 0],
             point_sizes: vec![32 * gib, 32 * gib, 40 * gib, 40 * gib],
         };
         let s2 = FolderSeriesDto {
@@ -667,6 +669,7 @@ mod tests {
             estimate_status: EstimateStatus::Exact,
             root_cause_id: None,
             bucket_deltas: vec![0, 0, -(gib as i64)],
+            bucket_moved: vec![0, 0, 0],
             point_sizes: vec![3 * gib, 3 * gib, 3 * gib, 2 * gib],
         };
         let series = vec![s1, s2];
