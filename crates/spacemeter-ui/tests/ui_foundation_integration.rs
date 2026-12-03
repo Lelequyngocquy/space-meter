@@ -5,7 +5,8 @@ use spacemeter_core::{
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::ipc_client::{classify_snapshot_result, spawn_blocking};
 use spacemeter_ui::{
-    ActiveView, ConnectionState, IpcError, LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp,
+    ActiveView, ConnectionState, DriveChoice, IpcError, LaunchOptions, Message, NamedPipeClient, ServiceClient,
+    SpaceMeterApp,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -96,10 +97,24 @@ fn ui_client_connects_over_named_pipe_handles_offline_and_switches_language_dyna
     assert_eq!(snap.status.volumes.len(), 1);
     assert_eq!(snap.status.volumes[0].drive_letter, "C:");
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), open_settings: true, focus_drive: Some("c:".to_string()), focus_path: Some(r"C:\Users".to_string()) });
+    assert!(app.is_loading_any());
+    assert!(app.loading_message().is_some());
     assert_eq!(app.active_view, ActiveView::Settings);
     assert_eq!(app.selected_drive.as_deref(), Some("C:"));
-    app.apply_snapshot(Ok(snap));
+    let _ = app.update(Message::SnapshotLoaded(Ok(snap)));
     assert_eq!(app.connection, ConnectionState::Connected);
+    assert!(app.is_loading_interval);
+    assert!(app.is_loading_timeline);
+    assert!(app.is_loading_any());
+    let prev_phase = app.loading_phase;
+    let _ = app.update(Message::LoadingTick);
+    assert!(app.loading_phase > prev_phase);
+    let _ = app.update(Message::IntervalLoaded(Err(IpcError::Protocol("transient".to_string()))));
+    let _ = app.update(Message::TimelineLoaded(Ok(Vec::new())));
+    assert!(!app.is_loading_any());
+    assert!(app.loading_message().is_none());
+    let _ = app.update(Message::SelectDrive(DriveChoice { drive_letter: "C:".to_string(), total_bytes: 0 }));
+    assert!(app.is_loading_interval && app.is_loading_timeline);
     assert_eq!(app.language, AppLanguage::Vi);
     let _ = app.update(Message::ToggleLanguage);
     assert_eq!(app.language, AppLanguage::En);

@@ -3,6 +3,7 @@ pub mod elevation;
 pub mod format;
 pub mod i18n;
 pub mod ipc_client;
+pub mod loading;
 pub mod root_cause_view;
 pub mod settings_view;
 pub mod theme;

@@ -4,17 +4,18 @@ use crate::i18n::{strings, toggle_language};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
+use crate::loading::{advance_loading_phase, view_panel_loading, view_top_loading_strip};
 use crate::root_cause_view::{
     resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
 };
 use crate::settings_view::{validate_rules_toml, view_settings, SettingsDraft, SettingsViewProps};
 use crate::theme::{
     divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme,
-    strip_style, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN,
+    strip_style, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
 use crate::timeline::{view_estimated_banner, view_timeline_panel, TimelinePanelProps, TimelinePreset};
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
-use crate::treemap::view_delta_treemap_panel;
+use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
 use iced::clipboard;
 use iced::widget::{button, column, container, pick_list, row, scrollable, space, text};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
@@ -70,6 +71,7 @@ impl fmt::Display for DriveChoice {
 #[derive(Debug, Clone)]
 pub enum Message {
     RefreshNow,
+    LoadingTick,
     SnapshotLoaded(Result<ServiceSnapshot, IpcError>),
     IntervalLoaded(Result<IntervalReport, IpcError>),
     TimelineLoaded(Result<Vec<TimelineBucket>, IpcError>),
@@ -140,8 +142,11 @@ pub struct SpaceMeterApp {
     pub available_drives: Vec<String>,
     pub saving_system_settings: bool,
     pub settings_hydrated: bool,
+    pub is_loading_interval: bool,
+    pub is_loading_timeline: bool,
     pub is_syncing: bool,
     pub is_confirming: bool,
+    pub loading_phase: f32,
     pub now_ts: i64,
     pub status_notice: Option<String>,
 }
@@ -189,8 +194,11 @@ impl SpaceMeterApp {
             available_drives,
             saving_system_settings: false,
             settings_hydrated: false,
+            is_loading_interval: false,
+            is_loading_timeline: false,
             is_syncing: false,
             is_confirming: false,
+            loading_phase: 0.0,
             now_ts,
             status_notice: None,
         };
@@ -208,9 +216,45 @@ impl SpaceMeterApp {
         spacemeter_theme()
     }
 
-    /// Subscribes to low-frequency background status refresh while the UI window is open.
+    /// Single source of truth indicating whether any initial connect, query, sync, or confirm is in flight.
+    pub fn is_loading_any(&self) -> bool {
+        matches!(self.connection, ConnectionState::Connecting | ConnectionState::InitialScanning)
+            || self.is_loading_interval
+            || self.is_loading_timeline
+            || self.is_syncing
+            || self.is_confirming
+    }
+
+    /// Returns a concise localized status description while any background request is in flight.
+    pub fn loading_message(&self) -> Option<&'static str> {
+        let s = strings(self.language);
+        if self.connection == ConnectionState::Connecting {
+            Some(s.status_connecting)
+        } else if self.connection == ConnectionState::InitialScanning {
+            Some(s.status_initial_scan_title)
+        } else if self.is_confirming {
+            Some(s.loading_confirming)
+        } else if self.is_syncing {
+            Some(s.loading_syncing)
+        } else if self.is_loading_interval {
+            Some(s.loading_data)
+        } else if self.is_loading_timeline {
+            Some(s.loading_timeline)
+        } else {
+            None
+        }
+    }
+
+    /// Subscribes to status refresh plus an 80ms animation tick ONLY while loading (0% idle CPU).
     pub fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_secs(30)).map(|_| Message::RefreshNow)
+        let poll_secs = if self.connection == ConnectionState::InitialScanning { 3 } else { 30 };
+        let poll = iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::RefreshNow);
+        if self.is_loading_any() {
+            let anim = iced::time::every(Duration::from_millis(80)).map(|_| Message::LoadingTick);
+            Subscription::batch([poll, anim])
+        } else {
+            poll
+        }
     }
 
     /// Applies an incoming snapshot response deterministically (testable without GPU runtime).
@@ -262,8 +306,10 @@ impl SpaceMeterApp {
         self.status.as_ref()?.volumes.iter().find(|v| v.drive_letter == drive)
     }
 
-    fn reload_active_drive_data(&self) -> Task<Message> {
+    fn reload_active_drive_data(&mut self) -> Task<Message> {
         let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+        self.is_loading_interval = true;
+        self.is_loading_timeline = true;
         Task::batch([
             fetch_interval_task(self.client.clone(), drive.clone(), self.selected_range),
             fetch_timeline_task(self.client.clone(), drive, self.overview_range),
@@ -279,11 +325,22 @@ impl SpaceMeterApp {
                 }
                 fetch_snapshot_task(self.client.clone())
             }
+            Message::LoadingTick => {
+                self.loading_phase = advance_loading_phase(self.loading_phase);
+                Task::none()
+            }
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
-                if self.connection == ConnectionState::Connected { self.reload_active_drive_data() } else { Task::none() }
+                if self.connection == ConnectionState::Connected {
+                    self.reload_active_drive_data()
+                } else {
+                    self.is_loading_interval = false;
+                    self.is_loading_timeline = false;
+                    Task::none()
+                }
             }
             Message::IntervalLoaded(res) => {
+                self.is_loading_interval = false;
                 match res {
                     Ok(report) => self.interval_report = Some(report),
                     Err(err) => self.status_notice = Some(err.to_string()),
@@ -291,6 +348,7 @@ impl SpaceMeterApp {
                 Task::none()
             }
             Message::TimelineLoaded(res) => {
+                self.is_loading_timeline = false;
                 match res {
                     Ok(buckets) => self.timeline_buckets = buckets,
                     Err(err) => self.status_notice = Some(err.to_string()),
@@ -304,6 +362,8 @@ impl SpaceMeterApp {
             Message::SelectDrive(choice) => {
                 self.selected_drive = Some(normalize_drive_letter(&choice.drive_letter));
                 self.inspected_target = None;
+                self.interval_report = None;
+                self.timeline_buckets.clear();
                 self.reload_active_drive_data()
             }
             Message::SelectPreset(preset) => {
@@ -317,6 +377,7 @@ impl SpaceMeterApp {
                 self.timeline_preset = TimelinePreset::Custom;
                 self.selected_range = range;
                 let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+                self.is_loading_interval = true;
                 fetch_interval_task(self.client.clone(), drive, range)
             }
             Message::SetMaxDepth(depth) => {
@@ -539,10 +600,10 @@ impl SpaceMeterApp {
     pub fn view(&self) -> Element<'_, Message> {
         let s = strings(self.language);
         let main_area = match &self.connection {
-            ConnectionState::Connecting => self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false),
-            ConnectionState::ServiceOffline(detail) => self.view_state_card(s.status_offline_title, s.status_offline_body, Some(format!("{}\n({detail})", s.status_offline_hint)), true),
-            ConnectionState::InitialScanning => self.view_state_card(s.status_initial_scan_title, s.status_initial_scan_body, None, true),
-            ConnectionState::Error(detail) => self.view_state_card(s.status_error_prefix, detail, None, true),
+            ConnectionState::Connecting => self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false, true),
+            ConnectionState::ServiceOffline(detail) => self.view_state_card(s.status_offline_title, s.status_offline_body, Some(format!("{}\n({detail})", s.status_offline_hint)), true, false),
+            ConnectionState::InitialScanning => self.view_state_card(s.status_initial_scan_title, s.status_initial_scan_body, None, true, true),
+            ConnectionState::Error(detail) => self.view_state_card(s.status_error_prefix, detail, None, true, false),
             ConnectionState::Connected => self.view_connected_dashboard(s),
         };
         let footer = self.view_bottom_status_bar(s);
@@ -550,9 +611,15 @@ impl SpaceMeterApp {
         container(layout).width(Length::Fill).height(Length::Fill).into()
     }
 
-    fn view_state_card<'a>(&'a self, title: &'a str, body: &'a str, hint: Option<String>, show_retry: bool) -> Element<'a, Message> {
+    fn view_state_card<'a>(&'a self, title: &'a str, body: &'a str, hint: Option<String>, show_retry: bool, show_spinner: bool) -> Element<'a, Message> {
         let s = strings(self.language);
-        let mut inner = column![text(title).size(20).color(INK_PRIMARY), text(body).size(14).color(INK_MUTED)].spacing(10).max_width(680);
+        let mut inner = column![].spacing(12).max_width(680);
+        if show_spinner {
+            inner = inner.push(container(view_panel_loading(title, self.loading_phase)).height(Length::Fixed(64.0)).width(Length::Fill));
+        } else {
+            inner = inner.push(text(title).size(20).color(INK_PRIMARY));
+        }
+        inner = inner.push(text(body).size(14).color(INK_MUTED));
         if let Some(code_hint) = hint {
             inner = inner.push(container(text(code_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY)).padding(10).style(strip_style));
         }
@@ -564,7 +631,7 @@ impl SpaceMeterApp {
 
     fn view_connected_dashboard<'a>(&'a self, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
         let Some(status) = &self.status else {
-            return self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false);
+            return self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false, true);
         };
         let top_bar = self.view_top_bar(status, s);
         if self.active_view == ActiveView::Settings {
@@ -586,6 +653,8 @@ impl SpaceMeterApp {
             overview: self.overview_range,
             selected: self.selected_range,
             has_resync_gap: has_gap,
+            is_loading: self.is_loading_timeline || self.is_syncing,
+            loading_phase: self.loading_phase,
             matcher: &self.matcher,
             lang: self.language,
         });
@@ -596,6 +665,8 @@ impl SpaceMeterApp {
         let tree_panel = view_delta_tree_panel(DeltaTreeProps {
             drive,
             report: self.interval_report.as_ref(),
+            is_loading: self.is_loading_interval || self.is_syncing,
+            loading_phase: self.loading_phase,
             max_depth: self.max_depth,
             search_query: &self.search_query,
             expanded_paths: &self.tree_expanded_paths,
@@ -605,9 +676,21 @@ impl SpaceMeterApp {
             matcher: &self.matcher,
             lang: self.language,
         });
-        let treemap_panel = view_delta_treemap_panel(drive, self.interval_report.as_ref(), self.max_depth, selected_path, self.language);
+        let treemap_panel = view_delta_treemap_panel(DeltaTreemapProps {
+            drive,
+            report: self.interval_report.as_ref(),
+            is_loading: self.is_loading_interval || self.is_syncing,
+            loading_phase: self.loading_phase,
+            max_depth: self.max_depth,
+            selected_path,
+            lang: self.language,
+        });
         let split_lower = row![tree_panel, treemap_panel].spacing(12).width(Length::Fill);
-        let mut body = column![top_bar, line_chart].spacing(12).width(Length::Fill);
+        let mut body = column![top_bar].spacing(10).width(Length::Fill);
+        if let Some(load_label) = self.loading_message() {
+            body = body.push(view_top_loading_strip(load_label, self.loading_phase));
+        }
+        body = body.push(line_chart);
         if self.has_unconfirmed_estimates() {
             body = body.push(view_estimated_banner(drive.to_string(), self.is_confirming, self.language));
         }
@@ -699,7 +782,9 @@ impl SpaceMeterApp {
         let total_items: u64 = self.status.as_ref().map(|st| st.volumes.iter().map(|v| v.files + v.directories).sum()).unwrap_or(0);
         let footer_text = format!("{engine_label}   |   RAM: {ram}   |   DB: {db}   |   Tracked: {}   |   Rust Engine", format_count_commas(total_items));
         let mut line = row![text(footer_text).size(11).font(Font::MONOSPACE).color(INK_MUTED), space::horizontal()].align_y(Alignment::Center);
-        if let Some(notice) = &self.status_notice {
+        if let Some(load_msg) = self.loading_message() {
+            line = line.push(text(format!("● {load_msg}")).size(11).color(SELECTION_BLUE));
+        } else if let Some(notice) = &self.status_notice {
             line = line.push(text(notice).size(11).color(REDUCTION_GREEN));
         }
         container(line).padding([4, 4]).width(Length::Fill).into()

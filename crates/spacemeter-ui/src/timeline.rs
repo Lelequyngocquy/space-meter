@@ -1,6 +1,7 @@
 use crate::app::Message;
 use crate::format::{format_clock_hm, format_duration_human, format_short_datetime, format_signed_bytes};
 use crate::i18n::strings;
+use crate::loading::view_panel_loading;
 use crate::theme::{
     amber_banner_style, amber_button, badge_style, panel_style, BORDER, CANVAS_BG, ESTIMATE_AMBER, GROWTH_RED,
     INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE, SURFACE,
@@ -489,6 +490,8 @@ pub struct TimelinePanelProps<'a> {
     pub overview: QueryRange,
     pub selected: QueryRange,
     pub has_resync_gap: bool,
+    pub is_loading: bool,
+    pub loading_phase: f32,
     pub matcher: &'a RootCauseMatcher,
     pub lang: AppLanguage,
 }
@@ -501,17 +504,21 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
     if props.has_resync_gap {
         header = header.push(container(text(s.label_resync_gap).size(11).color(ESTIMATE_AMBER)).padding([2, 8]).style(badge_style(ESTIMATE_AMBER)));
     }
-    let chart: Element<'a, Message> = Canvas::new(TimeTravelChart {
-        buckets: props.buckets.to_vec(),
-        overview: props.overview,
-        selected: props.selected,
-        callouts,
-        lang: props.lang,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(248.0))
-    .into();
-    container(column![header, chart].spacing(6).width(Length::Fill)).padding([12, 16]).width(Length::Fill).style(panel_style).into()
+    let body: Element<'a, Message> = if props.is_loading && props.buckets.is_empty() {
+        container(view_panel_loading(s.loading_timeline, props.loading_phase)).width(Length::Fill).height(Length::Fixed(248.0)).into()
+    } else {
+        Canvas::new(TimeTravelChart {
+            buckets: props.buckets.to_vec(),
+            overview: props.overview,
+            selected: props.selected,
+            callouts,
+            lang: props.lang,
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(248.0))
+        .into()
+    };
+    container(column![header, body].spacing(6).width(Length::Fill)).padding([12, 16]).width(Length::Fill).style(panel_style).into()
 }
 
 /// Renders the prominent amber confirmation strip whenever the active interval contains `~Est` entries.

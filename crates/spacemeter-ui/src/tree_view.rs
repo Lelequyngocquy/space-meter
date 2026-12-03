@@ -1,6 +1,7 @@
 use crate::app::Message;
 use crate::format::{format_bytes, format_signed_bytes};
 use crate::i18n::strings;
+use crate::loading::view_panel_loading;
 use crate::theme::{
     badge_style, delta_color, divider_style, nav_button, panel_style, slate_input, tag_pill_style, tree_row_button,
     BORDER, ESTIMATE_AMBER, FOLDER_GOLD, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
@@ -222,6 +223,8 @@ fn parent_key(path: &str) -> Option<String> {
 pub struct DeltaTreeProps<'a> {
     pub drive: &'a str,
     pub report: Option<&'a IntervalReport>,
+    pub is_loading: bool,
+    pub loading_phase: f32,
     pub max_depth: usize,
     pub search_query: &'a str,
     pub expanded_paths: &'a HashSet<String>,
@@ -259,7 +262,12 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
     .padding([4, 6]);
     let sep = container(space::horizontal()).height(Length::Fixed(1.0)).width(Length::Fill).style(divider_style);
     let Some(rep) = props.report else {
-        return container(column![header_bar, col_headers, sep, text(s.label_no_changes).size(12).color(INK_MUTED)].spacing(8))
+        let placeholder: Element<'a, Message> = if props.is_loading {
+            view_panel_loading(s.loading_data, props.loading_phase)
+        } else {
+            container(text(s.label_no_changes).size(12).color(INK_MUTED)).center_x(Length::Fill).center_y(Length::Fill).into()
+        };
+        return container(column![header_bar, col_headers, sep, placeholder].spacing(8).width(Length::Fill).height(Length::Fill))
             .padding(14)
             .width(Length::FillPortion(53))
             .height(Length::Fixed(375.0))
