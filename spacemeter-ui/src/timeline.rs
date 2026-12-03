@@ -19,10 +19,15 @@ const PAD_LEFT: f32 = 68.0;
 const PAD_RIGHT: f32 = 18.0;
 const PAD_TOP: f32 = 28.0;
 const PAD_BOTTOM: f32 = 26.0;
+const KIB_F64: f64 = 1024.0;
 const MIB_F64: f64 = 1_048_576.0;
-
-/// 1 GiB headroom added above the tallest visible folder line so curves never touch the chart ceiling.
-pub const ONE_GIB: u64 = 1_073_741_824;
+const GIB_F64: f64 = 1_073_741_824.0;
+const TIB_F64: f64 = 1_099_511_627_776.0;
+const DEFAULT_EMPTY_CEILING_BYTES: u64 = 10 * 1_048_576;
+const NICE_HEADROOM_STEPS: [f64; 27] = [
+    1.0, 1.05, 1.1, 1.2, 1.25, 1.4, 1.5, 1.6, 1.8, 2.0, 2.2, 2.5, 2.8, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 6.5, 7.0,
+    7.5, 8.0, 8.5, 9.0, 10.0,
+];
 
 /// Fixed canvas height yielding a spacious `~350 px` Hero Multi-Line Storage Chart card.
 pub const HERO_CANVAS_HEIGHT: f32 = 290.0;
@@ -132,7 +137,7 @@ pub fn x_to_nearest_index(x_in_plot: f32, point_count: usize, plot_w: f32) -> us
     (frac * (point_count - 1) as f32).round() as usize
 }
 
-/// Computes the strictly positive Y-axis ceiling `max(visible point_sizes) + 1 GiB`.
+/// Computes a balanced dynamic Y-axis ceiling (~10–15% nice-step headroom above peak visible size).
 pub fn compute_positive_y_ceiling<'a>(
     series: impl IntoIterator<Item = &'a FolderSeriesDto>,
     hidden: &HashSet<String>,
@@ -146,7 +151,43 @@ pub fn compute_positive_y_ceiling<'a>(
             max_bytes = max_bytes.max(line_max);
         }
     }
-    max_bytes.saturating_add(ONE_GIB)
+    if max_bytes == 0 {
+        return DEFAULT_EMPTY_CEILING_BYTES;
+    }
+    let raw = max_bytes as f64;
+    let unit = if raw >= TIB_F64 {
+        TIB_F64
+    } else if raw >= GIB_F64 {
+        GIB_F64
+    } else if raw >= MIB_F64 {
+        MIB_F64
+    } else if raw >= KIB_F64 {
+        KIB_F64
+    } else {
+        1.0
+    };
+    let min_in_unit = if unit == 1.0 { 64.0 } else { 0.1 };
+    let target = ((raw / unit) * 1.10).max(min_in_unit);
+    let decade = 10f64.powf(target.log10().floor());
+    let mantissa = target / decade;
+    let nice = NICE_HEADROOM_STEPS.iter().copied().find(|&s| s >= mantissa - 1e-9).unwrap_or(10.0);
+    let snapped = (nice * decade * unit).ceil() as u64;
+    snapped.max(max_bytes.saturating_add(1))
+}
+
+fn format_zero_for_ceiling(ceiling_bytes: u64) -> &'static str {
+    let val = ceiling_bytes as f64;
+    if val >= TIB_F64 {
+        "0 TB"
+    } else if val >= GIB_F64 {
+        "0 GB"
+    } else if val >= MIB_F64 {
+        "0 MB"
+    } else if val >= KIB_F64 {
+        "0 KB"
+    } else {
+        "0 B"
+    }
 }
 
 /// Maps a non-negative byte size in `[0, ceiling_bytes]` to normalized height in `[0.0, 1.0]`.
@@ -301,7 +342,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             let stroke_w = if step_i == 0 { 1.2 } else { 0.8 };
             let line_col = if step_i == 0 { Color::from_rgba(0.545, 0.580, 0.620, 0.55) } else { grid_color };
             frame.stroke(&Path::line(Point::new(PAD_LEFT, py), Point::new(PAD_LEFT + plot_w, py)), Stroke::default().with_color(line_col).with_width(stroke_w));
-            let label_str = if step_i == 0 { "0 GB".to_string() } else { format_bytes(label_bytes) };
+            let label_str = if step_i == 0 { format_zero_for_ceiling(ceiling_bytes).to_string() } else { format_bytes(label_bytes) };
             let label_col = if step_i == 0 { INK_PRIMARY } else { INK_MUTED };
             frame.fill_text(Text { content: label_str, position: Point::new(6.0, py - 6.0), color: label_col, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
         }
@@ -577,7 +618,9 @@ mod tests {
     use spacemeter_core::{EstimateStatus, Frn};
 
     #[test]
-    fn snaps_discrete_indices_enforces_positive_plus_1gb_ceiling_and_computes_interval_delta() {
+    fn snaps_discrete_indices_computes_balanced_dynamic_ceiling_and_interval_delta() {
+        let gib = 1_073_741_824u64;
+        let mib = 1_048_576u64;
         assert_eq!(TimelinePreset::Last15m.point_count(), 16);
         assert_eq!(TimelinePreset::Last1h.point_count(), 13);
         assert_eq!(TimelinePreset::Last24h.point_count(), 25);
@@ -591,37 +634,52 @@ mod tests {
         assert!(!full.is_single_point());
         let single = IndexSelection::new(7, 7, 25);
         assert!(single.is_single_point());
+        assert_eq!(compute_positive_y_ceiling(std::iter::empty(), &HashSet::new()), 10 * mib);
+        let s_small = FolderSeriesDto {
+            path: r"C:\SmallLogs".to_string(),
+            dir_frn: Frn(5),
+            net_delta_bytes: 50 * mib as i64,
+            moved_bytes: 0,
+            current_size_bytes: 50 * mib,
+            estimate_status: EstimateStatus::Exact,
+            root_cause_id: None,
+            bucket_deltas: vec![50 * mib as i64],
+            point_sizes: vec![0, 50 * mib],
+        };
+        assert_eq!(compute_positive_y_ceiling(&[s_small], &HashSet::new()), 55 * mib);
         let s1 = FolderSeriesDto {
             path: r"C:\Docker".to_string(),
             dir_frn: Frn(10),
-            net_delta_bytes: 8 * ONE_GIB as i64,
+            net_delta_bytes: 8 * gib as i64,
             moved_bytes: 0,
-            current_size_bytes: 40 * ONE_GIB,
+            current_size_bytes: 40 * gib,
             estimate_status: EstimateStatus::Exact,
             root_cause_id: None,
-            bucket_deltas: vec![0, 8 * ONE_GIB as i64, 0],
-            point_sizes: vec![32 * ONE_GIB, 32 * ONE_GIB, 40 * ONE_GIB, 40 * ONE_GIB],
+            bucket_deltas: vec![0, 8 * gib as i64, 0],
+            point_sizes: vec![32 * gib, 32 * gib, 40 * gib, 40 * gib],
         };
         let s2 = FolderSeriesDto {
             path: r"C:\Cargo".to_string(),
             dir_frn: Frn(20),
-            net_delta_bytes: -(ONE_GIB as i64),
+            net_delta_bytes: -(gib as i64),
             moved_bytes: 0,
-            current_size_bytes: 2 * ONE_GIB,
+            current_size_bytes: 2 * gib,
             estimate_status: EstimateStatus::Exact,
             root_cause_id: None,
-            bucket_deltas: vec![0, 0, -(ONE_GIB as i64)],
-            point_sizes: vec![3 * ONE_GIB, 3 * ONE_GIB, 3 * ONE_GIB, 2 * ONE_GIB],
+            bucket_deltas: vec![0, 0, -(gib as i64)],
+            point_sizes: vec![3 * gib, 3 * gib, 3 * gib, 2 * gib],
         };
         let series = vec![s1, s2];
         let mut hidden = HashSet::new();
-        assert_eq!(compute_positive_y_ceiling(&series, &hidden), 41 * ONE_GIB);
-        assert_eq!(selection_net_delta(&series, &hidden, IndexSelection::new(0, 3, 4)), 7 * ONE_GIB as i64);
+        assert_eq!(compute_positive_y_ceiling(&series, &hidden), 45 * gib);
+        assert_eq!(selection_net_delta(&series, &hidden, IndexSelection::new(0, 3, 4)), 7 * gib as i64);
         assert_eq!(selection_net_delta(&series, &hidden, IndexSelection::new(2, 2, 4)), 0);
         hidden.insert(r"C:\Docker".to_string());
-        assert_eq!(compute_positive_y_ceiling(&series, &hidden), 4 * ONE_GIB);
-        assert!((y_value_to_norm(0, 4 * ONE_GIB, YScaleMode::Linear) - 0.0).abs() < 1e-5);
-        assert!((y_value_to_norm(4 * ONE_GIB, 4 * ONE_GIB, YScaleMode::Log) - 1.0).abs() < 1e-5);
-        assert!(y_value_to_norm(64 * 1_048_576, 40 * ONE_GIB, YScaleMode::Log) > y_value_to_norm(64 * 1_048_576, 40 * ONE_GIB, YScaleMode::Linear));
+        assert_eq!(compute_positive_y_ceiling(&series, &hidden), 3_758_096_384);
+        let ratio = (3 * gib) as f64 / compute_positive_y_ceiling(&series, &hidden) as f64;
+        assert!((0.82..=0.93).contains(&ratio));
+        assert!((y_value_to_norm(0, 4 * gib, YScaleMode::Linear) - 0.0).abs() < 1e-5);
+        assert!((y_value_to_norm(4 * gib, 4 * gib, YScaleMode::Log) - 1.0).abs() < 1e-5);
+        assert!(y_value_to_norm(64 * mib, 40 * gib, YScaleMode::Log) > y_value_to_norm(64 * mib, 40 * gib, YScaleMode::Linear));
     }
 }

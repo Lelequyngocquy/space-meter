@@ -9,7 +9,7 @@ use spacemeter_ui::theme::{delta_color, GROWTH_RED, REDUCTION_GREEN};
 use spacemeter_ui::{
     build_changed_depth_tree, build_treemap_items, compute_positive_y_ceiling, compute_treemap_layout,
     resolve_root_cause_detail, IndexSelection, InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient,
-    SpaceMeterApp, TimelinePreset, TreeBuildConfig, TreeSortMode, ONE_GIB,
+    SpaceMeterApp, TimelinePreset, TreeBuildConfig, TreeSortMode,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -146,7 +146,7 @@ fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_o
     assert_eq!(win_line.point_sizes[19], 40 * MIB);
     assert_eq!(win_line.point_sizes[20], 0);
     assert_eq!(win_line.point_sizes[24], 0);
-    assert_eq!(compute_positive_y_ceiling(&series_rep.series, &HashSet::new()), 440 * MIB + ONE_GIB);
+    assert_eq!(compute_positive_y_ceiling(&series_rep.series, &HashSet::new()), 500 * MIB);
     let full_range = selection_index_range(&series_rep.point_timestamps, 0, 24).unwrap();
     let full_interval = client.query_interval("C:", full_range, 200, 50).unwrap();
     assert_eq!(full_interval.total_added_bytes, (120 * MIB) as i64);
