@@ -5,8 +5,8 @@ use spacemeter_core::{
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::ipc_client::{classify_snapshot_result, spawn_blocking};
 use spacemeter_ui::{
-    ActiveView, ConnectionState, DriveChoice, IpcError, LaunchOptions, Message, NamedPipeClient, ServiceClient,
-    SpaceMeterApp,
+    ActiveView, ConnectionState, DriveChoice, IndexSelection, IpcError, LaunchOptions, Message, NamedPipeClient,
+    ServiceClient, SpaceMeterApp, YScaleMode,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -101,6 +101,7 @@ fn ui_client_connects_over_named_pipe_handles_offline_and_switches_language_dyna
     assert!(app.loading_message().is_some());
     assert_eq!(app.active_view, ActiveView::Settings);
     assert_eq!(app.selected_drive.as_deref(), Some("C:"));
+    assert_eq!(app.chart_selection, IndexSelection::full(25));
     let _ = app.update(Message::SnapshotLoaded(Ok(snap)));
     assert_eq!(app.connection, ConnectionState::Connected);
     assert!(app.is_loading_interval);
@@ -113,7 +114,18 @@ fn ui_client_connects_over_named_pipe_handles_offline_and_switches_language_dyna
     let _ = app.update(Message::FolderSeriesLoaded(Err(IpcError::Protocol("transient".to_string()))));
     assert!(!app.is_loading_any());
     assert!(app.loading_message().is_none());
+    let _ = app.update(Message::SetMaxDepth(10));
+    assert_eq!(app.max_depth, 10);
+    assert!(app.is_loading_timeline);
+    let _ = app.update(Message::FolderSeriesLoaded(Err(IpcError::Protocol("done".to_string()))));
+    let _ = app.update(Message::SetChartScale(YScaleMode::Log));
+    assert_eq!(app.chart_scale_mode, YScaleMode::Log);
+    let _ = app.update(Message::ToggleSeriesVisibility(r"C:\Users".to_string()));
+    assert!(app.hidden_series.contains(r"C:\Users"));
+    let _ = app.update(Message::ShowAllSeries);
+    assert!(app.hidden_series.is_empty());
     let _ = app.update(Message::SelectDrive(DriveChoice { drive_letter: "C:".to_string(), total_bytes: 0 }));
+    assert_eq!(app.chart_selection, IndexSelection::full(25));
     assert!(app.is_loading_interval && app.is_loading_timeline);
     assert_eq!(app.language, AppLanguage::Vi);
     let _ = app.update(Message::ToggleLanguage);

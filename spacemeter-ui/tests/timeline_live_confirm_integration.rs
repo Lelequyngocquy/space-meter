@@ -122,7 +122,14 @@ fn timeline_scrubber_live_scan_and_confirm_upgrade_estimated_storm_to_exact() {
     assert_eq!(exact_report.top_folders[0].delta_bytes, 600 * 8192);
     let _ = app.update(Message::SelectPreset(TimelinePreset::Last24h));
     assert_eq!(app.timeline_preset, TimelinePreset::Last24h);
+    assert_eq!(app.chart_selection, IndexSelection::full(25));
     let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(2, 10, 25)));
+    assert_eq!(app.timeline_preset, TimelinePreset::Custom);
+    assert!(app.is_loading_interval);
+    let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(6, 6, 25)));
+    assert!(app.chart_selection.is_single_point());
+    assert!(!app.is_loading_interval);
+    assert!(app.interval_report.is_none());
     assert_eq!(app.timeline_preset, TimelinePreset::Custom);
     server.signal_stop();
     let _ = handle.join();

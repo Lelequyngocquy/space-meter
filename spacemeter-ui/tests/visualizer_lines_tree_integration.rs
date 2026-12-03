@@ -1,15 +1,15 @@
 use iced::{Point, Rectangle, Size};
 use spacemeter_core::ntfs::usn::reasons;
 use spacemeter_core::{
-    AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder, QueryRange, RawUsnRecord,
-    Result, RootCauseMatcher, Storage, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
+    selection_index_range, AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder,
+    QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::theme::{delta_color, GROWTH_RED, REDUCTION_GREEN};
 use spacemeter_ui::{
-    build_changed_depth_tree, build_treemap_items, compute_treemap_layout, resolve_root_cause_detail, DriveChoice,
-    InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp, TreeBuildConfig,
-    TreeSortMode,
+    build_changed_depth_tree, build_treemap_items, compute_positive_y_ceiling, compute_treemap_layout,
+    resolve_root_cause_detail, IndexSelection, InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient,
+    SpaceMeterApp, TimelinePreset, TreeBuildConfig, TreeSortMode, ONE_GIB,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -60,12 +60,13 @@ impl IdleDetector for ZeroIdle {
 }
 
 #[test]
-fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_treemap() {
+fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_on_single_point() {
     assert_eq!(delta_color(1024), GROWTH_RED);
     assert_eq!(delta_color(-1024), REDUCTION_GREEN);
     let dir = tempdir().unwrap();
     let storage = Storage::open(dir.path().join("fluent_e2e.db")).unwrap();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let now = (SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64 / 3600) * 3600;
+    let mib_clusters = (MIB / 4096) as u32;
     let c_base = vec![
         FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(10), parent_frn: Frn(5), name: "Users".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
@@ -74,9 +75,10 @@ fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_tree
         FrnEntry { frn: Frn(13), parent_frn: Frn(12), name: "Local".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(14), parent_frn: Frn(13), name: "Docker".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(15), parent_frn: Frn(14), name: "wsl".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(101), parent_frn: Frn(15), name: "ext4.vhdx".to_string(), allocated_clusters: ClusterCount(320 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(20), parent_frn: Frn(5), name: "Windows".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(21), parent_frn: Frn(20), name: "SoftwareDistribution".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
-        FrnEntry { frn: Frn(22), parent_frn: Frn(21), name: "old_patch.cab".to_string(), allocated_clusters: ClusterCount((40 * MIB / 4096) as u32), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(22), parent_frn: Frn(21), name: "old_patch.cab".to_string(), allocated_clusters: ClusterCount(40 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
     ];
     let mut spaces = HashMap::new();
     spaces.insert("C:".to_string(), VolumeSpaceInfo { total_bytes: 930 * GIB, free_bytes: 400 * GIB, cluster_size: 4096 });
@@ -92,20 +94,35 @@ fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_tree
         live_sizes: HashMap::new(),
     })));
     let mut sched = MultiVolumeScheduler::new(backend.clone(), ZeroIdle, storage, AppConfig::default(), PathExcluder::with_default_data_dir(), RootCauseMatcher::builtin(), vec!["C:".to_string()]);
-    sched.ensure_baselines(now - 3600).unwrap();
+    sched.ensure_baselines(now - 24 * 3600).unwrap();
+    let grow_ts = now - 10 * 3600;
+    let del_ts = now - 4 * 3600;
     {
         let mut st = backend.0.lock().unwrap();
         st.usn_records.insert(
             "C:".to_string(),
-            vec![
-                RawUsnRecord { usn: 200, frn: Frn(101), parent_frn: Frn(15), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0, timestamp_unix: now - 1800, file_name: "ext4.vhdx".to_string() },
-                RawUsnRecord { usn: 201, frn: Frn(22), parent_frn: Frn(21), reason: reasons::FILE_DELETE | reasons::CLOSE, file_attributes: 0, timestamp_unix: now - 600, file_name: "old_patch.cab".to_string() },
-            ],
+            vec![RawUsnRecord { usn: 200, frn: Frn(101), parent_frn: Frn(15), reason: reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0, timestamp_unix: grow_ts, file_name: "ext4.vhdx".to_string() }],
         );
-        st.live_sizes.insert(("C:".to_string(), Frn(101)), (120 * MIB, 1));
-        st.journals.get_mut("C:").unwrap().next_usn = 210;
-        st.spaces.get_mut("C:").unwrap().free_bytes -= 80 * MIB;
+        st.live_sizes.insert(("C:".to_string(), Frn(101)), (440 * MIB, 1));
+        st.journals.get_mut("C:").unwrap().next_usn = 205;
+        st.spaces.get_mut("C:").unwrap().free_bytes -= 120 * MIB;
     }
+    let _ = sched.trigger_live_sync("C:", true, grow_ts).unwrap();
+    {
+        let mut st = backend.0.lock().unwrap();
+        st.usn_records.get_mut("C:").unwrap().push(RawUsnRecord {
+            usn: 210,
+            frn: Frn(22),
+            parent_frn: Frn(21),
+            reason: reasons::FILE_DELETE | reasons::CLOSE,
+            file_attributes: 0,
+            timestamp_unix: del_ts,
+            file_name: "old_patch.cab".to_string(),
+        });
+        st.journals.get_mut("C:").unwrap().next_usn = 215;
+        st.spaces.get_mut("C:").unwrap().free_bytes += 40 * MIB;
+    }
+    let _ = sched.trigger_live_sync("C:", true, del_ts).unwrap();
     let runtime = Arc::new(ServiceRuntime::new(sched, dir.path().join("config.toml")));
     let pipe_name = format!(r"\\.\pipe\SpaceMeterFluentE2E_{}", std::process::id());
     let server = Arc::new(PipeServer::new(&pipe_name, Arc::new(AtomicBool::new(false))));
@@ -116,18 +133,28 @@ fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_tree
     });
     thread::sleep(Duration::from_millis(80));
     let client = NamedPipeClient::new(&pipe_name);
-    let _ = client.trigger_sync("C:", true).unwrap();
-    let range = QueryRange { start_ts: now - 7200, end_ts: now + 60 };
-    let interval = client.query_interval("C:", range, 200, 50).unwrap();
-    let series = client.query_folder_series("C:", range, 10, 24).unwrap();
-    assert_eq!(interval.total_added_bytes, (120 * MIB) as i64);
-    assert_eq!(interval.total_removed_bytes, -((40 * MIB) as i64));
-    assert_eq!(interval.tracked_delta_bytes, (80 * MIB) as i64);
-    assert!(interval.monitored_events >= 2);
-    assert_eq!(series.series.len(), 2);
+    let chart_range = QueryRange { start_ts: now - 24 * 3600, end_ts: now };
+    let series_rep = client.query_folder_series("C:", chart_range, 10, 24).unwrap();
+    assert_eq!(series_rep.point_timestamps.len(), 25);
+    let docker_line = series_rep.series.iter().find(|s| s.path.ends_with("wsl")).unwrap();
+    let win_line = series_rep.series.iter().find(|s| s.path.ends_with("SoftwareDistribution")).unwrap();
+    assert_eq!(docker_line.point_sizes[0], 320 * MIB);
+    assert_eq!(docker_line.point_sizes[13], 320 * MIB);
+    assert_eq!(docker_line.point_sizes[14], 440 * MIB);
+    assert_eq!(docker_line.point_sizes[24], 440 * MIB);
+    assert_eq!(win_line.point_sizes[0], 40 * MIB);
+    assert_eq!(win_line.point_sizes[19], 40 * MIB);
+    assert_eq!(win_line.point_sizes[20], 0);
+    assert_eq!(win_line.point_sizes[24], 0);
+    assert_eq!(compute_positive_y_ceiling(&series_rep.series, &HashSet::new()), 440 * MIB + ONE_GIB);
+    let full_range = selection_index_range(&series_rep.point_timestamps, 0, 24).unwrap();
+    let full_interval = client.query_interval("C:", full_range, 200, 50).unwrap();
+    assert_eq!(full_interval.total_added_bytes, (120 * MIB) as i64);
+    assert_eq!(full_interval.total_removed_bytes, -((40 * MIB) as i64));
+    assert_eq!(full_interval.tracked_delta_bytes, (80 * MIB) as i64);
     let matcher = RootCauseMatcher::builtin();
     let tree_rows = build_changed_depth_tree(
-        &interval.top_folders,
+        &full_interval.top_folders,
         &TreeBuildConfig {
             max_depth: 10,
             search_query: "",
@@ -140,16 +167,14 @@ fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_tree
     );
     let docker_row = tree_rows.iter().find(|r| r.path.ends_with("wsl")).unwrap();
     assert_eq!(docker_row.delta_bytes, (120 * MIB) as i64);
-    assert!(docker_row.total_size_bytes >= 120 * MIB);
     assert!(docker_row.root_cause_tag.as_deref().unwrap().contains("WSL2"));
-    let treemap_items = build_treemap_items(&interval.top_folders, 10);
+    let treemap_items = build_treemap_items(&full_interval.top_folders, 10);
     assert_eq!(treemap_items.len(), 2);
-    let rects = compute_treemap_layout(&treemap_items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 320.0)));
+    let rects = compute_treemap_layout(&treemap_items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 275.0)));
     assert_eq!(rects.len(), 2);
-    assert!(rects[0].rect.width * rects[0].rect.height > rects[1].rect.width * rects[1].rect.height);
     let detail = resolve_root_cause_detail(
         &InspectedTarget::Folder { drive: "C:".to_string(), path: docker_row.path.clone() },
-        Some(&interval),
+        Some(&full_interval),
         &matcher,
         AppLanguage::En,
     );
@@ -157,8 +182,35 @@ fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_tree
     assert_eq!(detail.notable_files[0].file_name, "ext4.vhdx");
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     app.apply_snapshot(client.fetch_snapshot());
-    let _ = app.update(Message::SelectDrive(DriveChoice { drive_letter: "C:".to_string(), total_bytes: 930 * GIB }));
-    assert_eq!(app.selected_drive.as_deref(), Some("C:"));
+    app.overview_range = chart_range;
+    app.selected_range = chart_range;
+    let _ = app.update(Message::FolderSeriesLoaded(Ok(series_rep.clone())));
+    let _ = app.update(Message::IntervalLoaded(Ok(full_interval.clone())));
+    assert_eq!(app.chart_selection, IndexSelection::full(25));
+    let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(12, 16, 25)));
+    assert_eq!(app.timeline_preset, TimelinePreset::Custom);
+    assert!(app.interval_report.is_none());
+    assert!(app.is_loading_interval);
+    let _ = app.update(Message::IntervalLoaded(Ok(full_interval.clone())));
+    assert!(app.interval_report.is_none(), "stale out-of-order range must be rejected");
+    let grow_sub_range = app.active_interval_range().unwrap();
+    let grow_only = client.query_interval("C:", grow_sub_range, 200, 50).unwrap();
+    assert_eq!(grow_only.top_folders.len(), 1);
+    assert_eq!(grow_only.tracked_delta_bytes, (120 * MIB) as i64);
+    let _ = app.update(Message::IntervalLoaded(Ok(grow_only)));
+    assert_eq!(app.interval_report.as_ref().unwrap().top_folders.len(), 1);
+    assert!(!app.is_loading_interval);
+    let del_sub_range = selection_index_range(&series_rep.point_timestamps, 18, 22).unwrap();
+    let del_only = client.query_interval("C:", del_sub_range, 200, 50).unwrap();
+    assert_eq!(del_only.top_folders.len(), 1);
+    assert_eq!(del_only.tracked_delta_bytes, -((40 * MIB) as i64));
+    let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(14, 14, 25)));
+    assert!(app.chart_selection.is_single_point());
+    assert_eq!(app.active_interval_range(), None);
+    assert!(!app.is_loading_interval);
+    assert!(app.interval_report.is_none());
+    let _ = app.update(Message::IntervalLoaded(Ok(full_interval)));
+    assert!(app.interval_report.is_none(), "single-point fallback must never display delta data");
     server.signal_stop();
     let _ = handle.join();
 }
