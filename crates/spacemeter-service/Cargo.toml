@@ -1,0 +1,15 @@
+[package]
+name = "spacemeter-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+spacemeter-core = { path = "../spacemeter-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

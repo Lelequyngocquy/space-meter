@@ -136,6 +136,15 @@ pub struct IntervalReport {
     pub has_estimated: bool,
 }
 
+/// Stored alert mute or ignore rule (permanent or temporary snooze).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IgnoreRule {
+    pub id: i64,
+    pub pattern: String,
+    pub created_ts: i64,
+    pub expires_ts: Option<i64>,
+}
+
 /// Atomic SQLite WAL storage backing SpaceMeter's FRN index and delta history.
 pub struct Storage {
     conn: Connection,
@@ -664,6 +673,57 @@ impl Storage {
             }
         }
         Ok(total)
+    }
+
+    /// Inserts or updates an alert ignore/mute rule with optional TTL seconds.
+    pub fn add_ignore_rule(&mut self, pattern: &str, now_ts: i64, ttl_secs: Option<i64>) -> Result<()> {
+        let expires_ts = ttl_secs.map(|ttl| now_ts.saturating_add(ttl));
+        self.conn.execute(
+            "INSERT INTO ignore_rules (pattern, created_ts, expires_ts) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(pattern) DO UPDATE SET created_ts = excluded.created_ts, expires_ts = excluded.expires_ts",
+            params![pattern, now_ts, expires_ts],
+        )?;
+        Ok(())
+    }
+
+    /// Removes an alert ignore rule by exact pattern; returns true if a row was deleted.
+    pub fn remove_ignore_rule(&mut self, pattern: &str) -> Result<bool> {
+        let deleted = self.conn.execute("DELETE FROM ignore_rules WHERE pattern = ?1", params![pattern])?;
+        Ok(deleted > 0)
+    }
+
+    /// Lists all active (non-expired) ignore/mute rules as of `now_ts`.
+    pub fn list_active_ignore_rules(&self, now_ts: i64) -> Result<Vec<IgnoreRule>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, pattern, created_ts, expires_ts FROM ignore_rules WHERE expires_ts IS NULL OR expires_ts > ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![now_ts], |r| Ok(IgnoreRule { id: r.get(0)?, pattern: r.get(1)?, created_ts: r.get(2)?, expires_ts: r.get(3)? }))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Returns true if an alert for `source_key` was already fired within `cooldown_secs`.
+    pub fn is_in_alert_cooldown(&self, volume_id: VolumeId, source_key: &str, now_ts: i64, cooldown_secs: i64) -> Result<bool> {
+        let cutoff = now_ts.saturating_sub(cooldown_secs);
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT fired_ts FROM alert_history WHERE volume_id = ?1 AND source_key = ?2 AND fired_ts > ?3 ORDER BY fired_ts DESC LIMIT 1",
+                params![volume_id, source_key, cutoff],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Records a fired alert in `alert_history` and returns its unique row id.
+    pub fn record_alert(&mut self, volume_id: VolumeId, source_key: &str, now_ts: i64, delta_bytes: i64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO alert_history (volume_id, source_key, fired_ts, delta_bytes) VALUES (?1, ?2, ?3, ?4)",
+            params![volume_id, source_key, now_ts, delta_bytes],
+        )?;
+        Ok(self.conn.last_insert_rowid())
     }
 }
 
