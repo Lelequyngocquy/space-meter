@@ -1,5 +1,8 @@
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse, ServiceStatusDto, DEFAULT_PIPE_NAME};
-use spacemeter_core::{AppConfig, ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, SyncSummary, TimelineBucket, UserSettings};
+use spacemeter_core::{
+    AppConfig, ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, SyncSummary, SystemSettings, TimelineBucket,
+    UserSettings,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -48,6 +51,7 @@ pub trait ServiceClient: Send + Sync {
     fn trigger_sync(&self, drive: &str, exact: bool) -> Result<SyncSummary, IpcError>;
     fn trigger_confirm(&self, drive: &str, path: Option<String>) -> Result<ConfirmSummary, IpcError>;
     fn update_user_config(&self, settings: UserSettings) -> Result<(), IpcError>;
+    fn update_system_config(&self, settings: SystemSettings) -> Result<(), IpcError>;
     fn add_ignore_rule(&self, pattern: String, ttl_secs: Option<i64>) -> Result<(), IpcError>;
     fn remove_ignore_rule(&self, pattern: String) -> Result<(), IpcError>;
 }
@@ -138,6 +142,13 @@ impl ServiceClient for NamedPipeClient {
         match self.call(&IpcRequest::UpdateUserConfig { settings })? {
             IpcResponse::Ok => Ok(()),
             other => Err(IpcError::Protocol(format!("unexpected update response: {other:?}"))),
+        }
+    }
+
+    fn update_system_config(&self, settings: SystemSettings) -> Result<(), IpcError> {
+        match self.call(&IpcRequest::UpdateSystemConfig { settings })? {
+            IpcResponse::Ok => Ok(()),
+            other => Err(IpcError::Protocol(format!("unexpected system update response: {other:?}"))),
         }
     }
 

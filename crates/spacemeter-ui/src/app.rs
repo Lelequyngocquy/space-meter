@@ -1,4 +1,5 @@
 use crate::charts::ChartMode;
+use crate::elevation::{save_system_settings_selective, ApplyOutcome, WindowsUacElevator};
 use crate::format::{format_bytes, format_relative_ts, used_ratio};
 use crate::i18n::{strings, toggle_language};
 use crate::inspector_view::{view_inspector, InspectorState, SortOrder};
@@ -6,6 +7,7 @@ use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
 use crate::root_cause_view::{view_root_cause, SafeOsActions, WindowsSafeActions};
+use crate::settings_view::{validate_rules_toml, view_settings, SettingsDraft, SettingsViewProps};
 use crate::theme::{
     nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER,
     FREED_SIGNAL, GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
@@ -16,8 +18,8 @@ use iced::widget::{button, column, container, progress_bar, row, scrollable, spa
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    default_rules_path, normalize_drive_letter, AppConfig, AppLanguage, ConfirmSummary, IgnoreRule, IntervalReport,
-    QueryRange, RootCauseMatcher, SyncSummary, TimelineBucket,
+    default_rules_path, enumerate_fixed_ntfs_volumes, normalize_drive_letter, AppConfig, AppLanguage, AutoUpdateMode,
+    ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary, TimelineBucket,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -71,6 +73,25 @@ pub enum Message {
     InspectorDrillDown(Option<String>),
     InspectorDrillUp,
     InspectorSelectPath(String),
+    SettingsSyncMinutes(String),
+    SettingsIdleConfirm(bool),
+    SettingsLanguage(AppLanguage),
+    SettingsAutoUpdate(AutoUpdateMode),
+    SettingsSpikeGb(String),
+    SettingsLowPct(String),
+    SettingsLowGb(String),
+    SettingsCooldownMinutes(String),
+    SettingsNewIgnoreInput(String),
+    SettingsAddIgnoreRule,
+    RemoveIgnoreRule(String),
+    SettingsToggleDrive(String),
+    SettingsMaxDbMb(String),
+    SaveUserSettings,
+    UserSettingsSaved(Result<(), IpcError>),
+    SaveSystemSettings,
+    SystemSettingsSaved(Result<ApplyOutcome, IpcError>),
+    OpenRulesToml,
+    ValidateRulesToml,
     ToggleLanguage,
     LanguagePersisted(Result<(), IpcError>),
 }
@@ -88,6 +109,10 @@ pub struct SpaceMeterApp {
     pub selected_drive: Option<String>,
     pub focus_path: Option<String>,
     pub inspector: InspectorState,
+    pub settings_draft: SettingsDraft,
+    pub available_drives: Vec<String>,
+    pub saving_system_settings: bool,
+    pub settings_hydrated: bool,
     pub timeline_preset: TimelinePreset,
     pub overview_range: QueryRange,
     pub selected_range: QueryRange,
@@ -112,6 +137,10 @@ impl SpaceMeterApp {
         if let Some(p) = &options.focus_path {
             inspector.drill_into(Some(p.clone()));
         }
+        let default_cfg = AppConfig::default();
+        let mut available_drives: Vec<String> = enumerate_fixed_ntfs_volumes().unwrap_or_default().into_iter().map(|v| normalize_drive_letter(&v.drive_letter)).collect();
+        available_drives.sort();
+        available_drives.dedup();
         let app = Self {
             client: client.clone(),
             matcher,
@@ -119,11 +148,15 @@ impl SpaceMeterApp {
             active_view,
             connection: ConnectionState::Connecting,
             status: None,
-            config: AppConfig::default(),
+            settings_draft: SettingsDraft::from_config(&default_cfg),
+            config: default_cfg,
             ignore_rules: Vec::new(),
             selected_drive,
             focus_path: options.focus_path,
             inspector,
+            available_drives,
+            saving_system_settings: false,
+            settings_hydrated: false,
             timeline_preset: preset,
             overview_range: preset.overview_range(now_ts),
             selected_range: preset.selection_range(now_ts),
@@ -166,6 +199,17 @@ impl SpaceMeterApp {
                 if self.timeline_preset != TimelinePreset::Custom {
                     self.overview_range = self.timeline_preset.overview_range(self.now_ts);
                     self.selected_range = self.timeline_preset.selection_range(self.now_ts);
+                }
+                for vol in &snap.status.volumes {
+                    let norm = normalize_drive_letter(&vol.drive_letter);
+                    if !self.available_drives.contains(&norm) {
+                        self.available_drives.push(norm);
+                    }
+                }
+                self.available_drives.sort();
+                if !self.settings_hydrated || self.active_view != ActiveView::Settings {
+                    self.settings_draft = SettingsDraft::from_config(&snap.config);
+                    self.settings_hydrated = true;
                 }
                 self.status = Some(snap.status);
                 self.config = snap.config;
@@ -335,6 +379,126 @@ impl SpaceMeterApp {
                 self.inspector.selected_path = Some(path);
                 Task::none()
             }
+            Message::SettingsSyncMinutes(v) => {
+                self.settings_draft.sync_minutes = v;
+                Task::none()
+            }
+            Message::SettingsIdleConfirm(v) => {
+                self.settings_draft.idle_confirm_enabled = v;
+                Task::none()
+            }
+            Message::SettingsLanguage(lang) => {
+                self.settings_draft.language = lang;
+                self.language = lang;
+                Task::none()
+            }
+            Message::SettingsAutoUpdate(mode) => {
+                self.settings_draft.auto_update_mode = mode;
+                Task::none()
+            }
+            Message::SettingsSpikeGb(v) => {
+                self.settings_draft.spike_gb = v;
+                Task::none()
+            }
+            Message::SettingsLowPct(v) => {
+                self.settings_draft.low_free_pct = v;
+                Task::none()
+            }
+            Message::SettingsLowGb(v) => {
+                self.settings_draft.low_free_gb = v;
+                Task::none()
+            }
+            Message::SettingsCooldownMinutes(v) => {
+                self.settings_draft.cooldown_minutes = v;
+                Task::none()
+            }
+            Message::SettingsNewIgnoreInput(v) => {
+                self.settings_draft.new_ignore_pattern = v;
+                Task::none()
+            }
+            Message::SettingsAddIgnoreRule => {
+                let pat = self.settings_draft.new_ignore_pattern.trim().to_string();
+                if pat.is_empty() {
+                    return Task::none();
+                }
+                self.settings_draft.new_ignore_pattern.clear();
+                let client = self.client.clone();
+                Task::perform(spawn_blocking(move || client.add_ignore_rule(pat, None)), Message::IgnoreSaved)
+            }
+            Message::RemoveIgnoreRule(pattern) => {
+                let client = self.client.clone();
+                Task::perform(spawn_blocking(move || client.remove_ignore_rule(pattern)), Message::IgnoreSaved)
+            }
+            Message::SettingsToggleDrive(drive) => {
+                self.settings_draft.toggle_drive(&drive);
+                Task::none()
+            }
+            Message::SettingsMaxDbMb(v) => {
+                self.settings_draft.max_db_mb = v;
+                Task::none()
+            }
+            Message::SaveUserSettings => match self.settings_draft.to_user_settings(&self.config.user) {
+                Ok(user_cfg) => {
+                    self.language = user_cfg.language;
+                    self.config.user = user_cfg.clone();
+                    let client = self.client.clone();
+                    Task::perform(spawn_blocking(move || client.update_user_config(user_cfg)), Message::UserSettingsSaved)
+                }
+                Err(msg) => {
+                    self.status_notice = Some(msg);
+                    Task::none()
+                }
+            },
+            Message::UserSettingsSaved(res) => {
+                match res {
+                    Ok(()) => self.status_notice = Some(strings(self.language).settings_saved_ok.to_string()),
+                    Err(err) => self.status_notice = Some(err.to_string()),
+                }
+                self.settings_hydrated = false;
+                fetch_snapshot_task(self.client.clone())
+            }
+            Message::SaveSystemSettings => match self.settings_draft.to_system_settings(&self.config.system) {
+                Ok(sys_cfg) => {
+                    self.saving_system_settings = true;
+                    let client = self.client.clone();
+                    let pipe = client.pipe_name().to_string();
+                    Task::perform(
+                        spawn_blocking(move || save_system_settings_selective(&client, &pipe, &sys_cfg, &WindowsUacElevator)),
+                        Message::SystemSettingsSaved,
+                    )
+                }
+                Err(msg) => {
+                    self.status_notice = Some(msg);
+                    Task::none()
+                }
+            },
+            Message::SystemSettingsSaved(res) => {
+                self.saving_system_settings = false;
+                match res {
+                    Ok(_) => {
+                        self.status_notice = Some(strings(self.language).settings_saved_ok.to_string());
+                        self.settings_hydrated = false;
+                        fetch_snapshot_task(self.client.clone())
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(err.to_string());
+                        Task::none()
+                    }
+                }
+            }
+            Message::OpenRulesToml => {
+                let path = default_rules_path();
+                if let Err(err) = WindowsSafeActions.open_in_explorer(&path.to_string_lossy()) {
+                    self.status_notice = Some(err.to_string());
+                }
+                Task::none()
+            }
+            Message::ValidateRulesToml => {
+                let (ok, msg, reloaded) = validate_rules_toml(&default_rules_path());
+                self.matcher = reloaded;
+                self.settings_draft.rules_validation = Some((ok, msg));
+                Task::none()
+            }
             Message::ToggleLanguage => {
                 self.language = toggle_language(self.language);
                 self.config.user.language = self.language;
@@ -462,12 +626,14 @@ impl SpaceMeterApp {
                 workspace = workspace.push(view_inspector(self.interval_report.as_ref(), &self.inspector, self.language));
             }
             ActiveView::Settings => {
-                let metrics = row![
-                    text(format!("{}: {}", s.label_service_ram, format_bytes(status.working_set_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
-                    text(format!("{}: {}", s.label_db_size, format_bytes(status.db_size_bytes))).size(12).font(Font::MONOSPACE).color(INK_MUTED),
-                ]
-                .spacing(18);
-                workspace = workspace.push(container(column![text(s.nav_settings).size(18).color(INK_PRIMARY), metrics].spacing(10)).padding(16).width(Length::Fill).style(panel_style));
+                workspace = workspace.push(view_settings(SettingsViewProps {
+                    draft: &self.settings_draft,
+                    available_drives: &self.available_drives,
+                    ignore_rules: &self.ignore_rules,
+                    lang: self.language,
+                    notice: self.status_notice.as_deref(),
+                    saving_system: self.saving_system_settings,
+                }));
             }
         }
         scrollable(workspace).height(Length::Fill).into()
