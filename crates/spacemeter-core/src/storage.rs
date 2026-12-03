@@ -119,6 +119,7 @@ pub struct AggregatedFolderDelta {
     pub path_hint: String,
     pub delta_bytes: i64,
     pub moved_bytes: i64,
+    pub current_size_bytes: u64,
     pub estimate_status: EstimateStatus,
     pub root_cause_id: Option<String>,
 }
@@ -132,11 +133,14 @@ pub struct IntervalReport {
     pub top_files: Vec<FileEvent>,
     pub tracked_delta_bytes: i64,
     pub hidden_delta_bytes: i64,
+    pub total_added_bytes: i64,
+    pub total_removed_bytes: i64,
+    pub monitored_events: u64,
     pub resync_gaps: Vec<i64>,
     pub has_estimated: bool,
 }
 
-/// Aggregated timeline bar slot representing growth, freed space, and sync anomalies.
+/// Aggregated timeline bar slot representing growth, freed space, peak callout, and sync anomalies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelineBucket {
     pub start_ts: i64,
@@ -145,6 +149,9 @@ pub struct TimelineBucket {
     pub freed_bytes: i64,
     pub has_resync_gap: bool,
     pub has_estimated: bool,
+    pub peak_path: Option<String>,
+    pub peak_delta_bytes: i64,
+    pub peak_root_cause_id: Option<String>,
 }
 
 /// Single folder time-series returned for the multi-line delta chart rolled up to a chosen depth.
@@ -481,6 +488,11 @@ impl Storage {
 
     /// Queries aggregated folder deltas, notable file events, and volume reconciliation in [T1 -> T2].
     pub fn query_interval(&self, volume_id: VolumeId, range: QueryRange, folder_limit: usize, file_limit: usize) -> Result<IntervalReport> {
+        let cluster_size: i64 = self
+            .conn
+            .query_row("SELECT cluster_size FROM volumes WHERE volume_id = ?1", params![volume_id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(4096);
         let mut folder_stmt = self.conn.prepare_cached(
             "SELECT dir_frn, MAX(path_hint) AS path_hint, SUM(delta_bytes) AS net_delta, SUM(moved_bytes) AS net_moved, MAX(is_estimated) AS est, MAX(root_cause_id) AS rc \
              FROM folder_deltas \
@@ -496,6 +508,7 @@ impl Storage {
                 path_hint: row.get(1)?,
                 delta_bytes: row.get(2)?,
                 moved_bytes: row.get(3)?,
+                current_size_bytes: 0,
                 estimate_status: EstimateStatus::from_flag(row.get(4)?),
                 root_cause_id: row.get(5)?,
             })
@@ -509,6 +522,30 @@ impl Storage {
             }
             top_folders.push(item);
         }
+        let mut dir_size_stmt = self.conn.prepare_cached(
+            "SELECT COALESCE(SUM(allocated_clusters), 0) FROM frn_index WHERE volume_id = ?1 AND parent_frn = ?2",
+        )?;
+        for folder in top_folders.iter_mut().take(60) {
+            let clusters: i64 = dir_size_stmt
+                .query_row(params![volume_id, folder.dir_frn.0 as i64], |r| r.get(0))
+                .unwrap_or(0);
+            let direct_bytes = (clusters.max(0) as u64).saturating_mul(cluster_size.max(512) as u64);
+            folder.current_size_bytes = direct_bytes.max(folder.delta_bytes.max(0) as u64);
+        }
+        let (total_added_bytes, total_removed_bytes, folder_row_count): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(CASE WHEN delta_bytes > 0 THEN delta_bytes ELSE 0 END), 0), \
+                    COALESCE(SUM(CASE WHEN delta_bytes < 0 THEN delta_bytes ELSE 0 END), 0), \
+                    COUNT(*) \
+             FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3",
+            params![volume_id, range.start_ts, range.end_ts],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let file_event_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM file_events WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3",
+            params![volume_id, range.start_ts, range.end_ts],
+            |r| r.get(0),
+        )?;
+        let monitored_events = (folder_row_count.max(0) as u64).saturating_add(file_event_count.max(0) as u64);
         let mut file_stmt = self.conn.prepare_cached(
             "SELECT bucket_ts, frn, parent_frn, file_name, delta_bytes, event_kind, is_estimated \
              FROM file_events \
@@ -546,10 +583,22 @@ impl Storage {
             "SELECT ts FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3 AND sync_kind = 'resync_gap' ORDER BY ts ASC",
         )?;
         let resync_gaps = gap_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| r.get(0))?.collect::<std::result::Result<Vec<i64>, _>>()?;
-        Ok(IntervalReport { volume_id, range, top_folders, top_files, tracked_delta_bytes, hidden_delta_bytes, resync_gaps, has_estimated })
+        Ok(IntervalReport {
+            volume_id,
+            range,
+            top_folders,
+            top_files,
+            tracked_delta_bytes,
+            hidden_delta_bytes,
+            total_added_bytes,
+            total_removed_bytes,
+            monitored_events,
+            resync_gaps,
+            has_estimated,
+        })
     }
 
-    /// Queries bucketed positive/negative delta surges and resync gaps for Timeline Scrubber rendering.
+    /// Queries bucketed positive/negative delta surges, top peak callout, and resync gaps for the timeline chart.
     pub fn query_timeline(&self, volume_id: VolumeId, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>> {
         let slots = bucket_count.clamp(1, 240);
         let span = (range.end_ts - range.start_ts).max(1);
@@ -558,22 +607,43 @@ impl Storage {
             .map(|i| {
                 let start = range.start_ts + (i as i64) * step;
                 let end = (start + step).min(range.end_ts);
-                TimelineBucket { start_ts: start, end_ts: end, growth_bytes: 0, freed_bytes: 0, has_resync_gap: false, has_estimated: false }
+                TimelineBucket {
+                    start_ts: start,
+                    end_ts: end,
+                    growth_bytes: 0,
+                    freed_bytes: 0,
+                    has_resync_gap: false,
+                    has_estimated: false,
+                    peak_path: None,
+                    peak_delta_bytes: 0,
+                    peak_root_cause_id: None,
+                }
             })
             .collect();
         let mut delta_stmt = self.conn.prepare_cached(
-            "SELECT bucket_ts, delta_bytes, is_estimated FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3",
+            "SELECT bucket_ts, delta_bytes, is_estimated, path_hint, root_cause_id FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3",
         )?;
         let delta_rows = delta_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
         })?;
         for row in delta_rows {
-            let (ts, delta, est) = row?;
+            let (ts, delta, est, path_hint, rc_id) = row?;
             let idx = (((ts - range.start_ts).max(0) / step) as usize).min(slots - 1);
             if delta > 0 {
                 buckets[idx].growth_bytes = buckets[idx].growth_bytes.saturating_add(delta);
             } else if delta < 0 {
                 buckets[idx].freed_bytes = buckets[idx].freed_bytes.saturating_add(delta.saturating_abs());
+            }
+            if delta.unsigned_abs() > buckets[idx].peak_delta_bytes.unsigned_abs() {
+                buckets[idx].peak_delta_bytes = delta;
+                buckets[idx].peak_path = Some(path_hint);
+                buckets[idx].peak_root_cause_id = rc_id;
             }
             if est != 0 {
                 buckets[idx].has_estimated = true;
