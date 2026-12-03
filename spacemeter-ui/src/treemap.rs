@@ -2,6 +2,7 @@ use crate::app::Message;
 use crate::format::format_signed_bytes;
 use crate::i18n::strings;
 use crate::loading::view_panel_loading;
+use crate::tree_view::COMPACT_DELTA_PANEL_HEIGHT;
 use crate::theme::{
     panel_style, CANVAS_BG, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
     SURFACE,
@@ -215,6 +216,7 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 pub struct DeltaTreemapProps<'a> {
     pub drive: &'a str,
     pub report: Option<&'a IntervalReport>,
+    pub is_single_point: bool,
     pub is_loading: bool,
     pub loading_phase: f32,
     pub max_depth: usize,
@@ -226,8 +228,14 @@ pub struct DeltaTreemapProps<'a> {
 pub fn view_delta_treemap_panel<'a>(props: DeltaTreemapProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
     let title = text(s.treemap_panel_title).size(15).color(INK_PRIMARY);
-    let items = props.report.map(|r| build_treemap_items(&r.top_folders, props.max_depth)).unwrap_or_default();
-    let body: Element<'a, Message> = if props.is_loading && props.report.is_none() {
+    let items = if props.is_single_point {
+        Vec::new()
+    } else {
+        props.report.map(|r| build_treemap_items(&r.top_folders, props.max_depth)).unwrap_or_default()
+    };
+    let body: Element<'a, Message> = if props.is_single_point {
+        container(text(s.fallback_single_point_hint).size(12).color(INK_MUTED)).padding(12).center_x(Length::Fill).center_y(Length::Fill).into()
+    } else if props.is_loading && props.report.is_none() {
         view_panel_loading(s.loading_data, props.loading_phase)
     } else if items.is_empty() {
         container(text(s.label_no_changes).size(12).color(INK_MUTED)).center_x(Length::Fill).center_y(Length::Fill).into()
@@ -256,7 +264,7 @@ pub fn view_delta_treemap_panel<'a>(props: DeltaTreemapProps<'a>) -> Element<'a,
     container(column![title, body, legend].spacing(10).width(Length::Fill).height(Length::Fill))
         .padding(14)
         .width(Length::FillPortion(47))
-        .height(Length::Fixed(375.0))
+        .height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT))
         .style(panel_style)
         .into()
 }

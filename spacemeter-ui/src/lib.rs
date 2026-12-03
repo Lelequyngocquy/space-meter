@@ -24,5 +24,5 @@ pub use timeline::{
     compute_positive_y_ceiling, index_to_x, norm_to_y_value, selection_net_delta, x_to_nearest_index,
     y_value_to_norm, IndexSelection, TimelinePreset, YScaleMode, HERO_CANVAS_HEIGHT, ONE_GIB,
 };
-pub use tree_view::{build_changed_depth_tree, ChangedTreeRow, TreeBuildConfig, TreeSortMode};
+pub use tree_view::{build_changed_depth_tree, ChangedTreeRow, TreeBuildConfig, TreeSortMode, COMPACT_DELTA_PANEL_HEIGHT};
 pub use treemap::{build_treemap_items, compute_treemap_layout, TreemapItem, TreemapRect};

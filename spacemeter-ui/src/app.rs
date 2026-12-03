@@ -1,5 +1,8 @@
 use crate::elevation::{save_system_settings_selective, ApplyOutcome, WindowsUacElevator};
-use crate::format::{format_bytes, format_count_commas, format_interval_header, format_relative_ts, format_signed_bytes};
+use crate::format::{
+    format_12h_datetime, format_bytes, format_count_commas, format_interval_header, format_relative_ts,
+    format_signed_bytes,
+};
 use crate::i18n::{strings, toggle_language};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
@@ -21,8 +24,9 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, space,
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    default_rules_path, enumerate_fixed_ntfs_volumes, normalize_drive_letter, AppConfig, AppLanguage, AutoUpdateMode,
-    ConfirmSummary, FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
+    build_grid_timestamps, default_rules_path, enumerate_fixed_ntfs_volumes, normalize_drive_letter,
+    selection_index_range, AppConfig, AppLanguage, AutoUpdateMode, ConfirmSummary, FolderSeriesReport, IgnoreRule,
+    IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -139,6 +143,7 @@ pub struct SpaceMeterApp {
     pub chart_scale_mode: YScaleMode,
     pub hidden_series: HashSet<String>,
     pub selected_range: QueryRange,
+    pub expected_interval_range: Option<QueryRange>,
     pub interval_report: Option<IntervalReport>,
     pub folder_series: Option<FolderSeriesReport>,
     pub settings_draft: SettingsDraft,
@@ -193,6 +198,7 @@ impl SpaceMeterApp {
             chart_scale_mode: YScaleMode::Linear,
             hidden_series: HashSet::new(),
             selected_range: preset.chart_range(now_ts),
+            expected_interval_range: None,
             interval_report: None,
             folder_series: None,
             available_drives,
@@ -301,10 +307,39 @@ impl SpaceMeterApp {
 
     /// Returns whether the currently selected drive or interval contains unconfirmed `~Est` data.
     pub fn has_unconfirmed_estimates(&self) -> bool {
+        if self.chart_selection.is_single_point() {
+            return false;
+        }
         if self.interval_report.as_ref().is_some_and(|r| r.has_estimated) {
             return true;
         }
         self.active_volume().is_some_and(|v| v.estimated_entries > 0)
+    }
+
+    /// Returns the active discrete X-axis time marks (`N` points) for the Hero chart.
+    pub fn active_point_timestamps(&self) -> Vec<i64> {
+        self.folder_series
+            .as_ref()
+            .map(|r| r.point_timestamps.clone())
+            .filter(|v| v.len() >= 2)
+            .unwrap_or_else(|| build_grid_timestamps(self.overview_range, self.active_segment_count()))
+    }
+
+    /// Computes the exact `QueryRange` for `(x1 -> x2)` (`None` when `x1 == x2` single-point fallback).
+    pub fn active_interval_range(&self) -> Option<QueryRange> {
+        let points = self.active_point_timestamps();
+        selection_index_range(&points, self.chart_selection.x1, self.chart_selection.x2)
+    }
+
+    fn active_segment_count(&self) -> usize {
+        if self.timeline_preset == TimelinePreset::Custom {
+            self.folder_series
+                .as_ref()
+                .map(|r| r.point_timestamps.len().saturating_sub(1).max(1))
+                .unwrap_or_else(|| self.timeline_preset.segment_count())
+        } else {
+            self.timeline_preset.segment_count()
+        }
     }
 
     fn active_volume(&self) -> Option<&VolumeStatusDto> {
@@ -314,13 +349,20 @@ impl SpaceMeterApp {
 
     fn reload_active_drive_data(&mut self) -> Task<Message> {
         let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
-        self.is_loading_interval = true;
+        let segments = self.active_segment_count();
         self.is_loading_timeline = true;
-        let segments = self.timeline_preset.segment_count();
-        Task::batch([
-            fetch_interval_task(self.client.clone(), drive.clone(), self.selected_range),
-            fetch_folder_series_task(self.client.clone(), drive, self.overview_range, self.max_depth, segments),
-        ])
+        let series_task = fetch_folder_series_task(self.client.clone(), drive.clone(), self.overview_range, self.max_depth, segments);
+        if let Some(sub_range) = self.active_interval_range() {
+            self.selected_range = sub_range;
+            self.expected_interval_range = Some(sub_range);
+            self.is_loading_interval = true;
+            Task::batch([fetch_interval_task(self.client.clone(), drive, sub_range), series_task])
+        } else {
+            self.expected_interval_range = None;
+            self.interval_report = None;
+            self.is_loading_interval = false;
+            series_task
+        }
     }
 
     /// Handles UI events and async IPC completions.
@@ -347,17 +389,38 @@ impl SpaceMeterApp {
                 }
             }
             Message::IntervalLoaded(res) => {
-                self.is_loading_interval = false;
+                if self.chart_selection.is_single_point() {
+                    self.is_loading_interval = false;
+                    self.interval_report = None;
+                    return Task::none();
+                }
                 match res {
-                    Ok(report) => self.interval_report = Some(report),
-                    Err(err) => self.status_notice = Some(err.to_string()),
+                    Ok(report) => {
+                        if let Some(expected) = self.expected_interval_range {
+                            if report.range != expected {
+                                return Task::none();
+                            }
+                        }
+                        self.is_loading_interval = false;
+                        self.expected_interval_range = None;
+                        self.interval_report = Some(report);
+                    }
+                    Err(err) => {
+                        self.is_loading_interval = false;
+                        self.expected_interval_range = None;
+                        self.status_notice = Some(err.to_string());
+                    }
                 }
                 Task::none()
             }
             Message::FolderSeriesLoaded(res) => {
                 self.is_loading_timeline = false;
                 match res {
-                    Ok(report) => self.folder_series = Some(report),
+                    Ok(report) => {
+                        let pt_len = report.point_timestamps.len().max(2);
+                        self.chart_selection = IndexSelection::new(self.chart_selection.x1, self.chart_selection.x2, pt_len);
+                        self.folder_series = Some(report);
+                    }
                     Err(err) => self.status_notice = Some(err.to_string()),
                 }
                 Task::none()
@@ -371,7 +434,10 @@ impl SpaceMeterApp {
                 self.inspected_target = None;
                 self.interval_report = None;
                 self.folder_series = None;
+                self.expected_interval_range = None;
                 self.hidden_series.clear();
+                let pt_count = self.active_segment_count() + 1;
+                self.chart_selection = IndexSelection::full(pt_count);
                 self.reload_active_drive_data()
             }
             Message::SelectPreset(preset) => {
@@ -380,16 +446,54 @@ impl SpaceMeterApp {
                 let chart_r = preset.chart_range(self.now_ts);
                 self.overview_range = chart_r;
                 self.selected_range = chart_r;
+                self.inspected_target = None;
+                self.interval_report = None;
                 self.chart_selection = IndexSelection::full(preset.point_count());
                 self.reload_active_drive_data()
             }
             Message::ChartSelectionChanged(sel) => {
-                self.chart_selection = sel;
-                Task::none()
+                let points = self.active_point_timestamps();
+                let normalized = IndexSelection::new(sel.x1, sel.x2, points.len());
+                if normalized == self.chart_selection && (normalized.is_single_point() || self.interval_report.is_some() || self.is_loading_interval) {
+                    return Task::none();
+                }
+                self.chart_selection = normalized;
+                if normalized != IndexSelection::full(points.len()) {
+                    self.timeline_preset = TimelinePreset::Custom;
+                }
+                self.interval_report = None;
+                self.inspected_target = None;
+                match selection_index_range(&points, normalized.x1, normalized.x2) {
+                    Some(sub_range) => {
+                        self.selected_range = sub_range;
+                        self.expected_interval_range = Some(sub_range);
+                        let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+                        self.is_loading_interval = true;
+                        fetch_interval_task(self.client.clone(), drive, sub_range)
+                    }
+                    None => {
+                        let t_slice = points.get(normalized.x1).copied().unwrap_or(self.overview_range.end_ts);
+                        self.selected_range = QueryRange { start_ts: t_slice, end_ts: t_slice };
+                        self.expected_interval_range = None;
+                        self.is_loading_interval = false;
+                        Task::none()
+                    }
+                }
             }
             Message::SetMaxDepth(depth) => {
-                self.max_depth = depth.clamp(1, 10);
+                let clamped = depth.clamp(1, 10);
+                if self.max_depth == clamped {
+                    return Task::none();
+                }
+                self.max_depth = clamped;
                 self.hidden_series.clear();
+                if self.connection == ConnectionState::Connected {
+                    if let Some(drive) = self.selected_drive.clone() {
+                        self.is_loading_timeline = true;
+                        let segments = self.active_segment_count();
+                        return fetch_folder_series_task(self.client.clone(), drive, self.overview_range, self.max_depth, segments);
+                    }
+                }
                 Task::none()
             }
             Message::SetChartScale(mode) => {
@@ -667,10 +771,11 @@ impl SpaceMeterApp {
         let drive = self.selected_drive.as_deref().unwrap_or("C:");
         let has_gap = self.folder_series.as_ref().is_some_and(|r| !r.resync_gaps.is_empty())
             || self.interval_report.as_ref().is_some_and(|r| !r.resync_gaps.is_empty());
+        let is_single_point = self.chart_selection.is_single_point();
         let line_chart = view_timeline_panel(TimelinePanelProps {
             series_report: self.folder_series.as_ref(),
             fallback_range: self.overview_range,
-            fallback_segments: self.timeline_preset.segment_count(),
+            fallback_segments: self.active_segment_count(),
             selection: self.chart_selection,
             max_depth: self.max_depth,
             scale_mode: self.chart_scale_mode,
@@ -684,6 +789,7 @@ impl SpaceMeterApp {
         let tree_panel = view_delta_tree_panel(DeltaTreeProps {
             drive,
             report: self.interval_report.as_ref(),
+            is_single_point,
             is_loading: self.is_loading_interval || self.is_syncing,
             loading_phase: self.loading_phase,
             max_depth: self.max_depth,
@@ -698,6 +804,7 @@ impl SpaceMeterApp {
         let treemap_panel = view_delta_treemap_panel(DeltaTreemapProps {
             drive,
             report: self.interval_report.as_ref(),
+            is_single_point,
             is_loading: self.is_loading_interval || self.is_syncing,
             loading_phase: self.loading_phase,
             max_depth: self.max_depth,
@@ -743,18 +850,27 @@ impl SpaceMeterApp {
                 .menu_style(fluent_menu),
         ]
         .spacing(4);
-        let interval_text = container(text(format_interval_header(self.selected_range.start_ts, self.selected_range.end_ts)).size(12).color(INK_PRIMARY))
+        let header_str = if self.chart_selection.is_single_point() {
+            format!("{} (x1 = x2)", format_12h_datetime(self.selected_range.start_ts))
+        } else {
+            format_interval_header(self.selected_range.start_ts, self.selected_range.end_ts)
+        };
+        let interval_text = container(text(header_str).size(12).color(INK_PRIMARY))
             .padding(iced::Padding { top: 16.0, right: 4.0, bottom: 0.0, left: 4.0 });
-        let (net_change, total_added, total_removed, monitored_events) = match &self.interval_report {
-            Some(r) => {
-                let events = if r.monitored_events > 0 {
-                    r.monitored_events
-                } else {
-                    self.active_volume().map(|v| v.files + v.directories).unwrap_or(0)
-                };
-                (r.tracked_delta_bytes, r.total_added_bytes, r.total_removed_bytes, events)
+        let (net_change, total_added, total_removed, monitored_events) = if self.chart_selection.is_single_point() {
+            (0, 0, 0, 0)
+        } else {
+            match &self.interval_report {
+                Some(r) => {
+                    let events = if r.monitored_events > 0 {
+                        r.monitored_events
+                    } else {
+                        self.active_volume().map(|v| v.files + v.directories).unwrap_or(0)
+                    };
+                    (r.tracked_delta_bytes, r.total_added_bytes, r.total_removed_bytes, events)
+                }
+                None => (0, 0, 0, self.active_volume().map(|v| v.files + v.directories).unwrap_or(0)),
             }
-            None => (0, 0, 0, self.active_volume().map(|v| v.files + v.directories).unwrap_or(0)),
         };
         let stat_card = container(
             row![

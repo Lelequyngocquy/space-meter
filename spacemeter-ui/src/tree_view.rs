@@ -219,10 +219,14 @@ fn parent_key(path: &str) -> Option<String> {
     if idx == 0 { None } else { Some(path[..idx].to_string()) }
 }
 
+/// Compact fixed height (`275 px`) for both lower Delta panels so the Hero Multi-Line Chart fits cleanly.
+pub const COMPACT_DELTA_PANEL_HEIGHT: f32 = 275.0;
+
 /// Props passed into `view_delta_tree_panel` for the left-side `Delta Tree Explorer` card.
 pub struct DeltaTreeProps<'a> {
     pub drive: &'a str,
     pub report: Option<&'a IntervalReport>,
+    pub is_single_point: bool,
     pub is_loading: bool,
     pub loading_phase: f32,
     pub max_depth: usize,
@@ -261,6 +265,15 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
     .spacing(8)
     .padding([4, 6]);
     let sep = container(space::horizontal()).height(Length::Fixed(1.0)).width(Length::Fill).style(divider_style);
+    if props.is_single_point {
+        let hint = container(text(s.fallback_single_point_hint).size(12).color(INK_MUTED)).padding(12).center_x(Length::Fill).center_y(Length::Fill);
+        return container(column![header_bar, col_headers, sep, hint].spacing(8).width(Length::Fill).height(Length::Fill))
+            .padding(14)
+            .width(Length::FillPortion(53))
+            .height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT))
+            .style(panel_style)
+            .into();
+    }
     let Some(rep) = props.report else {
         let placeholder: Element<'a, Message> = if props.is_loading {
             view_panel_loading(s.loading_data, props.loading_phase)
@@ -270,7 +283,7 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
         return container(column![header_bar, col_headers, sep, placeholder].spacing(8).width(Length::Fill).height(Length::Fill))
             .padding(14)
             .width(Length::FillPortion(53))
-            .height(Length::Fixed(375.0))
+            .height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT))
             .style(panel_style)
             .into();
     };
@@ -357,7 +370,7 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
         }
     }
     let content = column![header_bar, col_headers, sep, scrollable(body).height(Length::Fill)].spacing(6).width(Length::Fill).height(Length::Fill);
-    container(content).padding(14).width(Length::FillPortion(53)).height(Length::Fixed(375.0)).style(panel_style).into()
+    container(content).padding(14).width(Length::FillPortion(53)).height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT)).style(panel_style).into()
 }
 
 fn mini_pill_bar<'a>(fraction: f32, fill_color: Color, track_w: f32) -> Element<'a, Message> {
