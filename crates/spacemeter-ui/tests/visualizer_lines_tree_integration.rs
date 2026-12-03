@@ -1,14 +1,15 @@
+use iced::{Point, Rectangle, Size};
 use spacemeter_core::ntfs::usn::reasons;
 use spacemeter_core::{
     AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder, QueryRange, RawUsnRecord,
     Result, RootCauseMatcher, Storage, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
-use spacemeter_ui::theme::{delta_color, ADDED_GREEN, REMOVED_RED};
+use spacemeter_ui::theme::{delta_color, GROWTH_RED, REDUCTION_GREEN};
 use spacemeter_ui::{
-    build_changed_depth_tree, build_plotted_series, group_hover_rows_alphabetical, resolve_root_cause_detail,
-    InspectedTarget, LaunchOptions, LineAxisMode, Message, NamedPipeClient, ServiceClient, SpaceMeterApp,
-    TreeSortMode, VisualizeMode,
+    build_changed_depth_tree, build_treemap_items, compute_treemap_layout, extract_peak_callouts,
+    resolve_root_cause_detail, DriveChoice, InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient,
+    SpaceMeterApp, TreeBuildConfig, TreeSortMode,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -20,7 +21,7 @@ use tempfile::tempdir;
 const GIB: u64 = 1_073_741_824;
 const MIB: u64 = 1_048_576;
 
-struct MultiDriveState {
+struct DashboardState {
     spaces: HashMap<String, VolumeSpaceInfo>,
     journals: HashMap<String, UsnJournalState>,
     baselines: HashMap<String, Vec<FrnEntry>>,
@@ -29,9 +30,9 @@ struct MultiDriveState {
 }
 
 #[derive(Clone)]
-struct MultiDriveBackend(Arc<Mutex<MultiDriveState>>);
+struct DashboardBackend(Arc<Mutex<DashboardState>>);
 
-impl VolumeBackend for MultiDriveBackend {
+impl VolumeBackend for DashboardBackend {
     fn query_space(&self, drive: &str) -> Result<VolumeSpaceInfo> {
         Ok(self.0.lock().unwrap().spaces[drive])
     }
@@ -59,11 +60,11 @@ impl IdleDetector for ZeroIdle {
 }
 
 #[test]
-fn multi_drive_depth_rollup_lines_tree_colors_and_click_root_cause_drawer_work_end_to_end() {
-    assert_eq!(delta_color(1024), ADDED_GREEN);
-    assert_eq!(delta_color(-1024), REMOVED_RED);
+fn fluent_dashboard_matches_ui_spec_stat_cards_callouts_4col_tree_and_delta_treemap() {
+    assert_eq!(delta_color(1024), GROWTH_RED);
+    assert_eq!(delta_color(-1024), REDUCTION_GREEN);
     let dir = tempdir().unwrap();
-    let storage = Storage::open(dir.path().join("viz_e2e.db")).unwrap();
+    let storage = Storage::open(dir.path().join("fluent_e2e.db")).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
     let c_base = vec![
         FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
@@ -73,44 +74,40 @@ fn multi_drive_depth_rollup_lines_tree_colors_and_click_root_cause_drawer_work_e
         FrnEntry { frn: Frn(13), parent_frn: Frn(12), name: "Local".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(14), parent_frn: Frn(13), name: "Docker".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
         FrnEntry { frn: Frn(15), parent_frn: Frn(14), name: "wsl".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
-        FrnEntry { frn: Frn(16), parent_frn: Frn(15), name: "data".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
-        FrnEntry { frn: Frn(17), parent_frn: Frn(5), name: "UnchangedDir".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
-    ];
-    let d_base = vec![
-        FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
-        FrnEntry { frn: Frn(20), parent_frn: Frn(5), name: "OldLogs".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
-        FrnEntry { frn: Frn(21), parent_frn: Frn(20), name: "trace.log".to_string(), allocated_clusters: ClusterCount((40 * MIB / 4096) as u32), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(20), parent_frn: Frn(5), name: "Windows".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(21), parent_frn: Frn(20), name: "SoftwareDistribution".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(22), parent_frn: Frn(21), name: "old_patch.cab".to_string(), allocated_clusters: ClusterCount((40 * MIB / 4096) as u32), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
     ];
     let mut spaces = HashMap::new();
-    spaces.insert("C:".to_string(), VolumeSpaceInfo { total_bytes: 400 * GIB, free_bytes: 180 * GIB, cluster_size: 4096 });
-    spaces.insert("D:".to_string(), VolumeSpaceInfo { total_bytes: 200 * GIB, free_bytes: 110 * GIB, cluster_size: 4096 });
+    spaces.insert("C:".to_string(), VolumeSpaceInfo { total_bytes: 930 * GIB, free_bytes: 400 * GIB, cluster_size: 4096 });
     let mut journals = HashMap::new();
     journals.insert("C:".to_string(), UsnJournalState { journal_id: 1, first_usn: 0, next_usn: 100, lowest_valid_usn: 0 });
-    journals.insert("D:".to_string(), UsnJournalState { journal_id: 2, first_usn: 0, next_usn: 100, lowest_valid_usn: 0 });
     let mut baselines = HashMap::new();
     baselines.insert("C:".to_string(), c_base);
-    baselines.insert("D:".to_string(), d_base);
-    let backend = MultiDriveBackend(Arc::new(Mutex::new(MultiDriveState {
+    let backend = DashboardBackend(Arc::new(Mutex::new(DashboardState {
         spaces,
         journals,
         baselines,
         usn_records: HashMap::new(),
         live_sizes: HashMap::new(),
     })));
-    let mut sched = MultiVolumeScheduler::new(backend.clone(), ZeroIdle, storage, AppConfig::default(), PathExcluder::with_default_data_dir(), RootCauseMatcher::builtin(), vec!["C:".to_string(), "D:".to_string()]);
-    sched.ensure_baselines(now - 1800).unwrap();
+    let mut sched = MultiVolumeScheduler::new(backend.clone(), ZeroIdle, storage, AppConfig::default(), PathExcluder::with_default_data_dir(), RootCauseMatcher::builtin(), vec!["C:".to_string()]);
+    sched.ensure_baselines(now - 3600).unwrap();
     {
         let mut st = backend.0.lock().unwrap();
-        st.usn_records.insert("C:".to_string(), vec![RawUsnRecord { usn: 200, frn: Frn(101), parent_frn: Frn(16), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0, timestamp_unix: now - 300, file_name: "ext4.vhdx".to_string() }]);
+        st.usn_records.insert(
+            "C:".to_string(),
+            vec![
+                RawUsnRecord { usn: 200, frn: Frn(101), parent_frn: Frn(15), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0, timestamp_unix: now - 1800, file_name: "ext4.vhdx".to_string() },
+                RawUsnRecord { usn: 201, frn: Frn(22), parent_frn: Frn(21), reason: reasons::FILE_DELETE | reasons::CLOSE, file_attributes: 0, timestamp_unix: now - 600, file_name: "old_patch.cab".to_string() },
+            ],
+        );
         st.live_sizes.insert(("C:".to_string(), Frn(101)), (120 * MIB, 1));
         st.journals.get_mut("C:").unwrap().next_usn = 210;
-        st.spaces.get_mut("C:").unwrap().free_bytes -= 120 * MIB;
-        st.usn_records.insert("D:".to_string(), vec![RawUsnRecord { usn: 200, frn: Frn(21), parent_frn: Frn(20), reason: reasons::FILE_DELETE | reasons::CLOSE, file_attributes: 0, timestamp_unix: now - 200, file_name: "trace.log".to_string() }]);
-        st.journals.get_mut("D:").unwrap().next_usn = 210;
-        st.spaces.get_mut("D:").unwrap().free_bytes += 40 * MIB;
+        st.spaces.get_mut("C:").unwrap().free_bytes -= 80 * MIB;
     }
     let runtime = Arc::new(ServiceRuntime::new(sched, dir.path().join("config.toml")));
-    let pipe_name = format!(r"\\.\pipe\SpaceMeterVizE2E_{}", std::process::id());
+    let pipe_name = format!(r"\\.\pipe\SpaceMeterFluentE2E_{}", std::process::id());
     let server = Arc::new(PipeServer::new(&pipe_name, Arc::new(AtomicBool::new(false))));
     let srv_ref = server.clone();
     let rt_ref = runtime.clone();
@@ -120,44 +117,49 @@ fn multi_drive_depth_rollup_lines_tree_colors_and_click_root_cause_drawer_work_e
     thread::sleep(Duration::from_millis(80));
     let client = NamedPipeClient::new(&pipe_name);
     let _ = client.trigger_sync("C:", true).unwrap();
-    let _ = client.trigger_sync("D:", true).unwrap();
-    let range = QueryRange { start_ts: now - 3600, end_ts: now + 60 };
-    let c_depth5 = client.query_folder_series("C:", range, 5, 12).unwrap();
-    let c_depth10 = client.query_folder_series("C:", range, 10, 12).unwrap();
-    let d_depth5 = client.query_folder_series("D:", range, 5, 12).unwrap();
-    assert_eq!(c_depth5.series.len(), 1);
-    assert_eq!(c_depth5.series[0].path, r"C:\Users\dev\AppData\Local\Docker");
-    assert_eq!(c_depth5.series[0].net_delta_bytes, (120 * MIB) as i64);
-    assert_eq!(c_depth10.series[0].path, r"C:\Users\dev\AppData\Local\Docker\wsl\data");
-    assert_eq!(d_depth5.series.len(), 1);
-    assert_eq!(d_depth5.series[0].path, r"D:\OldLogs");
-    assert_eq!(d_depth5.series[0].net_delta_bytes, -((40 * MIB) as i64));
-    let plotted_c = build_plotted_series(&c_depth5, LineAxisMode::Cumulative, "", &HashSet::new());
-    assert_eq!(*plotted_c[0].values.last().unwrap(), (120 * MIB) as i64);
-    let hover = group_hover_rows_alphabetical(&plotted_c, plotted_c[0].values.len() - 1, 1024);
-    assert_eq!(hover.len(), 1);
-    let c_interval = client.query_interval("C:", range, 200, 50).unwrap();
-    let tree_depth5 = build_changed_depth_tree(&c_interval.top_folders, 5, "", &HashSet::new(), true, TreeSortMode::Alphabetical);
-    assert!(tree_depth5.iter().all(|r| r.depth <= 5));
-    assert!(!tree_depth5.iter().any(|r| r.path.contains("UnchangedDir")));
+    let range = QueryRange { start_ts: now - 7200, end_ts: now + 60 };
+    let interval = client.query_interval("C:", range, 200, 50).unwrap();
+    let buckets = client.query_timeline("C:", range, 36).unwrap();
+    assert_eq!(interval.total_added_bytes, (120 * MIB) as i64);
+    assert_eq!(interval.total_removed_bytes, -((40 * MIB) as i64));
+    assert_eq!(interval.tracked_delta_bytes, (80 * MIB) as i64);
+    assert!(interval.monitored_events >= 2);
+    let matcher = RootCauseMatcher::builtin();
+    let callouts = extract_peak_callouts(&buckets, &matcher, AppLanguage::En);
+    assert!(!callouts.is_empty());
+    let tree_rows = build_changed_depth_tree(
+        &interval.top_folders,
+        &TreeBuildConfig {
+            max_depth: 10,
+            search_query: "",
+            expanded_paths: &HashSet::new(),
+            expand_all: true,
+            sort_mode: TreeSortMode::Magnitude,
+            matcher: &matcher,
+            lang: AppLanguage::En,
+        },
+    );
+    let docker_row = tree_rows.iter().find(|r| r.path.ends_with("wsl")).unwrap();
+    assert_eq!(docker_row.delta_bytes, (120 * MIB) as i64);
+    assert!(docker_row.total_size_bytes >= 120 * MIB);
+    assert!(docker_row.root_cause_tag.as_deref().unwrap().contains("WSL2"));
+    let treemap_items = build_treemap_items(&interval.top_folders, 10);
+    assert_eq!(treemap_items.len(), 2);
+    let rects = compute_treemap_layout(&treemap_items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 320.0)));
+    assert_eq!(rects.len(), 2);
+    assert!(rects[0].rect.width * rects[0].rect.height > rects[1].rect.width * rects[1].rect.height);
     let detail = resolve_root_cause_detail(
-        &InspectedTarget::Folder { drive: "C:".to_string(), path: r"C:\Users\dev\AppData\Local\Docker".to_string() },
-        Some(&c_interval),
-        &RootCauseMatcher::builtin(),
-        AppLanguage::Vi,
+        &InspectedTarget::Folder { drive: "C:".to_string(), path: docker_row.path.clone() },
+        Some(&interval),
+        &matcher,
+        AppLanguage::En,
     );
     assert_eq!(detail.rule_id, "wsl_docker_vhdx");
-    assert_eq!(detail.notable_files.len(), 1);
     assert_eq!(detail.notable_files[0].file_name, "ext4.vhdx");
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     app.apply_snapshot(client.fetch_snapshot());
-    assert_eq!(app.visible_volumes().len(), 2);
-    let _ = app.update(Message::SetMaxDepth(10));
-    assert_eq!(app.max_depth, 10);
-    let _ = app.update(Message::SetVisualizeMode(VisualizeMode::Tree));
-    assert_eq!(app.viz_mode, VisualizeMode::Tree);
-    let _ = app.update(Message::SelectInspectFolder { drive: "C:".to_string(), path: r"C:\Users\dev\AppData\Local\Docker".to_string() });
-    assert!(app.inspected_target.is_some());
+    let _ = app.update(Message::SelectDrive(DriveChoice { drive_letter: "C:".to_string(), total_bytes: 930 * GIB }));
+    assert_eq!(app.selected_drive.as_deref(), Some("C:"));
     server.signal_stop();
     let _ = handle.join();
 }

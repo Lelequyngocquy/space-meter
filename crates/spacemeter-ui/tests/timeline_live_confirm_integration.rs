@@ -112,9 +112,9 @@ fn timeline_scrubber_live_scan_and_confirm_upgrade_estimated_storm_to_exact() {
     assert!(buckets.iter().any(|b| b.growth_bytes > 0 && b.has_estimated));
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     app.apply_snapshot(client.fetch_snapshot());
-    let _ = app.update(Message::DriveIntervalLoaded { drive: "C:".to_string(), result: Ok(report) });
-    let _ = app.update(Message::DriveTimelineLoaded { drive: "C:".to_string(), result: Ok(buckets) });
-    assert!(app.drive_has_estimates("C:"));
+    let _ = app.update(Message::IntervalLoaded(Ok(report)));
+    let _ = app.update(Message::TimelineLoaded(Ok(buckets)));
+    assert!(app.has_unconfirmed_estimates());
     let confirm = client.trigger_confirm("C:", None).unwrap();
     assert!(confirm.confirmed_frns >= 500);
     let exact_report = client.query_interval("C:", range, 100, 50).unwrap();

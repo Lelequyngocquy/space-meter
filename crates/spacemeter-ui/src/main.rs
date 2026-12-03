@@ -35,7 +35,7 @@ fn main() -> iced::Result {
         .title(SpaceMeterApp::title)
         .theme(SpaceMeterApp::theme)
         .subscription(SpaceMeterApp::subscription)
-        .window_size(Size::new(1220.0, 780.0))
+        .window_size(Size::new(1360.0, 820.0))
         .centered()
         .exit_on_close_request(true)
         .antialiasing(true)
