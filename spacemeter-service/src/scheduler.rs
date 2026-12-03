@@ -1,7 +1,8 @@
 use crate::idle::IdleDetector;
 use spacemeter_core::{
-    apply_retention, evaluate_alerts, normalize_drive_letter, AlertEvent, AppConfig, ConfirmSummary, PathExcluder,
-    Result, RootCauseMatcher, Storage, SyncConfig, SyncEngine, SyncKind, SyncSummary, VolumeBackend,
+    apply_retention, default_data_dir, evaluate_alerts, normalize_drive_letter, AlertEvent, AppConfig, ConfirmSummary,
+    PathExcluder, Result, RootCauseMatcher, SemVer, Storage, SyncConfig, SyncEngine, SyncKind, SyncSummary,
+    SystemCurlTransport, UpdateManager, UpdateOutcome, VolumeBackend, DEFAULT_MANIFEST_URL,
 };
 use std::collections::HashMap;
 
@@ -15,6 +16,7 @@ pub struct TickReport {
     pub idle_confirmations: Vec<ConfirmSummary>,
     pub alerts: Vec<AlertEvent>,
     pub retention_ran: bool,
+    pub update_outcome: Option<UpdateOutcome>,
 }
 
 /// Multi-volume adaptive scheduler implementing O(1) Watchdog, 10m/30m Sync, Idle Confirm, and Alerts.
@@ -29,6 +31,8 @@ pub struct MultiVolumeScheduler<B: VolumeBackend, I: IdleDetector> {
     last_watchdog_free: HashMap<String, u64>,
     last_sync_ts: HashMap<String, i64>,
     last_retention_ts: i64,
+    updater: UpdateManager<SystemCurlTransport>,
+    enable_network_updater: bool,
     paused: bool,
 }
 
@@ -44,6 +48,8 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
         drives: Vec<String>,
     ) -> Self {
         let monitored_drives = drives.into_iter().map(|d| normalize_drive_letter(&d)).collect();
+        let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer { major: 0, minor: 1, patch: 0 });
+        let data_dir = storage.db_path().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(default_data_dir);
         Self {
             backend,
             idle_detector,
@@ -55,8 +61,16 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
             last_watchdog_free: HashMap::new(),
             last_sync_ts: HashMap::new(),
             last_retention_ts: 0,
+            updater: UpdateManager::new(SystemCurlTransport, DEFAULT_MANIFEST_URL, current_ver, data_dir),
+            enable_network_updater: false,
             paused: false,
         }
+    }
+
+    /// Enables live daily background auto-update checks in production Windows Service runs.
+    pub fn with_auto_updater_enabled(mut self, enabled: bool) -> Self {
+        self.enable_network_updater = enabled;
+        self
     }
 
     /// Returns read-only access to the underlying storage.
@@ -169,6 +183,11 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
             let _ = apply_retention(&mut self.storage, now_ts, &policy)?;
             self.last_retention_ts = now_ts;
             report.retention_ran = true;
+        }
+        if self.enable_network_updater {
+            if let Ok(outcome) = self.updater.check_and_stage(self.config.user.auto_update_mode, now_ts) {
+                report.update_outcome = Some(outcome);
+            }
         }
         Ok(report)
     }

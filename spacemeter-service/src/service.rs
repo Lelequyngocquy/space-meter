@@ -75,7 +75,8 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
     let (matcher, _) = RootCauseMatcher::load_with_user_toml(&default_rules_path());
     let drives: Vec<String> = enumerate_fixed_ntfs_volumes()?.into_iter().map(|v| v.drive_letter).collect();
     let storage = Storage::open(&db_path)?;
-    let scheduler = MultiVolumeScheduler::new(NtfsBackend::new(), WindowsIdleDetector, storage, config, PathExcluder::with_default_data_dir(), matcher, drives);
+    let scheduler = MultiVolumeScheduler::new(NtfsBackend::new(), WindowsIdleDetector, storage, config, PathExcluder::with_default_data_dir(), matcher, drives)
+        .with_auto_updater_enabled(true);
     let runtime = Arc::new(ServiceRuntime::new(scheduler, config_path));
     let server = Arc::new(PipeServer::new(pipe_name, stop_flag.clone()));
     let pipe_server_ref = server.clone();

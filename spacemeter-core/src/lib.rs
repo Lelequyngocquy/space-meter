@@ -9,6 +9,7 @@ pub mod path_filter;
 pub mod retention;
 pub mod root_cause;
 pub mod storage;
+pub mod updater;
 
 pub use alerts::{evaluate_alerts, AlertEvent, AlertKind};
 pub use config::{default_config_path, AppConfig, AppLanguage, AutoUpdateMode, SystemSettings, UserSettings};
@@ -24,4 +25,9 @@ pub use storage::{
     build_grid_timestamps, derive_interval_report, normalize_drive_letter, selection_index_range,
     truncate_path_to_depth, AggregatedFolderDelta, FolderSeriesDto, FolderSeriesReport, IgnoreRule, IntervalReport,
     Storage, SyncCommitBatch, TimelineBucket,
+};
+pub use updater::{
+    sha256_file_hex, sha256_hex, verify_authenticode_signature, PendingUpdate, ReleaseManifest, SemVer, Sha256Hasher,
+    SystemCurlTransport, UpdateManager, UpdateOutcome, UpdateTransport, DEFAULT_MANIFEST_URL,
+    UPDATE_CHECK_INTERVAL_SECS,
 };
