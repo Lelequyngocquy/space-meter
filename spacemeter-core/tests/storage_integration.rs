@@ -1,6 +1,6 @@
 use spacemeter_core::{
-    ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, QueryRange, Storage,
-    SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
+    selection_index_range, truncate_path_to_depth, ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta,
+    Frn, FrnEntry, QueryRange, Storage, SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
 };
 use std::time::Instant;
 use tempfile::tempdir;
@@ -118,4 +118,69 @@ fn queries_100k_folder_deltas_under_50ms() {
     let elapsed_ms = start.elapsed().as_millis();
     assert_eq!(report.top_folders.len(), 20);
     assert!(elapsed_ms < 50, "interval query took {elapsed_ms} ms (budget < 50 ms)");
+}
+
+#[test]
+fn reconstructs_real_folder_point_sizes_matching_interval_queries_across_any_x1_x2() {
+    let dir = tempdir().unwrap();
+    let mut storage = Storage::open(dir.path().join("series.db")).unwrap();
+    let mib_clusters = (1_048_576 / 4096) as u32;
+    let baseline = vec![
+        FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(10), parent_frn: Frn(5), name: "Docker".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(11), parent_frn: Frn(10), name: "wsl".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(12), parent_frn: Frn(11), name: "ext4.vhdx".to_string(), allocated_clusters: ClusterCount(32 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(20), parent_frn: Frn(5), name: "OldPatch".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(21), parent_frn: Frn(20), name: "setup.cab".to_string(), allocated_clusters: ClusterCount(16 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+    ];
+    let vol_id = storage.replace_baseline(&sample_volume(), &baseline, &sample_snapshot(0, 1000, 0, 0, SyncKind::Scheduled)).unwrap();
+    let grow_batch = SyncCommitBatch {
+        volume_id: vol_id,
+        journal_id: 9001,
+        new_last_usn: 2000,
+        sync_ts: 2800,
+        upserted_frns: vec![FrnEntry { frn: Frn(12), parent_frn: Frn(11), name: "ext4.vhdx".to_string(), allocated_clusters: ClusterCount(44 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 }],
+        deleted_frns: vec![],
+        folder_deltas: vec![FolderDelta { volume_id: vol_id, bucket_ts: 2800, tier: 0, dir_frn: Frn(11), path_hint: r"C:\Docker\wsl".to_string(), delta_bytes: 12 * 1_048_576, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()) }],
+        file_events: vec![],
+        snapshot: sample_snapshot(vol_id, 2800, 12 * 1_048_576, 0, SyncKind::Live),
+    };
+    storage.commit_sync_batch(&grow_batch).unwrap();
+    let delete_batch = SyncCommitBatch {
+        volume_id: vol_id,
+        journal_id: 9001,
+        new_last_usn: 3000,
+        sync_ts: 4200,
+        upserted_frns: vec![],
+        deleted_frns: vec![Frn(21), Frn(20)],
+        folder_deltas: vec![FolderDelta { volume_id: vol_id, bucket_ts: 4200, tier: 0, dir_frn: Frn(20), path_hint: r"C:\OldPatch".to_string(), delta_bytes: -16 * 1_048_576, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None }],
+        file_events: vec![],
+        snapshot: sample_snapshot(vol_id, 4200, -16 * 1_048_576, 0, SyncKind::Live),
+    };
+    storage.commit_sync_batch(&delete_batch).unwrap();
+    let chart_range = QueryRange::new(1000, 4600).unwrap();
+    let series_report = storage.query_folder_series(vol_id, chart_range, 5, 4).unwrap();
+    assert_eq!(series_report.point_timestamps, vec![1000, 1900, 2800, 3700, 4600]);
+    let docker = series_report.series.iter().find(|s| s.path == r"C:\Docker\wsl").unwrap();
+    let old_patch = series_report.series.iter().find(|s| s.path == r"C:\OldPatch").unwrap();
+    let mib = 1_048_576u64;
+    assert_eq!(docker.point_sizes, vec![32 * mib, 32 * mib, 44 * mib, 44 * mib, 44 * mib]);
+    assert_eq!(old_patch.point_sizes, vec![16 * mib, 16 * mib, 16 * mib, 16 * mib, 0]);
+    assert_eq!(selection_index_range(&series_report.point_timestamps, 2, 2), None);
+    for x1 in 0..4 {
+        for x2 in (x1 + 1)..=4 {
+            let sub_range = selection_index_range(&series_report.point_timestamps, x1, x2).unwrap();
+            let interval = storage.query_interval(vol_id, sub_range, 50, 20).unwrap();
+            for s in &series_report.series {
+                let expected = s.point_sizes[x2] as i64 - s.point_sizes[x1] as i64;
+                let actual: i64 = interval
+                    .top_folders
+                    .iter()
+                    .filter(|f| truncate_path_to_depth(&f.path_hint, 5) == s.path)
+                    .map(|f| f.delta_bytes)
+                    .sum();
+                assert_eq!(actual, expected, "mismatch on {} for ({x1} -> {x2})", s.path);
+            }
+        }
+    }
 }

@@ -154,25 +154,27 @@ pub struct TimelineBucket {
     pub peak_root_cause_id: Option<String>,
 }
 
-/// Single folder time-series returned for the multi-line delta chart rolled up to a chosen depth.
+/// Single folder storage time-series rolled up to `max_depth` across `N` grid marks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderSeriesDto {
     pub path: String,
     pub dir_frn: Frn,
     pub net_delta_bytes: i64,
     pub moved_bytes: i64,
+    pub current_size_bytes: u64,
     pub estimate_status: EstimateStatus,
     pub root_cause_id: Option<String>,
     pub bucket_deltas: Vec<i64>,
+    pub point_sizes: Vec<u64>,
 }
 
-/// Multi-series folder delta report across time buckets in `[T1 -> T2]` rolled up to `max_depth`.
+/// Multi-series folder storage report across `N` discrete time marks (`N - 1` segments) at `max_depth`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FolderSeriesReport {
     pub volume_id: VolumeId,
     pub range: QueryRange,
     pub max_depth: usize,
-    pub bucket_timestamps: Vec<i64>,
+    pub point_timestamps: Vec<i64>,
     pub series: Vec<FolderSeriesDto>,
     pub tracked_delta_bytes: i64,
     pub hidden_delta_bytes: i64,
@@ -661,7 +663,7 @@ impl Storage {
         Ok(buckets)
     }
 
-    /// Queries per-folder time-series deltas in `[T1 -> T2]` rolled up to `max_depth` beneath drive root.
+    /// Queries per-folder real stored-size trajectories across `bucket_count + 1` time marks at `max_depth`.
     pub fn query_folder_series(
         &self,
         volume_id: VolumeId,
@@ -669,11 +671,15 @@ impl Storage {
         max_depth: usize,
         bucket_count: usize,
     ) -> Result<FolderSeriesReport> {
-        let slots = bucket_count.clamp(2, 120);
+        let segments = bucket_count.clamp(1, 120);
         let depth_limit = max_depth.clamp(1, 20);
-        let span = (range.end_ts - range.start_ts).max(1);
-        let step = ((span + slots as i64 - 1) / slots as i64).max(1);
-        let bucket_timestamps: Vec<i64> = (0..slots).map(|i| (range.start_ts + (i as i64) * step).min(range.end_ts)).collect();
+        let point_timestamps = build_grid_timestamps(range, segments);
+        let (drive_letter, cluster_size): (String, i64) = self
+            .conn
+            .query_row("SELECT drive_letter, cluster_size FROM volumes WHERE volume_id = ?1", params![volume_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_else(|| ("C:".to_string(), 4096));
+        let cluster_bytes = cluster_size.max(512) as u64;
         let mut stmt = self.conn.prepare_cached(
             "SELECT bucket_ts, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id \
              FROM folder_deltas \
@@ -706,17 +712,19 @@ impl Storage {
             if est == EstimateStatus::Estimated {
                 has_estimated = true;
             }
-            let slot_idx = (((ts - range.start_ts).max(0) / step) as usize).min(slots - 1);
+            let seg_idx = segment_index_for_ts(&point_timestamps, ts);
             let entry = grouped.entry(parent_key.clone()).or_insert_with(|| FolderSeriesDto {
                 path: parent_key,
                 dir_frn,
                 net_delta_bytes: 0,
                 moved_bytes: 0,
+                current_size_bytes: 0,
                 estimate_status: EstimateStatus::Exact,
                 root_cause_id: rc_id.clone(),
-                bucket_deltas: vec![0i64; slots],
+                bucket_deltas: vec![0i64; segments],
+                point_sizes: Vec::new(),
             });
-            entry.bucket_deltas[slot_idx] = entry.bucket_deltas[slot_idx].saturating_add(delta);
+            entry.bucket_deltas[seg_idx] = entry.bucket_deltas[seg_idx].saturating_add(delta);
             entry.net_delta_bytes = entry.net_delta_bytes.saturating_add(delta);
             entry.moved_bytes = entry.moved_bytes.saturating_add(moved);
             if est == EstimateStatus::Estimated {
@@ -730,7 +738,47 @@ impl Storage {
             .into_values()
             .filter(|s| s.moved_bytes != 0 || s.bucket_deltas.iter().any(|&v| v != 0))
             .collect();
-        series.sort_by_key(|a| a.path.to_ascii_lowercase());
+        series.sort_by(|a, b| {
+            let act_a: u64 = a.bucket_deltas.iter().map(|d| d.unsigned_abs()).sum();
+            let act_b: u64 = b.bucket_deltas.iter().map(|d| d.unsigned_abs()).sum();
+            act_b.cmp(&act_a).then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
+        });
+        series.truncate(24);
+        let mut post_deltas: HashMap<String, i128> = HashMap::new();
+        if !series.is_empty() {
+            let mut post_stmt = self.conn.prepare_cached(
+                "SELECT path_hint, delta_bytes FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts > ?2",
+            )?;
+            let post_rows = post_stmt.query_map(params![volume_id, range.end_ts], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for post_row in post_rows {
+                let (p_hint, d_bytes) = post_row?;
+                if d_bytes != 0 {
+                    let p_key = truncate_path_to_depth(&p_hint, depth_limit);
+                    if !p_key.is_empty() {
+                        *post_deltas.entry(p_key).or_insert(0) += d_bytes as i128;
+                    }
+                }
+            }
+        }
+        for entry in &mut series {
+            let size_now_bytes = match self.find_dir_frn_by_path(volume_id, &drive_letter, &entry.path)? {
+                Some(resolved_frn) => {
+                    entry.dir_frn = resolved_frn;
+                    self.subtree_allocated_clusters(volume_id, resolved_frn)?.saturating_mul(cluster_bytes)
+                }
+                None => 0,
+            };
+            let post_adj = *post_deltas.get(&entry.path).unwrap_or(&0);
+            let mut raw = vec![0i128; segments + 1];
+            raw[segments] = (size_now_bytes as i128) - post_adj;
+            for k in (1..=segments).rev() {
+                raw[k - 1] = raw[k] - (entry.bucket_deltas[k - 1] as i128);
+            }
+            let min_raw = raw.iter().copied().min().unwrap_or(0);
+            let shift = (-min_raw).max(0);
+            entry.point_sizes = raw.into_iter().map(|v| (v + shift).clamp(0, u64::MAX as i128) as u64).collect();
+            entry.current_size_bytes = *entry.point_sizes.last().unwrap_or(&0);
+        }
         let (tracked_delta_bytes, hidden_delta_bytes): (i64, i64) = self.conn.query_row(
             "SELECT COALESCE(SUM(tracked_delta_bytes), 0), COALESCE(SUM(hidden_delta_bytes), 0) FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3",
             params![volume_id, range.start_ts, range.end_ts],
@@ -744,7 +792,7 @@ impl Storage {
             volume_id,
             range,
             max_depth: depth_limit,
-            bucket_timestamps,
+            point_timestamps,
             series,
             tracked_delta_bytes,
             hidden_delta_bytes,
@@ -939,23 +987,20 @@ impl Storage {
         }
     }
 
-    /// Sums allocated clusters across an entire directory subtree stored in `frn_index`.
+    /// Sums allocated clusters across an entire directory subtree via indexed recursive SQLite CTE.
     pub fn subtree_allocated_clusters(&self, volume_id: VolumeId, root_dir: Frn) -> Result<u64> {
-        let mut total = 0u64;
-        let mut stack = vec![root_dir];
-        let mut visited = HashSet::new();
-        while let Some(dir_frn) = stack.pop() {
-            if !visited.insert(dir_frn) {
-                continue;
-            }
-            for child in self.list_children(volume_id, dir_frn)? {
-                total += child.allocated_clusters.0 as u64;
-                if child.is_dir {
-                    stack.push(child.frn);
-                }
-            }
-        }
-        Ok(total)
+        let mut stmt = self.conn.prepare_cached(
+            "WITH RECURSIVE sub(frn, clusters, is_dir) AS ( \
+                 SELECT frn, allocated_clusters, is_dir FROM frn_index WHERE volume_id = ?1 AND parent_frn = ?2 AND frn != ?2 \
+                 UNION \
+                 SELECT f.frn, f.allocated_clusters, f.is_dir FROM frn_index f \
+                 INNER JOIN sub s ON f.volume_id = ?1 AND f.parent_frn = s.frn AND f.frn != s.frn \
+                 WHERE s.is_dir = 1 \
+             ) \
+             SELECT COALESCE(SUM(clusters), 0) FROM sub",
+        )?;
+        let clusters: i64 = stmt.query_row(params![volume_id, root_dir.0 as i64], |r| r.get(0))?;
+        Ok(clusters.max(0) as u64)
     }
 
     /// Inserts or updates an alert ignore/mute rule with optional TTL seconds.
@@ -1008,6 +1053,35 @@ impl Storage {
         )?;
         Ok(self.conn.last_insert_rowid())
     }
+}
+
+/// Builds `segment_count + 1` monotonically spaced Unix timestamps spanning `[range.start_ts, range.end_ts]`.
+pub fn build_grid_timestamps(range: QueryRange, segment_count: usize) -> Vec<i64> {
+    let segments = segment_count.clamp(1, 120);
+    let span = (range.end_ts - range.start_ts).max(0) as i128;
+    (0..=segments).map(|i| range.start_ts + ((i as i128 * span) / segments as i128) as i64).collect()
+}
+
+/// Maps `(x1, x2)` discrete grid indices into an exact `QueryRange` matching `Size[x2] - Size[x1]` (`None` when `x1 == x2`).
+pub fn selection_index_range(point_timestamps: &[i64], x1: usize, x2: usize) -> Option<QueryRange> {
+    if point_timestamps.len() < 2 {
+        return None;
+    }
+    let max_idx = point_timestamps.len() - 1;
+    let lo = x1.min(x2).min(max_idx);
+    let hi = x1.max(x2).min(max_idx);
+    if lo == hi {
+        return None;
+    }
+    let t_lo = point_timestamps[lo];
+    let t_hi = point_timestamps[hi];
+    let start_ts = if lo == 0 { t_lo } else { (t_lo + 1).min(t_hi) };
+    Some(QueryRange { start_ts, end_ts: t_hi })
+}
+
+fn segment_index_for_ts(point_timestamps: &[i64], ts: i64) -> usize {
+    let segments = point_timestamps.len().saturating_sub(1).max(1);
+    point_timestamps.partition_point(|&m| m < ts).saturating_sub(1).min(segments - 1)
 }
 
 /// Normalizes a drive string such as "c:\\" or "c" into canonical "C:".
