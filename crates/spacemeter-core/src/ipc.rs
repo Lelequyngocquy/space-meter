@@ -4,7 +4,7 @@ use crate::engine::{ConfirmSummary, SyncSummary};
 use crate::error::{CoreError, Result};
 use crate::model::QueryRange;
 use crate::ntfs::volume::{to_wide_null, OwnedHandle};
-use crate::storage::{IgnoreRule, IntervalReport, TimelineBucket};
+use crate::storage::{FolderSeriesReport, IgnoreRule, IntervalReport, TimelineBucket};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::thread;
 use std::time::Duration;
@@ -62,6 +62,7 @@ pub enum IpcRequest {
     UpdateSystemConfig { settings: SystemSettings },
     PollAlerts { since_id: i64 },
     QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
+    QueryFolderSeries { drive: String, range: QueryRange, max_depth: usize, bucket_count: usize },
 }
 
 impl IpcRequest {
@@ -87,6 +88,7 @@ pub enum IpcResponse {
     AccessDenied(String),
     Error(String),
     Timeline(Vec<TimelineBucket>),
+    FolderSeries(FolderSeriesReport),
 }
 
 /// Encodes a serializable message into a 4-byte LE length-prefixed postcard frame.

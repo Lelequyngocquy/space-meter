@@ -4,16 +4,44 @@ use iced::widget::{button, container, text_input};
 use iced::{Background, Border, Color, Shadow, Theme};
 
 /// Deep Slate Telemetry palette (SSOT for all SpaceMeter UI surfaces and semantic signals).
+/// Convention: `+bytes` added = Green (`ADDED_GREEN`), `-bytes` removed = Red (`REMOVED_RED`).
 pub const CANVAS_BG: Color = Color::from_rgb(0.059, 0.078, 0.106);
 pub const SURFACE: Color = Color::from_rgb(0.086, 0.118, 0.161);
 pub const SURFACE_ELEVATED: Color = Color::from_rgb(0.118, 0.157, 0.212);
 pub const BORDER: Color = Color::from_rgb(0.165, 0.212, 0.278);
 pub const INK_PRIMARY: Color = Color::from_rgb(0.910, 0.933, 0.961);
 pub const INK_MUTED: Color = Color::from_rgb(0.545, 0.608, 0.690);
-pub const GROWTH_SIGNAL: Color = Color::from_rgb(0.941, 0.392, 0.286);
-pub const FREED_SIGNAL: Color = Color::from_rgb(0.176, 0.776, 0.561);
+pub const ADDED_GREEN: Color = Color::from_rgb(0.176, 0.776, 0.561);
+pub const REMOVED_RED: Color = Color::from_rgb(0.941, 0.322, 0.322);
+pub const GROWTH_SIGNAL: Color = ADDED_GREEN;
+pub const FREED_SIGNAL: Color = REMOVED_RED;
 pub const ACCENT_STEEL: Color = Color::from_rgb(0.294, 0.612, 0.886);
 pub const ESTIMATE_AMBER: Color = Color::from_rgb(0.902, 0.663, 0.231);
+
+/// High-contrast 16-color telemetry palette assigned to distinct folder lines on dark slate.
+pub const SERIES_PALETTE: [Color; 16] = [
+    Color::from_rgb(0.220, 0.741, 0.973),
+    Color::from_rgb(0.204, 0.827, 0.600),
+    Color::from_rgb(0.984, 0.749, 0.141),
+    Color::from_rgb(0.957, 0.447, 0.714),
+    Color::from_rgb(0.655, 0.545, 0.980),
+    Color::from_rgb(0.984, 0.573, 0.235),
+    Color::from_rgb(0.176, 0.831, 0.749),
+    Color::from_rgb(0.376, 0.647, 0.980),
+    Color::from_rgb(0.639, 0.902, 0.208),
+    Color::from_rgb(0.910, 0.475, 0.976),
+    Color::from_rgb(0.973, 0.443, 0.443),
+    Color::from_rgb(0.290, 0.871, 0.502),
+    Color::from_rgb(0.753, 0.518, 0.988),
+    Color::from_rgb(0.988, 0.827, 0.302),
+    Color::from_rgb(0.133, 0.827, 0.933),
+    Color::from_rgb(0.992, 0.643, 0.686),
+];
+
+/// Returns a deterministic distinct line color for folder index `idx`.
+pub const fn series_color(idx: usize) -> Color {
+    SERIES_PALETTE[idx % SERIES_PALETTE.len()]
+}
 
 /// Builds the custom SpaceMeter `iced::Theme` anchored to the Deep Slate Telemetry palette.
 pub fn spacemeter_theme() -> Theme {
@@ -148,12 +176,12 @@ pub fn slate_input(_theme: &Theme, status: text_input::Status) -> text_input::St
     }
 }
 
-/// Returns semantic delta color (coral growth, mint freed, muted zero).
+/// Returns semantic delta color (`+bytes` added = green, `-bytes` removed = red, zero = muted).
 pub const fn delta_color(delta_bytes: i64) -> Color {
     if delta_bytes > 0 {
-        GROWTH_SIGNAL
+        ADDED_GREEN
     } else if delta_bytes < 0 {
-        FREED_SIGNAL
+        REMOVED_RED
     } else {
         INK_MUTED
     }

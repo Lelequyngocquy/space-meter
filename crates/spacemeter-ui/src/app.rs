@@ -1,26 +1,30 @@
-use crate::charts::ChartMode;
 use crate::elevation::{save_system_settings_selective, ApplyOutcome, WindowsUacElevator};
-use crate::format::{format_bytes, format_relative_ts, used_ratio};
+use crate::format::{format_bytes, format_relative_ts, format_signed_bytes, used_ratio};
 use crate::i18n::{strings, toggle_language};
-use crate::inspector_view::{view_inspector, InspectorState, SortOrder};
 use crate::ipc_client::{
     classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
 };
-use crate::root_cause_view::{view_root_cause, SafeOsActions, WindowsSafeActions};
+use crate::line_chart::{view_drive_lines, DriveLinesProps, LineAxisMode};
+use crate::root_cause_view::{
+    resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
+};
 use crate::settings_view::{validate_rules_toml, view_settings, SettingsDraft, SettingsViewProps};
 use crate::theme::{
-    nav_button, panel_style, primary_button, spacemeter_theme, strip_style, ACCENT_STEEL, ESTIMATE_AMBER,
-    FREED_SIGNAL, GROWTH_SIGNAL, INK_MUTED, INK_PRIMARY,
+    amber_button, badge_style, delta_color, nav_button, panel_style, primary_button, slate_input, spacemeter_theme,
+    strip_style, ACCENT_STEEL, ADDED_GREEN, ESTIMATE_AMBER, INK_MUTED, INK_PRIMARY, REMOVED_RED,
 };
 use crate::timeline::{view_estimated_banner, view_timeline_panel, TimelinePanelProps, TimelinePreset};
+use crate::tree_view::{view_drive_tree, DriveTreeProps, TreeSortMode};
 use iced::clipboard;
-use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text};
+use iced::widget::{button, column, container, progress_bar, row, scrollable, space, text, text_input};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
     default_rules_path, enumerate_fixed_ntfs_volumes, normalize_drive_letter, AppConfig, AppLanguage, AutoUpdateMode,
-    ConfirmSummary, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary, TimelineBucket,
+    ConfirmSummary, FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
+    TimelineBucket,
 };
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Startup parameters passed via CLI flags (including launches from `spacemeter-tray` and Toast buttons).
@@ -38,12 +42,18 @@ impl Default for LaunchOptions {
     }
 }
 
-/// Primary workspace view tabs.
+/// Top-level minimalist workspace views: Main Visualizer (`Lines`/`Tree`) and `Settings`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveView {
-    RootCause,
-    Inspector,
+    Visualize,
     Settings,
+}
+
+/// Main panel visualization mode switchable in 1 click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualizeMode {
+    Lines,
+    Tree,
 }
 
 /// Elm messages driving `SpaceMeterApp` state transitions.
@@ -51,28 +61,32 @@ pub enum ActiveView {
 pub enum Message {
     RefreshNow,
     SnapshotLoaded(Result<ServiceSnapshot, IpcError>),
-    IntervalLoaded(Result<IntervalReport, IpcError>),
-    TimelineLoaded(Result<Vec<TimelineBucket>, IpcError>),
+    DriveIntervalLoaded { drive: String, result: Result<IntervalReport, IpcError> },
+    DriveSeriesLoaded { drive: String, result: Result<FolderSeriesReport, IpcError> },
+    DriveTimelineLoaded { drive: String, result: Result<Vec<TimelineBucket>, IpcError> },
     SwitchView(ActiveView),
-    SelectDrive(String),
+    SetVisualizeMode(VisualizeMode),
+    SelectDriveFilter(Option<String>),
+    SetMaxDepth(usize),
+    SetLineAxisMode(LineAxisMode),
+    SetTreeSortMode(TreeSortMode),
+    SetTreeExpandAll(bool),
+    TreeToggleExpand(String),
+    ToggleSeriesVisibility(String),
+    SearchQueryChanged(String),
+    SelectInspectFolder { drive: String, path: String },
+    SelectInspectHidden(String),
+    CloseInspectDrawer,
     SelectPreset(TimelinePreset),
     TimelineRangeSelected(QueryRange),
-    TriggerLiveScan,
+    TriggerLiveScan(Option<String>),
     LiveScanDone(Result<SyncSummary, IpcError>),
-    TriggerConfirm(Option<String>),
+    TriggerConfirm { drive: String, path: Option<String> },
     ConfirmDone(Result<ConfirmSummary, IpcError>),
     OpenInExplorer(String),
     CopyPath(String),
     IgnorePath(String),
     IgnoreSaved(Result<(), IpcError>),
-    InspectPath(Option<String>),
-    InspectorSearchChanged(String),
-    InspectorSortChanged(SortOrder),
-    InspectorChartMode(ChartMode),
-    InspectorToggleExpand(String),
-    InspectorDrillDown(Option<String>),
-    InspectorDrillUp,
-    InspectorSelectPath(String),
     SettingsSyncMinutes(String),
     SettingsIdleConfirm(bool),
     SettingsLanguage(AppLanguage),
@@ -102,22 +116,30 @@ pub struct SpaceMeterApp {
     pub matcher: RootCauseMatcher,
     pub language: AppLanguage,
     pub active_view: ActiveView,
+    pub viz_mode: VisualizeMode,
     pub connection: ConnectionState,
     pub status: Option<ServiceStatusDto>,
     pub config: AppConfig,
     pub ignore_rules: Vec<IgnoreRule>,
-    pub selected_drive: Option<String>,
-    pub focus_path: Option<String>,
-    pub inspector: InspectorState,
+    pub drive_filter: Option<String>,
+    pub max_depth: usize,
+    pub line_axis_mode: LineAxisMode,
+    pub tree_sort_mode: TreeSortMode,
+    pub tree_expand_all: bool,
+    pub tree_expanded_paths: HashSet<String>,
+    pub hidden_series_paths: HashSet<String>,
+    pub search_query: String,
+    pub inspected_target: Option<InspectedTarget>,
+    pub timeline_preset: TimelinePreset,
+    pub overview_range: QueryRange,
+    pub selected_range: QueryRange,
+    pub interval_reports: HashMap<String, IntervalReport>,
+    pub folder_series: HashMap<String, FolderSeriesReport>,
+    pub timeline_buckets: HashMap<String, Vec<TimelineBucket>>,
     pub settings_draft: SettingsDraft,
     pub available_drives: Vec<String>,
     pub saving_system_settings: bool,
     pub settings_hydrated: bool,
-    pub timeline_preset: TimelinePreset,
-    pub overview_range: QueryRange,
-    pub selected_range: QueryRange,
-    pub timeline_buckets: Vec<TimelineBucket>,
-    pub interval_report: Option<IntervalReport>,
     pub is_syncing: bool,
     pub is_confirming: bool,
     pub now_ts: i64,
@@ -128,15 +150,16 @@ impl SpaceMeterApp {
     /// Initializes app state from `LaunchOptions` and triggers an immediate non-blocking IPC connect.
     pub fn boot(options: LaunchOptions) -> (Self, Task<Message>) {
         let client = NamedPipeClient::new(options.pipe_name);
-        let active_view = if options.open_settings { ActiveView::Settings } else { ActiveView::RootCause };
-        let selected_drive = options.focus_drive.map(|d| normalize_drive_letter(&d));
+        let active_view = if options.open_settings { ActiveView::Settings } else { ActiveView::Visualize };
+        let drive_filter = options.focus_drive.map(|d| normalize_drive_letter(&d));
+        let inspected_target = match (&drive_filter, options.focus_path) {
+            (Some(drv), Some(p)) => Some(InspectedTarget::Folder { drive: drv.clone(), path: p }),
+            (None, Some(p)) => Some(InspectedTarget::Folder { drive: normalize_drive_letter(&p[..2.min(p.len())]), path: p }),
+            _ => None,
+        };
         let now_ts = unix_now();
         let preset = TimelinePreset::Last1h;
         let (matcher, _) = RootCauseMatcher::load_with_user_toml(&default_rules_path());
-        let mut inspector = InspectorState::default();
-        if let Some(p) = &options.focus_path {
-            inspector.drill_into(Some(p.clone()));
-        }
         let default_cfg = AppConfig::default();
         let mut available_drives: Vec<String> = enumerate_fixed_ntfs_volumes().unwrap_or_default().into_iter().map(|v| normalize_drive_letter(&v.drive_letter)).collect();
         available_drives.sort();
@@ -146,22 +169,30 @@ impl SpaceMeterApp {
             matcher,
             language: AppLanguage::Vi,
             active_view,
+            viz_mode: VisualizeMode::Lines,
             connection: ConnectionState::Connecting,
             status: None,
             settings_draft: SettingsDraft::from_config(&default_cfg),
             config: default_cfg,
             ignore_rules: Vec::new(),
-            selected_drive,
-            focus_path: options.focus_path,
-            inspector,
-            available_drives,
-            saving_system_settings: false,
-            settings_hydrated: false,
+            drive_filter,
+            max_depth: 5,
+            line_axis_mode: LineAxisMode::Cumulative,
+            tree_sort_mode: TreeSortMode::Alphabetical,
+            tree_expand_all: true,
+            tree_expanded_paths: HashSet::new(),
+            hidden_series_paths: HashSet::new(),
+            search_query: String::new(),
+            inspected_target,
             timeline_preset: preset,
             overview_range: preset.overview_range(now_ts),
             selected_range: preset.selection_range(now_ts),
-            timeline_buckets: Vec::new(),
-            interval_report: None,
+            interval_reports: HashMap::new(),
+            folder_series: HashMap::new(),
+            timeline_buckets: HashMap::new(),
+            available_drives,
+            saving_system_settings: false,
+            settings_hydrated: false,
             is_syncing: false,
             is_confirming: false,
             now_ts,
@@ -193,9 +224,6 @@ impl SpaceMeterApp {
         match result {
             Ok(snap) => {
                 self.language = snap.config.user.language;
-                if self.selected_drive.is_none() || !snap.status.volumes.iter().any(|v| Some(&v.drive_letter) == self.selected_drive.as_ref()) {
-                    self.selected_drive = snap.status.volumes.first().map(|v| v.drive_letter.clone());
-                }
                 if self.timeline_preset != TimelinePreset::Custom {
                     self.overview_range = self.timeline_preset.overview_range(self.now_ts);
                     self.selected_range = self.timeline_preset.selection_range(self.now_ts);
@@ -207,6 +235,11 @@ impl SpaceMeterApp {
                     }
                 }
                 self.available_drives.sort();
+                if let Some(filter) = &self.drive_filter {
+                    if !snap.status.volumes.iter().any(|v| &v.drive_letter == filter) {
+                        self.drive_filter = None;
+                    }
+                }
                 if !self.settings_hydrated || self.active_view != ActiveView::Settings {
                     self.settings_draft = SettingsDraft::from_config(&snap.config);
                     self.settings_hydrated = true;
@@ -222,24 +255,49 @@ impl SpaceMeterApp {
         }
     }
 
-    /// Returns whether the currently selected drive or interval contains unconfirmed `~Est` data.
-    pub fn has_unconfirmed_estimates(&self) -> bool {
-        if self.interval_report.as_ref().is_some_and(|r| r.has_estimated) {
+    /// Returns the list of tracked drives currently visible based on `drive_filter`.
+    pub fn visible_volumes(&self) -> Vec<&VolumeStatusDto> {
+        let Some(st) = &self.status else { return Vec::new(); };
+        st.volumes
+            .iter()
+            .filter(|v| self.drive_filter.as_deref().is_none_or(|f| f == v.drive_letter.as_str()))
+            .collect()
+    }
+
+    /// Returns whether a drive currently has unconfirmed `~Est` data.
+    pub fn drive_has_estimates(&self, drive: &str) -> bool {
+        if self.interval_reports.get(drive).is_some_and(|r| r.has_estimated) {
             return true;
         }
-        let Some(drive) = &self.selected_drive else { return false; };
+        if self.folder_series.get(drive).is_some_and(|r| r.has_estimated) {
+            return true;
+        }
         self.status
             .as_ref()
-            .and_then(|st| st.volumes.iter().find(|v| &v.drive_letter == drive))
+            .and_then(|st| st.volumes.iter().find(|v| v.drive_letter == drive))
             .is_some_and(|v| v.estimated_entries > 0)
     }
 
-    fn reload_active_drive_data(&self) -> Task<Message> {
-        let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
-        Task::batch([
-            fetch_interval_task(self.client.clone(), drive.clone(), self.selected_range),
-            fetch_timeline_task(self.client.clone(), drive, self.overview_range),
-        ])
+    fn reload_all_drives_data(&self) -> Task<Message> {
+        let Some(st) = &self.status else { return Task::none(); };
+        let mut tasks = Vec::new();
+        for vol in &st.volumes {
+            let d = vol.drive_letter.clone();
+            tasks.push(fetch_interval_task(self.client.clone(), d.clone(), self.selected_range));
+            tasks.push(fetch_series_task(self.client.clone(), d.clone(), self.selected_range, self.max_depth));
+            tasks.push(fetch_timeline_task(self.client.clone(), d, self.overview_range));
+        }
+        Task::batch(tasks)
+    }
+
+    fn reload_series_for_depth(&self) -> Task<Message> {
+        let Some(st) = &self.status else { return Task::none(); };
+        let tasks: Vec<Task<Message>> = st
+            .volumes
+            .iter()
+            .map(|v| fetch_series_task(self.client.clone(), v.drive_letter.clone(), self.selected_range, self.max_depth))
+            .collect();
+        Task::batch(tasks)
     }
 
     /// Handles UI events and async IPC completions.
@@ -254,21 +312,34 @@ impl SpaceMeterApp {
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
                 if self.connection == ConnectionState::Connected {
-                    self.reload_active_drive_data()
+                    self.reload_all_drives_data()
                 } else {
                     Task::none()
                 }
             }
-            Message::IntervalLoaded(res) => {
-                match res {
-                    Ok(report) => self.interval_report = Some(report),
+            Message::DriveIntervalLoaded { drive, result } => {
+                match result {
+                    Ok(report) => {
+                        self.interval_reports.insert(drive, report);
+                    }
                     Err(err) => self.status_notice = Some(err.to_string()),
                 }
                 Task::none()
             }
-            Message::TimelineLoaded(res) => {
-                match res {
-                    Ok(buckets) => self.timeline_buckets = buckets,
+            Message::DriveSeriesLoaded { drive, result } => {
+                match result {
+                    Ok(report) => {
+                        self.folder_series.insert(drive, report);
+                    }
+                    Err(err) => self.status_notice = Some(err.to_string()),
+                }
+                Task::none()
+            }
+            Message::DriveTimelineLoaded { drive, result } => {
+                match result {
+                    Ok(buckets) => {
+                        self.timeline_buckets.insert(drive, buckets);
+                    }
                     Err(err) => self.status_notice = Some(err.to_string()),
                 }
                 Task::none()
@@ -277,29 +348,98 @@ impl SpaceMeterApp {
                 self.active_view = view;
                 Task::none()
             }
-            Message::SelectDrive(drive) => {
-                self.selected_drive = Some(normalize_drive_letter(&drive));
-                self.inspector.drill_into(None);
-                self.reload_active_drive_data()
+            Message::SetVisualizeMode(mode) => {
+                self.viz_mode = mode;
+                Task::none()
+            }
+            Message::SelectDriveFilter(filter) => {
+                self.drive_filter = filter.map(|d| normalize_drive_letter(&d));
+                Task::none()
+            }
+            Message::SetMaxDepth(depth) => {
+                self.max_depth = depth.clamp(1, 10);
+                self.reload_series_for_depth()
+            }
+            Message::SetLineAxisMode(mode) => {
+                self.line_axis_mode = mode;
+                Task::none()
+            }
+            Message::SetTreeSortMode(mode) => {
+                self.tree_sort_mode = mode;
+                Task::none()
+            }
+            Message::SetTreeExpandAll(expand) => {
+                self.tree_expand_all = expand;
+                if !expand {
+                    self.tree_expanded_paths.clear();
+                }
+                Task::none()
+            }
+            Message::TreeToggleExpand(path) => {
+                self.tree_expand_all = false;
+                if !self.tree_expanded_paths.remove(&path) {
+                    self.tree_expanded_paths.insert(path);
+                }
+                Task::none()
+            }
+            Message::ToggleSeriesVisibility(path) => {
+                if !self.hidden_series_paths.remove(&path) {
+                    self.hidden_series_paths.insert(path);
+                }
+                Task::none()
+            }
+            Message::SearchQueryChanged(query) => {
+                self.search_query = query;
+                Task::none()
+            }
+            Message::SelectInspectFolder { drive, path } => {
+                self.inspected_target = Some(InspectedTarget::Folder { drive, path });
+                Task::none()
+            }
+            Message::SelectInspectHidden(drive) => {
+                self.inspected_target = Some(InspectedTarget::HiddenSystem { drive });
+                Task::none()
+            }
+            Message::CloseInspectDrawer => {
+                self.inspected_target = None;
+                Task::none()
             }
             Message::SelectPreset(preset) => {
                 self.now_ts = unix_now();
                 self.timeline_preset = preset;
                 self.overview_range = preset.overview_range(self.now_ts);
                 self.selected_range = preset.selection_range(self.now_ts);
-                self.reload_active_drive_data()
+                self.reload_all_drives_data()
             }
             Message::TimelineRangeSelected(range) => {
                 self.timeline_preset = TimelinePreset::Custom;
                 self.selected_range = range;
-                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
-                fetch_interval_task(self.client.clone(), drive, range)
+                let Some(st) = &self.status else { return Task::none(); };
+                let mut tasks = Vec::new();
+                for vol in &st.volumes {
+                    tasks.push(fetch_interval_task(self.client.clone(), vol.drive_letter.clone(), range));
+                    tasks.push(fetch_series_task(self.client.clone(), vol.drive_letter.clone(), range, self.max_depth));
+                }
+                Task::batch(tasks)
             }
-            Message::TriggerLiveScan => {
-                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+            Message::TriggerLiveScan(target_drive) => {
+                let drives: Vec<String> = if let Some(drv) = target_drive.or_else(|| self.drive_filter.clone()) {
+                    vec![drv]
+                } else {
+                    self.status.as_ref().map(|st| st.volumes.iter().map(|v| v.drive_letter.clone()).collect()).unwrap_or_default()
+                };
+                if drives.is_empty() {
+                    return Task::none();
+                }
                 self.is_syncing = true;
-                let client = self.client.clone();
-                Task::perform(spawn_blocking(move || client.trigger_sync(&drive, false)), Message::LiveScanDone)
+                let tasks: Vec<Task<Message>> = drives
+                    .into_iter()
+                    .map(|drv| {
+                        let client = self.client.clone();
+                        Task::perform(spawn_blocking(move || client.trigger_sync(&drv, false)), Message::LiveScanDone)
+                    })
+                    .collect();
+                Task::batch(tasks)
             }
             Message::LiveScanDone(res) => {
                 self.is_syncing = false;
@@ -308,8 +448,7 @@ impl SpaceMeterApp {
                 }
                 fetch_snapshot_task(self.client.clone())
             }
-            Message::TriggerConfirm(path) => {
-                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+            Message::TriggerConfirm { drive, path } => {
                 self.is_confirming = true;
                 let client = self.client.clone();
                 Task::perform(spawn_blocking(move || client.trigger_confirm(&drive, path)), Message::ConfirmDone)
@@ -344,40 +483,6 @@ impl SpaceMeterApp {
                     Err(err) => self.status_notice = Some(err.to_string()),
                 }
                 fetch_snapshot_task(self.client.clone())
-            }
-            Message::InspectPath(path) => {
-                self.focus_path = path.clone();
-                self.inspector.drill_into(path);
-                self.active_view = ActiveView::Inspector;
-                Task::none()
-            }
-            Message::InspectorSearchChanged(query) => {
-                self.inspector.search_query = query;
-                Task::none()
-            }
-            Message::InspectorSortChanged(order) => {
-                self.inspector.sort_order = order;
-                Task::none()
-            }
-            Message::InspectorChartMode(mode) => {
-                self.inspector.chart_mode = mode;
-                Task::none()
-            }
-            Message::InspectorToggleExpand(path) => {
-                self.inspector.toggle_expand(&path);
-                Task::none()
-            }
-            Message::InspectorDrillDown(path) => {
-                self.inspector.drill_into(path);
-                Task::none()
-            }
-            Message::InspectorDrillUp => {
-                self.inspector.drill_up();
-                Task::none()
-            }
-            Message::InspectorSelectPath(path) => {
-                self.inspector.selected_path = Some(path);
-                Task::none()
             }
             Message::SettingsSyncMinutes(v) => {
                 self.settings_draft.sync_minutes = v;
@@ -502,6 +607,7 @@ impl SpaceMeterApp {
             Message::ToggleLanguage => {
                 self.language = toggle_language(self.language);
                 self.config.user.language = self.language;
+                self.settings_draft.language = self.language;
                 if matches!(self.connection, ConnectionState::Connected | ConnectionState::InitialScanning) {
                     let client = self.client.clone();
                     let user_cfg = self.config.user.clone();
@@ -530,28 +636,27 @@ impl SpaceMeterApp {
             ConnectionState::Error(detail) => self.view_state_card(s.status_error_prefix, detail, None, true),
             ConnectionState::Connected => self.view_connected_shell(s),
         };
-        let content = column![header, body].spacing(14).padding(16).width(Length::Fill).height(Length::Fill);
+        let content = column![header, body].spacing(12).padding(14).width(Length::Fill).height(Length::Fill);
         container(content).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn view_header<'a>(&'a self, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
         let (dot_color, status_label) = match (&self.connection, self.status.as_ref().map(|st| st.paused)) {
             (ConnectionState::Connected, Some(true)) => (ESTIMATE_AMBER, s.status_paused),
-            (ConnectionState::Connected, _) => (FREED_SIGNAL, s.status_connected),
+            (ConnectionState::Connected, _) => (ADDED_GREEN, s.status_connected),
             (ConnectionState::Connecting | ConnectionState::InitialScanning, _) => (ACCENT_STEEL, s.status_connecting),
-            (ConnectionState::ServiceOffline(_) | ConnectionState::Error(_), _) => (GROWTH_SIGNAL, s.status_offline_title),
+            (ConnectionState::ServiceOffline(_) | ConnectionState::Error(_), _) => (REMOVED_RED, s.status_offline_title),
         };
         let brand = row![
             text("●").size(12).color(dot_color),
-            text(s.app_title).size(19).color(INK_PRIMARY),
+            text(s.app_title).size(18).color(INK_PRIMARY),
             text(status_label).size(12).color(INK_MUTED),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
         let nav = row![
-            button(text(s.nav_root_cause).size(13)).padding([7, 12]).style(nav_button(self.active_view == ActiveView::RootCause)).on_press(Message::SwitchView(ActiveView::RootCause)),
-            button(text(s.nav_inspector).size(13)).padding([7, 12]).style(nav_button(self.active_view == ActiveView::Inspector)).on_press(Message::SwitchView(ActiveView::Inspector)),
-            button(text(s.nav_settings).size(13)).padding([7, 12]).style(nav_button(self.active_view == ActiveView::Settings)).on_press(Message::SwitchView(ActiveView::Settings)),
+            button(text(s.nav_visualize).size(13)).padding([7, 14]).style(nav_button(self.active_view == ActiveView::Visualize)).on_press(Message::SwitchView(ActiveView::Visualize)),
+            button(text(s.nav_settings).size(13)).padding([7, 14]).style(nav_button(self.active_view == ActiveView::Settings)).on_press(Message::SwitchView(ActiveView::Settings)),
         ]
         .spacing(6);
         let lang_code = match self.language {
@@ -561,7 +666,7 @@ impl SpaceMeterApp {
         let scan_label = if self.is_syncing { s.btn_scanning } else { s.btn_scan_now };
         let mut scan_btn = button(text(scan_label).size(13)).padding([7, 14]).style(primary_button);
         if !self.is_syncing && self.connection == ConnectionState::Connected {
-            scan_btn = scan_btn.on_press(Message::TriggerLiveScan);
+            scan_btn = scan_btn.on_press(Message::TriggerLiveScan(None));
         }
         let controls = row![
             button(text(lang_code).size(12).font(Font::MONOSPACE)).padding([7, 10]).style(nav_button(false)).on_press(Message::ToggleLanguage),
@@ -570,7 +675,7 @@ impl SpaceMeterApp {
         .spacing(8)
         .align_y(Alignment::Center);
         container(row![brand, space::horizontal(), nav, space::horizontal(), controls].align_y(Alignment::Center).spacing(12))
-            .padding([10, 14])
+            .padding([9, 14])
             .width(Length::Fill)
             .style(strip_style)
             .into()
@@ -592,72 +697,204 @@ impl SpaceMeterApp {
         let Some(status) = &self.status else {
             return self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false);
         };
-        let mut drive_row = row![].spacing(10);
-        for vol in &status.volumes {
-            let active = self.selected_drive.as_deref() == Some(vol.drive_letter.as_str());
-            drive_row = drive_row.push(self.view_drive_pill(vol, active, s));
-        }
-        let mut workspace = column![drive_row].spacing(12).width(Length::Fill);
-        if self.active_view != ActiveView::Settings {
-            let (has_gap, tracked, hidden) = self
-                .interval_report
-                .as_ref()
-                .map(|r| (!r.resync_gaps.is_empty(), r.tracked_delta_bytes, r.hidden_delta_bytes))
-                .unwrap_or((false, 0, 0));
-            workspace = workspace.push(view_timeline_panel(TimelinePanelProps {
-                buckets: &self.timeline_buckets,
-                overview: self.overview_range,
-                selected: self.selected_range,
-                active_preset: self.timeline_preset,
-                has_resync_gap: has_gap,
-                tracked_delta: tracked,
-                hidden_delta: hidden,
+        if self.active_view == ActiveView::Settings {
+            return scrollable(view_settings(SettingsViewProps {
+                draft: &self.settings_draft,
+                available_drives: &self.available_drives,
+                ignore_rules: &self.ignore_rules,
                 lang: self.language,
-            }));
-            if self.has_unconfirmed_estimates() {
-                workspace = workspace.push(view_estimated_banner(self.is_confirming, self.language));
-            }
+                notice: self.status_notice.as_deref(),
+                saving_system: self.saving_system_settings,
+            }))
+            .height(Length::Fill)
+            .into();
         }
-        match self.active_view {
-            ActiveView::RootCause => {
-                workspace = workspace.push(view_root_cause(self.interval_report.as_ref(), &self.matcher, self.language, self.status_notice.as_deref()));
-            }
-            ActiveView::Inspector => {
-                workspace = workspace.push(view_inspector(self.interval_report.as_ref(), &self.inspector, self.language));
-            }
-            ActiveView::Settings => {
-                workspace = workspace.push(view_settings(SettingsViewProps {
-                    draft: &self.settings_draft,
-                    available_drives: &self.available_drives,
-                    ignore_rules: &self.ignore_rules,
-                    lang: self.language,
-                    notice: self.status_notice.as_deref(),
-                    saving_system: self.saving_system_settings,
-                }));
-            }
+        let mut workspace = column![].spacing(10).width(Length::Fill);
+        workspace = workspace.push(self.view_visualizer_controls(status, s));
+        let visible_vols = self.visible_volumes();
+        let (scrubber_buckets, total_tracked, total_hidden, any_gap) = self.aggregate_scrubber_stats(&visible_vols);
+        workspace = workspace.push(view_timeline_panel(TimelinePanelProps {
+            buckets: scrubber_buckets,
+            overview: self.overview_range,
+            selected: self.selected_range,
+            active_preset: self.timeline_preset,
+            has_resync_gap: any_gap,
+            tracked_delta: total_tracked,
+            hidden_delta: total_hidden,
+            lang: self.language,
+        }));
+        if let Some(first_est_drive) = visible_vols.iter().find(|v| self.drive_has_estimates(&v.drive_letter)) {
+            workspace = workspace.push(view_estimated_banner(first_est_drive.drive_letter.clone(), self.is_confirming, self.language));
+        }
+        for vol in visible_vols {
+            workspace = workspace.push(self.view_drive_panel(vol, s));
+        }
+        if let Some(target) = &self.inspected_target {
+            let drv = match target {
+                InspectedTarget::Folder { drive, .. } | InspectedTarget::HiddenSystem { drive } => drive.as_str(),
+            };
+            let detail = resolve_root_cause_detail(target, self.interval_reports.get(drv), &self.matcher, self.language);
+            workspace = workspace.push(view_root_cause_drawer(detail, self.is_confirming, self.language));
+        } else {
+            workspace = workspace.push(
+                row![
+                    text(s.viz_click_line_hint).size(12).color(INK_MUTED),
+                    space::horizontal(),
+                    text(format!("{}: {}  |  {}: {}", s.label_service_ram, format_bytes(status.working_set_bytes), s.label_db_size, format_bytes(status.db_size_bytes)))
+                        .size(11)
+                        .font(Font::MONOSPACE)
+                        .color(INK_MUTED),
+                ]
+                .align_y(Alignment::Center),
+            );
         }
         scrollable(workspace).height(Length::Fill).into()
     }
 
-    fn view_drive_pill<'a>(&'a self, vol: &'a VolumeStatusDto, active: bool, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
-        let ratio = used_ratio(vol.total_bytes, vol.free_bytes);
-        let sync_age = format_relative_ts(vol.last_sync_ts, self.now_ts, self.language);
-        let body = column![
-            row![
-                text(&vol.drive_letter).size(15).font(Font::MONOSPACE).color(INK_PRIMARY),
-                space::horizontal(),
-                text(format!("{} {} {}", format_bytes(vol.free_bytes), s.label_free_of, format_bytes(vol.total_bytes)))
-                    .size(11)
-                    .font(Font::MONOSPACE)
-                    .color(INK_MUTED),
-            ]
-            .align_y(Alignment::Center),
-            progress_bar(0.0..=1.0, ratio).girth(5),
-            text(format!("{}: {sync_age}", s.label_last_sync)).size(11).color(INK_MUTED),
+    fn view_visualizer_controls<'a>(&'a self, status: &'a ServiceStatusDto, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
+        let mut drive_pills = row![
+            button(text(s.viz_all_drives).size(12)).padding([5, 10]).style(nav_button(self.drive_filter.is_none())).on_press(Message::SelectDriveFilter(None)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for vol in &status.volumes {
+            let active = self.drive_filter.as_deref() == Some(vol.drive_letter.as_str());
+            drive_pills = drive_pills.push(
+                button(text(&vol.drive_letter).size(12).font(Font::MONOSPACE))
+                    .padding([5, 10])
+                    .style(nav_button(active))
+                    .on_press(Message::SelectDriveFilter(Some(vol.drive_letter.clone()))),
+            );
+        }
+        let mode_switch = row![
+            button(text(s.viz_mode_lines).size(12)).padding([5, 11]).style(nav_button(self.viz_mode == VisualizeMode::Lines)).on_press(Message::SetVisualizeMode(VisualizeMode::Lines)),
+            button(text(s.viz_mode_tree).size(12)).padding([5, 11]).style(nav_button(self.viz_mode == VisualizeMode::Tree)).on_press(Message::SetVisualizeMode(VisualizeMode::Tree)),
+        ]
+        .spacing(6);
+        let depth_bar = row![
+            text(format!("{}:", s.viz_depth_label)).size(12).color(INK_MUTED),
+            button(text("-").size(12).font(Font::MONOSPACE)).padding([4, 8]).style(nav_button(false)).on_press(Message::SetMaxDepth(self.max_depth.saturating_sub(1).max(1))),
+            button(text("3").size(12).font(Font::MONOSPACE)).padding([4, 8]).style(nav_button(self.max_depth == 3)).on_press(Message::SetMaxDepth(3)),
+            button(text("5").size(12).font(Font::MONOSPACE)).padding([4, 8]).style(nav_button(self.max_depth == 5)).on_press(Message::SetMaxDepth(5)),
+            button(text("10").size(12).font(Font::MONOSPACE)).padding([4, 8]).style(nav_button(self.max_depth == 10)).on_press(Message::SetMaxDepth(10)),
+            button(text("+").size(12).font(Font::MONOSPACE)).padding([4, 8]).style(nav_button(false)).on_press(Message::SetMaxDepth((self.max_depth + 1).min(10))),
+            container(text(format!("L{}", self.max_depth)).size(11).font(Font::MONOSPACE).color(ACCENT_STEEL)).padding([3, 7]).style(badge_style(ACCENT_STEEL)),
         ]
         .spacing(5)
-        .width(Length::Fixed(220.0));
-        button(body).padding([8, 12]).style(nav_button(active)).on_press(Message::SelectDrive(vol.drive_letter.clone())).into()
+        .align_y(Alignment::Center);
+        let mode_opts: Element<'a, Message> = match self.viz_mode {
+            VisualizeMode::Lines => row![
+                button(text(s.viz_axis_cumulative).size(11)).padding([4, 9]).style(nav_button(self.line_axis_mode == LineAxisMode::Cumulative)).on_press(Message::SetLineAxisMode(LineAxisMode::Cumulative)),
+                button(text(s.viz_axis_per_bucket).size(11)).padding([4, 9]).style(nav_button(self.line_axis_mode == LineAxisMode::PerBucket)).on_press(Message::SetLineAxisMode(LineAxisMode::PerBucket)),
+            ]
+            .spacing(5)
+            .into(),
+            VisualizeMode::Tree => row![
+                button(text(s.viz_sort_alpha).size(11)).padding([4, 8]).style(nav_button(self.tree_sort_mode == TreeSortMode::Alphabetical)).on_press(Message::SetTreeSortMode(TreeSortMode::Alphabetical)),
+                button(text(s.viz_sort_delta).size(11)).padding([4, 8]).style(nav_button(self.tree_sort_mode == TreeSortMode::Magnitude)).on_press(Message::SetTreeSortMode(TreeSortMode::Magnitude)),
+                button(text(if self.tree_expand_all { s.viz_collapse_all } else { s.viz_expand_all }).size(11)).padding([4, 8]).style(nav_button(false)).on_press(Message::SetTreeExpandAll(!self.tree_expand_all)),
+            ]
+            .spacing(5)
+            .into(),
+        };
+        let search = text_input(s.inspector_search_placeholder, &self.search_query)
+            .on_input(Message::SearchQueryChanged)
+            .padding([5, 9])
+            .size(12)
+            .width(Length::Fixed(190.0))
+            .style(slate_input);
+        let mut bar = row![drive_pills, mode_switch, depth_bar, space::horizontal(), mode_opts, search].spacing(10).align_y(Alignment::Center);
+        if let Some(msg) = &self.status_notice {
+            bar = bar.push(container(text(msg).size(11).color(ADDED_GREEN)).padding([3, 8]).style(badge_style(ADDED_GREEN)));
+        }
+        container(bar).padding([8, 12]).width(Length::Fill).style(strip_style).into()
+    }
+
+    fn view_drive_panel<'a>(&'a self, vol: &'a VolumeStatusDto, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
+        let drive = vol.drive_letter.as_str();
+        let ratio = used_ratio(vol.total_bytes, vol.free_bytes);
+        let sync_age = format_relative_ts(vol.last_sync_ts, self.now_ts, self.language);
+        let interval = self.interval_reports.get(drive);
+        let series = self.folder_series.get(drive);
+        let tracked_delta = interval.map(|r| r.tracked_delta_bytes).unwrap_or(0);
+        let hidden_delta = interval.map(|r| r.hidden_delta_bytes).unwrap_or(0);
+        let selected_in_drive = match &self.inspected_target {
+            Some(InspectedTarget::Folder { drive: d, path }) if d == drive => Some(path.as_str()),
+            _ => None,
+        };
+        let mut drv_header = row![
+            container(text(drive).size(15).font(Font::MONOSPACE).color(INK_PRIMARY)).padding([3, 9]).style(badge_style(ACCENT_STEEL)),
+            container(progress_bar(0.0..=1.0, ratio).girth(6)).width(Length::Fixed(110.0)),
+            text(format!("{} {} {}", format_bytes(vol.free_bytes), s.label_free_of, format_bytes(vol.total_bytes))).size(11).font(Font::MONOSPACE).color(INK_MUTED),
+            text(format!("{}: {sync_age}", s.label_last_sync)).size(11).color(INK_MUTED),
+            space::horizontal(),
+            container(text(format_signed_bytes(tracked_delta)).size(12).font(Font::MONOSPACE).color(delta_color(tracked_delta))).padding([3, 8]).style(badge_style(delta_color(tracked_delta))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if hidden_delta != 0 {
+            drv_header = drv_header.push(
+                button(text(format!("VSS {}", format_signed_bytes(hidden_delta))).size(11).font(Font::MONOSPACE).color(ESTIMATE_AMBER))
+                    .padding([3, 8])
+                    .style(nav_button(false))
+                    .on_press(Message::SelectInspectHidden(vol.drive_letter.clone())),
+            );
+        }
+        if self.drive_has_estimates(drive) {
+            drv_header = drv_header.push(
+                button(text(s.label_est_badge).size(11).font(Font::MONOSPACE))
+                    .padding([3, 8])
+                    .style(amber_button)
+                    .on_press(Message::TriggerConfirm { drive: vol.drive_letter.clone(), path: None }),
+            );
+        }
+        drv_header = drv_header.push(
+            button(text(s.btn_scan_now).size(11)).padding([4, 9]).style(nav_button(false)).on_press(Message::TriggerLiveScan(Some(vol.drive_letter.clone()))),
+        );
+        let viz_body = match self.viz_mode {
+            VisualizeMode::Lines => view_drive_lines(DriveLinesProps {
+                drive,
+                report: series,
+                axis_mode: self.line_axis_mode,
+                search_query: &self.search_query,
+                hidden_paths: &self.hidden_series_paths,
+                selected_path: selected_in_drive,
+                lang: self.language,
+            }),
+            VisualizeMode::Tree => view_drive_tree(DriveTreeProps {
+                drive,
+                report: interval,
+                max_depth: self.max_depth,
+                search_query: &self.search_query,
+                expanded_paths: &self.tree_expanded_paths,
+                expand_all: self.tree_expand_all,
+                sort_mode: self.tree_sort_mode,
+                selected_path: selected_in_drive,
+                lang: self.language,
+            }),
+        };
+        container(column![drv_header, viz_body].spacing(10).width(Length::Fill)).padding(12).width(Length::Fill).style(panel_style).into()
+    }
+
+    fn aggregate_scrubber_stats<'a>(&'a self, vols: &[&'a VolumeStatusDto]) -> (&'a [TimelineBucket], i64, i64, bool) {
+        let primary_buckets: &[TimelineBucket] = vols
+            .first()
+            .and_then(|v| self.timeline_buckets.get(&v.drive_letter))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let mut tracked = 0i64;
+        let mut hidden = 0i64;
+        let mut any_gap = false;
+        for v in vols {
+            if let Some(rep) = self.interval_reports.get(&v.drive_letter) {
+                tracked = tracked.saturating_add(rep.tracked_delta_bytes);
+                hidden = hidden.saturating_add(rep.hidden_delta_bytes);
+                if !rep.resync_gaps.is_empty() {
+                    any_gap = true;
+                }
+            }
+        }
+        (primary_buckets, tracked, hidden, any_gap)
     }
 }
 
@@ -666,11 +903,18 @@ fn fetch_snapshot_task(client: NamedPipeClient) -> Task<Message> {
 }
 
 fn fetch_interval_task(client: NamedPipeClient, drive: String, range: QueryRange) -> Task<Message> {
-    Task::perform(spawn_blocking(move || client.query_interval(&drive, range, 500, 100)), Message::IntervalLoaded)
+    let drv = drive.clone();
+    Task::perform(spawn_blocking(move || client.query_interval(&drv, range, 500, 100)), move |result| Message::DriveIntervalLoaded { drive, result })
+}
+
+fn fetch_series_task(client: NamedPipeClient, drive: String, range: QueryRange, max_depth: usize) -> Task<Message> {
+    let drv = drive.clone();
+    Task::perform(spawn_blocking(move || client.query_folder_series(&drv, range, max_depth, 36)), move |result| Message::DriveSeriesLoaded { drive, result })
 }
 
 fn fetch_timeline_task(client: NamedPipeClient, drive: String, range: QueryRange) -> Task<Message> {
-    Task::perform(spawn_blocking(move || client.query_timeline(&drive, range, 72)), Message::TimelineLoaded)
+    let drv = drive.clone();
+    Task::perform(spawn_blocking(move || client.query_timeline(&drv, range, 72)), move |result| Message::DriveTimelineLoaded { drive, result })
 }
 
 fn unix_now() -> i64 {

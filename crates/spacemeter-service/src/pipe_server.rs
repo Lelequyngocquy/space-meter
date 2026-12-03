@@ -133,6 +133,13 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 let buckets = sched.storage().query_timeline(vol.volume_id, range, bucket_count)?;
                 Ok(IpcResponse::Timeline(buckets))
             }
+            IpcRequest::QueryFolderSeries { drive, range, max_depth, bucket_count } => {
+                let sched = self.scheduler.lock().unwrap();
+                let norm = normalize_drive_letter(&drive);
+                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
+                let report = sched.storage().query_folder_series(vol.volume_id, range, max_depth, bucket_count)?;
+                Ok(IpcResponse::FolderSeries(report))
+            }
             IpcRequest::TriggerSync { drive, exact } => {
                 let mut sched = self.scheduler.lock().unwrap();
                 let (summary, alerts) = sched.trigger_live_sync(&drive, exact, now)?;

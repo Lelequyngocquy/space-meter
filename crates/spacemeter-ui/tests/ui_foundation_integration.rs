@@ -4,7 +4,10 @@ use spacemeter_core::{
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::ipc_client::{classify_snapshot_result, spawn_blocking};
-use spacemeter_ui::{ActiveView, ConnectionState, IpcError, LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp};
+use spacemeter_ui::{
+    ActiveView, ConnectionState, IpcError, LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp,
+    VisualizeMode,
+};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
@@ -95,7 +98,7 @@ fn ui_client_connects_over_named_pipe_handles_offline_and_switches_language_dyna
     assert_eq!(snap.status.volumes[0].drive_letter, "C:");
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), open_settings: true, focus_drive: Some("c:".to_string()), focus_path: Some(r"C:\Users".to_string()) });
     assert_eq!(app.active_view, ActiveView::Settings);
-    assert_eq!(app.selected_drive.as_deref(), Some("C:"));
+    assert_eq!(app.drive_filter.as_deref(), Some("C:"));
     app.apply_snapshot(Ok(snap));
     assert_eq!(app.connection, ConnectionState::Connected);
     assert_eq!(app.language, AppLanguage::Vi);
@@ -103,8 +106,10 @@ fn ui_client_connects_over_named_pipe_handles_offline_and_switches_language_dyna
     assert_eq!(app.language, AppLanguage::En);
     let _ = app.update(Message::ToggleLanguage);
     assert_eq!(app.language, AppLanguage::Vi);
-    let _ = app.update(Message::SwitchView(ActiveView::Inspector));
-    assert_eq!(app.active_view, ActiveView::Inspector);
+    let _ = app.update(Message::SwitchView(ActiveView::Visualize));
+    assert_eq!(app.active_view, ActiveView::Visualize);
+    let _ = app.update(Message::SetVisualizeMode(VisualizeMode::Tree));
+    assert_eq!(app.viz_mode, VisualizeMode::Tree);
     server.signal_stop();
     let _ = handle.join();
 }

@@ -5,8 +5,8 @@ use spacemeter_core::{
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::{
-    build_explorer_args, build_root_cause_cards, folder_ignore_pattern, ActiveView, LaunchOptions, Message,
-    NamedPipeClient, ServiceClient, SpaceMeterApp,
+    build_explorer_args, build_root_cause_cards, folder_ignore_pattern, resolve_root_cause_detail, InspectedTarget,
+    LaunchOptions, Message, NamedPipeClient, ServiceClient, SpaceMeterApp,
 };
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -88,9 +88,12 @@ fn root_cause_view_groups_bilingual_cards_and_executes_safe_readonly_actions() {
     assert_eq!(vi_cards[2].id, "hidden_system_vss");
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     app.apply_snapshot(Ok(snap));
-    let _ = app.update(Message::InspectPath(Some(r"C:\Windows\SoftwareDistribution\Download".to_string())));
-    assert_eq!(app.active_view, ActiveView::Inspector);
-    assert_eq!(app.focus_path.as_deref(), Some(r"C:\Windows\SoftwareDistribution\Download"));
+    let _ = app.update(Message::DriveIntervalLoaded { drive: "C:".to_string(), result: Ok(report.clone()) });
+    let _ = app.update(Message::SelectInspectFolder { drive: "C:".to_string(), path: r"C:\Windows\SoftwareDistribution\Download".to_string() });
+    assert_eq!(app.inspected_target, Some(InspectedTarget::Folder { drive: "C:".to_string(), path: r"C:\Windows\SoftwareDistribution\Download".to_string() }));
+    let detail = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), &matcher, AppLanguage::Vi);
+    assert_eq!(detail.rule_id, "windows_update");
+    assert_eq!(detail.net_delta_bytes, 1_800_000_000);
     server.signal_stop();
     let _ = handle.join();
 }

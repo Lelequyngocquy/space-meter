@@ -238,12 +238,12 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
 }
 
 /// Renders the prominent amber confirmation strip whenever the active interval contains `~Est` entries.
-pub fn view_estimated_banner<'a>(is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
+pub fn view_estimated_banner<'a>(drive: String, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
     let s = strings(lang);
     let btn_label = if is_confirming { s.btn_confirming } else { s.btn_confirm_exact };
     let mut confirm_btn = button(text(btn_label).size(12)).padding([6, 12]).style(amber_button);
     if !is_confirming {
-        confirm_btn = confirm_btn.on_press(Message::TriggerConfirm(None));
+        confirm_btn = confirm_btn.on_press(Message::TriggerConfirm { drive, path: None });
     }
     container(
         row![

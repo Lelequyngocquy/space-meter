@@ -147,6 +147,32 @@ pub struct TimelineBucket {
     pub has_estimated: bool,
 }
 
+/// Single folder time-series returned for the multi-line delta chart rolled up to a chosen depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSeriesDto {
+    pub path: String,
+    pub dir_frn: Frn,
+    pub net_delta_bytes: i64,
+    pub moved_bytes: i64,
+    pub estimate_status: EstimateStatus,
+    pub root_cause_id: Option<String>,
+    pub bucket_deltas: Vec<i64>,
+}
+
+/// Multi-series folder delta report across time buckets in `[T1 -> T2]` rolled up to `max_depth`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderSeriesReport {
+    pub volume_id: VolumeId,
+    pub range: QueryRange,
+    pub max_depth: usize,
+    pub bucket_timestamps: Vec<i64>,
+    pub series: Vec<FolderSeriesDto>,
+    pub tracked_delta_bytes: i64,
+    pub hidden_delta_bytes: i64,
+    pub resync_gaps: Vec<i64>,
+    pub has_estimated: bool,
+}
+
 /// Stored alert mute or ignore rule (permanent or temporary snooze).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoreRule {
@@ -565,6 +591,98 @@ impl Storage {
         Ok(buckets)
     }
 
+    /// Queries per-folder time-series deltas in `[T1 -> T2]` rolled up to `max_depth` beneath drive root.
+    pub fn query_folder_series(
+        &self,
+        volume_id: VolumeId,
+        range: QueryRange,
+        max_depth: usize,
+        bucket_count: usize,
+    ) -> Result<FolderSeriesReport> {
+        let slots = bucket_count.clamp(2, 120);
+        let depth_limit = max_depth.clamp(1, 20);
+        let span = (range.end_ts - range.start_ts).max(1);
+        let step = ((span + slots as i64 - 1) / slots as i64).max(1);
+        let bucket_timestamps: Vec<i64> = (0..slots).map(|i| (range.start_ts + (i as i64) * step).min(range.end_ts)).collect();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT bucket_ts, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id \
+             FROM folder_deltas \
+             WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3 \
+             ORDER BY bucket_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                Frn(row.get::<_, i64>(1)? as u64),
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i32>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut grouped: HashMap<String, FolderSeriesDto> = HashMap::new();
+        let mut has_estimated = false;
+        for row in rows {
+            let (ts, dir_frn, path_hint, delta, moved, est_flag, rc_id) = row?;
+            if delta == 0 && moved == 0 {
+                continue;
+            }
+            let parent_key = truncate_path_to_depth(&path_hint, depth_limit);
+            if parent_key.is_empty() {
+                continue;
+            }
+            let est = EstimateStatus::from_flag(est_flag);
+            if est == EstimateStatus::Estimated {
+                has_estimated = true;
+            }
+            let slot_idx = (((ts - range.start_ts).max(0) / step) as usize).min(slots - 1);
+            let entry = grouped.entry(parent_key.clone()).or_insert_with(|| FolderSeriesDto {
+                path: parent_key,
+                dir_frn,
+                net_delta_bytes: 0,
+                moved_bytes: 0,
+                estimate_status: EstimateStatus::Exact,
+                root_cause_id: rc_id.clone(),
+                bucket_deltas: vec![0i64; slots],
+            });
+            entry.bucket_deltas[slot_idx] = entry.bucket_deltas[slot_idx].saturating_add(delta);
+            entry.net_delta_bytes = entry.net_delta_bytes.saturating_add(delta);
+            entry.moved_bytes = entry.moved_bytes.saturating_add(moved);
+            if est == EstimateStatus::Estimated {
+                entry.estimate_status = EstimateStatus::Estimated;
+            }
+            if entry.root_cause_id.is_none() && rc_id.is_some() {
+                entry.root_cause_id = rc_id;
+            }
+        }
+        let mut series: Vec<FolderSeriesDto> = grouped
+            .into_values()
+            .filter(|s| s.moved_bytes != 0 || s.bucket_deltas.iter().any(|&v| v != 0))
+            .collect();
+        series.sort_by_key(|a| a.path.to_ascii_lowercase());
+        let (tracked_delta_bytes, hidden_delta_bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(tracked_delta_bytes), 0), COALESCE(SUM(hidden_delta_bytes), 0) FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3",
+            params![volume_id, range.start_ts, range.end_ts],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut gap_stmt = self.conn.prepare_cached(
+            "SELECT ts FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3 AND sync_kind = 'resync_gap' ORDER BY ts ASC",
+        )?;
+        let resync_gaps = gap_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| r.get(0))?.collect::<std::result::Result<Vec<i64>, _>>()?;
+        Ok(FolderSeriesReport {
+            volume_id,
+            range,
+            max_depth: depth_limit,
+            bucket_timestamps,
+            series,
+            tracked_delta_bytes,
+            hidden_delta_bytes,
+            resync_gaps,
+            has_estimated,
+        })
+    }
+
     /// Looks up a tracked volume by drive letter (case-insensitive, e.g. "C:").
     pub fn get_volume_by_drive(&self, drive_letter: &str) -> Result<Option<VolumeInfo>> {
         let drive_upper = normalize_drive_letter(drive_letter);
@@ -831,6 +949,27 @@ pub fn normalize_drive_letter(raw: &str) -> String {
     } else {
         upper
     }
+}
+
+/// Truncates a Windows path to at most `max_depth` folder segments beneath the drive root.
+/// Depth 0 = `"C:"`, depth 1 = `"C:\\Users"`, depth 5 = `"C:\\a\\b\\c\\d\\e"`.
+pub fn truncate_path_to_depth(raw_path: &str, max_depth: usize) -> String {
+    let replaced = raw_path.trim().replace('/', "\\");
+    let parts: Vec<&str> = replaced.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return String::new();
+    }
+    let root = if parts[0].ends_with(':') { parts[0].to_ascii_uppercase() } else { parts[0].to_string() };
+    let take_children = max_depth.min(parts.len().saturating_sub(1));
+    if take_children == 0 {
+        return root;
+    }
+    let mut out = root;
+    for seg in &parts[1..=take_children] {
+        out.push('\\');
+        out.push_str(seg);
+    }
+    out
 }
 
 fn map_volume_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeInfo> {
