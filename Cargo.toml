@@ -14,6 +14,7 @@ authors = ["SpaceMeter Contributors"]
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -23,11 +24,14 @@ toml = "0.8"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+windows-service = "0.7"

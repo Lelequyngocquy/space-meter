@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clap.workspace = true
 serde.workspace = true
 spacemeter-core = { path = "../spacemeter-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-service.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

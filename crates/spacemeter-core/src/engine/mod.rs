@@ -205,7 +205,11 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                 for idx in storm.unsampled_indices {
                     let change = &changes[idx];
                     touched_frns.insert(change.frn);
-                    let old_clusters = self.storage.get_frn(vol.volume_id, change.frn)?.map(|o| o.allocated_clusters).unwrap_or(ClusterCount(0));
+                    let old_clusters = if change.created {
+                        ClusterCount(0)
+                    } else {
+                        self.storage.get_frn(vol.volume_id, change.frn)?.map(|o| o.allocated_clusters).unwrap_or(ClusterCount(0))
+                    };
                     let est_clusters = ClusterCount(mean_clusters);
                     let raw_delta = ClusterCount::delta_bytes(old_clusters, est_clusters, vol.cluster_size);
                     raw_est_total_bytes += raw_delta;
