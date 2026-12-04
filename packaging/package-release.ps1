@@ -81,7 +81,7 @@ try {
 
     $WingetTemplate = Get-Content "packaging\winget\SpaceMeter.SpaceMeter.installer.yaml" -Raw
     $WingetOut = $WingetTemplate -replace 'PackageVersion:\s*[^\r\n]+', "PackageVersion: $Version"
-    $WingetOut = $WingetOut -replace 'v0\.1\.0', "v$Version"
+    $WingetOut = $WingetOut -replace 'v[0-9]+\.[0-9]+\.[0-9]+', "v$Version"
     $WingetOut = $WingetOut -replace 'InstallerSha256:\s*[0-9a-fA-F]+', "InstallerSha256: $($PrimarySha.ToUpperInvariant())"
     Set-Content -Path (Join-Path $DistDir "SpaceMeter.SpaceMeter.installer.yaml") -Value $WingetOut -Encoding UTF8
 

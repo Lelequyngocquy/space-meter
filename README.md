@@ -65,15 +65,6 @@ sc.exe start SpaceMeterService
 .\target\release\spacemeter-ui.exe
 ```
 
-### Automated Releases via GitHub Actions (Tag on `main` Only)
-Local builds and test packaging stay cleanly hidden inside `target/` (`target/release/` and `target/dist/`, gitignored). Pushing a `v*` tag whose commit is merged on `main` automatically triggers GitHub Actions (`windows-latest`) to verify Clippy & tests, build installers (Inno Setup `.exe`, WiX `.msi`, Portable CLI `.zip`, Suite `.zip`), generate `release-manifest.json` (with exact SHA-256 + `workflow_run_id` + `commit_sha`), and publish to **GitHub Releases** for SpaceMeter's Auto-Updater:
-
-```powershell
-git checkout main
-git tag v0.1.0
-git push origin v0.1.0
-```
-
 ---
 
 ## Portable CLI Quick Reference
