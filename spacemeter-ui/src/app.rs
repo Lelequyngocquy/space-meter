@@ -270,7 +270,11 @@ impl SpaceMeterApp {
 
     /// Subscribes to status refresh plus an 80ms animation tick ONLY while loading (0% idle CPU).
     pub fn subscription(&self) -> Subscription<Message> {
-        let poll_secs = if self.connection == ConnectionState::InitialScanning { 3 } else { 30 };
+        let poll_secs = match self.connection {
+            ConnectionState::Connected => 30,
+            ConnectionState::InitialScanning | ConnectionState::Connecting | ConnectionState::ServiceOffline(_) => 2,
+            ConnectionState::Error(_) => 5,
+        };
         let poll = iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::RefreshNow);
         if self.is_loading_any() {
             let anim = iced::time::every(Duration::from_millis(80)).map(|_| Message::LoadingTick);

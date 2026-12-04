@@ -68,7 +68,6 @@ pub fn uninstall_service() -> Result<()> {
 
 /// Runs the SpaceMeter background engine + Named Pipe server until `stop_flag` is raised.
 pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<()> {
-    let _bg_guard = BackgroundPriorityGuard::enter_process_background();
     let data_dir = default_data_dir();
     let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer { major: 0, minor: 1, patch: 0 });
     let startup_updater = UpdateManager::new(SystemCurlTransport, DEFAULT_MANIFEST_URL, current_ver, &data_dir);
@@ -90,6 +89,7 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
     let pipe_thread = thread::spawn(move || {
         let _ = pipe_server_ref.serve(runtime_pipe);
     });
+    let _bg_guard = BackgroundPriorityGuard::enter_process_background();
     {
         let mut sched = runtime.scheduler.lock().unwrap();
         let _ = sched.ensure_baselines(unix_now());
