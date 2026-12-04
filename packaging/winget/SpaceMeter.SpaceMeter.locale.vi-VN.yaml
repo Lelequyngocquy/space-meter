@@ -1,0 +1,22 @@
+PackageIdentifier: SpaceMeter.SpaceMeter
+PackageVersion: 0.1.0
+PackageLocale: vi-VN
+Publisher: SpaceMeter Contributors
+PublisherUrl: https://github.com/Lelequyngocquy/space-meter
+PublisherSupportUrl: https://github.com/Lelequyngocquy/space-meter/issues
+PackageName: SpaceMeter
+PackageUrl: https://github.com/Lelequyngocquy/space-meter
+License: MIT
+LicenseUrl: https://github.com/Lelequyngocquy/space-meter/blob/main/LICENSE
+ShortDescription: Công cụ theo dõi biến động dung lượng NTFS theo thời gian và truy tìm nguyên nhân gốc thuần Rust cho Windows.
+Description: >-
+  SpaceMeter đọc trực tiếp bảng MFT và USN Journal ở mức ưu tiên I/O nền thấp nhất để trả lời chính xác
+  vì sao dung lượng ổ đĩa thay đổi trong mọi khoảng thời gian [T1 -> T2], kèm giao diện Fluent Dark,
+  cảnh báo khay hệ thống và công cụ dòng lệnh Portable CLI không thu thập telemetry.
+Tags:
+  - disk-usage
+  - ntfs
+  - storage
+  - rust
+ManifestType: locale
+ManifestVersion: 1.6.0

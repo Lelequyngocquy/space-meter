@@ -1,10 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/spacemeter-core",
-    "crates/spacemeter-cli",
-    "crates/spacemeter-service",
-    "crates/spacemeter-tray",
+    "spacemeter-core",
+    "spacemeter-cli",
+    "spacemeter-service",
+    "spacemeter-tray",
+    "spacemeter-ui",
 ]
 
 [workspace.package]
@@ -15,6 +16,7 @@ authors = ["SpaceMeter Contributors"]
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "canvas", "advanced-shaping", "smol"] }
 postcard = { version = "1", features = ["alloc"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,6 +37,7 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -42,3 +45,10 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-service = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
