@@ -57,7 +57,8 @@ try {
     $Wix = Get-Command "wix.exe" -ErrorAction SilentlyContinue
     if ($null -ne $Wix) {
         Write-Host "==> Building WiX MSI installer v$Version..." -ForegroundColor Cyan
-        & $Wix.Source build -arch x64 -d "ProductVersion=$Version" "packaging\wix\spacemeter.wxs" -o (Join-Path $DistDir "SpaceMeter-v$Version-x64.msi")
+        $ReleaseDir = Join-Path $RepoRoot "target\release"
+        & $Wix.Source build -arch x64 -d "ProductVersion=$Version" -d "ReleaseDir=$ReleaseDir" "packaging\wix\spacemeter.wxs" -o (Join-Path $DistDir "SpaceMeter-v$Version-x64.msi")
         if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
     }
 
@@ -76,20 +77,21 @@ try {
         release_notes_en     = "SpaceMeter v$Version automated GitHub Actions release"
         release_notes_vi     = "Bản phát hành tự động SpaceMeter v$Version từ GitHub Actions"
     }
+    $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     $ManifestJson = $Manifest | ConvertTo-Json -Depth 4
-    Set-Content -Path (Join-Path $DistDir "release-manifest.json") -Value $ManifestJson -Encoding UTF8
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "release-manifest.json"), $ManifestJson, $Utf8NoBom)
 
     $WingetTemplate = Get-Content "packaging\winget\SpaceMeter.SpaceMeter.installer.yaml" -Raw
     $WingetOut = $WingetTemplate -replace 'PackageVersion:\s*[^\r\n]+', "PackageVersion: $Version"
     $WingetOut = $WingetOut -replace 'v[0-9]+\.[0-9]+\.[0-9]+', "v$Version"
     $WingetOut = $WingetOut -replace 'InstallerSha256:\s*[0-9a-fA-F]+', "InstallerSha256: $($PrimarySha.ToUpperInvariant())"
-    Set-Content -Path (Join-Path $DistDir "SpaceMeter.SpaceMeter.installer.yaml") -Value $WingetOut -Encoding UTF8
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "SpaceMeter.SpaceMeter.installer.yaml"), $WingetOut, $Utf8NoBom)
 
     $Sums = Get-ChildItem $DistDir -File | ForEach-Object {
         $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
         "$h  $($_.Name)"
     }
-    Set-Content -Path (Join-Path $DistDir "SHA256SUMS") -Value ($Sums -join "`n") -Encoding UTF8
+    [System.IO.File]::WriteAllText((Join-Path $DistDir "SHA256SUMS"), ($Sums -join "`n"), $Utf8NoBom)
     Write-Host "==> Release artifacts packaged in $DistDir (primary: $PrimaryName)" -ForegroundColor Green
 }
 finally {

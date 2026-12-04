@@ -2,6 +2,9 @@
   <?ifndef ProductVersion?>
     <?define ProductVersion = "0.1.1"?>
   <?endif?>
+  <?ifndef ReleaseDir?>
+    <?define ReleaseDir = "target\release"?>
+  <?endif?>
   <Package
     Name="SpaceMeter"
     Manufacturer="SpaceMeter Contributors"
@@ -15,13 +18,11 @@
       <Directory Id="INSTALLFOLDER" Name="SpaceMeter" />
     </StandardDirectory>
 
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="AppMenuFolder" Name="SpaceMeter" />
-    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="ServiceComponent" Guid="1A208B14-6D7C-4D47-9D15-31E811B4C101">
-        <File Id="SpaceMeterServiceExe" Source="..\..\target\release\spacemeter-service.exe" KeyPath="yes" />
+        <File Id="SpaceMeterServiceExe" Source="$(var.ReleaseDir)\spacemeter-service.exe" KeyPath="yes" />
         <ServiceInstall
           Id="SpaceMeterServiceInstall"
           Type="ownProcess"
@@ -42,7 +43,7 @@
       </Component>
 
       <Component Id="TrayComponent" Guid="2B308B14-6D7C-4D47-9D15-31E811B4C102">
-        <File Id="SpaceMeterTrayExe" Source="..\..\target\release\spacemeter-tray.exe" KeyPath="yes" />
+        <File Id="SpaceMeterTrayExe" Source="$(var.ReleaseDir)\spacemeter-tray.exe" KeyPath="yes" />
         <RegistryValue
           Root="HKLM"
           Key="Software\Microsoft\Windows\CurrentVersion\Run"
@@ -52,36 +53,24 @@
       </Component>
 
       <Component Id="UiComponent" Guid="3C408B14-6D7C-4D47-9D15-31E811B4C103">
-        <File Id="SpaceMeterUiExe" Source="..\..\target\release\spacemeter-ui.exe" KeyPath="yes" />
+        <File Id="SpaceMeterUiExe" Source="$(var.ReleaseDir)\spacemeter-ui.exe" KeyPath="yes">
+          <Shortcut
+            Id="StartMenuShortcut"
+            Directory="ProgramMenuFolder"
+            Name="SpaceMeter"
+            Description="Open SpaceMeter Storage Timeline &amp; Root-Cause Analyzer"
+            WorkingDirectory="INSTALLFOLDER"
+            Advertise="yes" />
+        </File>
       </Component>
 
       <Component Id="CliComponent" Guid="4D508B14-6D7C-4D47-9D15-31E811B4C104">
-        <File Id="SpaceMeterCliExe" Source="..\..\target\release\spacemeter-cli.exe" KeyPath="yes" />
-      </Component>
-    </ComponentGroup>
-
-    <ComponentGroup Id="ShortcutComponents" Directory="AppMenuFolder">
-      <Component Id="StartMenuShortcutComponent" Guid="5E608B14-6D7C-4D47-9D15-31E811B4C105">
-        <Shortcut
-          Id="StartMenuShortcut"
-          Name="SpaceMeter"
-          Description="Open SpaceMeter Storage Timeline &amp; Root-Cause Analyzer"
-          Target="[INSTALLFOLDER]spacemeter-ui.exe"
-          WorkingDirectory="INSTALLFOLDER" />
-        <RemoveFolder Id="CleanupStartMenu" On="uninstall" />
-        <RegistryValue
-          Root="HKCU"
-          Key="Software\SpaceMeter"
-          Name="StartMenuShortcut"
-          Type="integer"
-          Value="1"
-          KeyPath="yes" />
+        <File Id="SpaceMeterCliExe" Source="$(var.ReleaseDir)\spacemeter-cli.exe" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
     <Feature Id="MainFeature" Title="SpaceMeter" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
-      <ComponentGroupRef Id="ShortcutComponents" />
     </Feature>
   </Package>
 </Wix>
