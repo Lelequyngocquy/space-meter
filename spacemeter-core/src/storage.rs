@@ -346,6 +346,30 @@ impl Storage {
         if upgraded_from_v3 && self.db_path.is_some() {
             let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         }
+        self.backfill_zero_volume_stats()?;
+        Ok(())
+    }
+
+    fn backfill_zero_volume_stats(&mut self) -> Result<()> {
+        let needs_backfill: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM volumes v WHERE v.file_count = 0 AND v.dir_count = 0 AND EXISTS(SELECT 1 FROM frn_index f WHERE f.volume_id = v.volume_id))",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            != 0;
+        if !needs_backfill {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE volumes SET \
+                file_count = (SELECT COUNT(*) FROM frn_index f WHERE f.volume_id = volumes.volume_id AND f.is_dir = 0), \
+                dir_count = (SELECT COUNT(*) FROM frn_index f WHERE f.volume_id = volumes.volume_id AND f.is_dir = 1), \
+                allocated_bytes = COALESCE((SELECT SUM(allocated_clusters) FROM frn_index f WHERE f.volume_id = volumes.volume_id AND f.is_dir = 0), 0) * cluster_size \
+             WHERE file_count = 0 AND dir_count = 0 AND EXISTS(SELECT 1 FROM frn_index f WHERE f.volume_id = volumes.volume_id)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -1123,9 +1147,15 @@ impl Storage {
     }
 
     fn fill_patch_current_sizes(&self, volume_id: VolumeId, drive_letter: &str, cluster_bytes: u64, items: &mut [FolderPatchItem], lookup_by_path: bool) -> Result<()> {
+        let root_frn = if lookup_by_path && !items.is_empty() { self.find_root_frn(volume_id)? } else { None };
+        let norm_drive = normalize_drive_letter(drive_letter);
         for item in items {
             if lookup_by_path {
-                item.current_size_bytes = match self.find_dir_frn_by_path(volume_id, drive_letter, &item.path)? {
+                let resolved = match root_frn {
+                    Some(rf) => self.find_dir_frn_by_path_with_root(volume_id, rf, &norm_drive, &item.path)?,
+                    None => None,
+                };
+                item.current_size_bytes = match resolved {
                     Some(frn) => {
                         item.dir_frn = frn;
                         self.subtree_allocated_clusters(volume_id, frn)?.saturating_mul(cluster_bytes)
@@ -1148,8 +1178,17 @@ impl Storage {
         items: &mut [FolderSeriesDto],
         post_deltas: &HashMap<String, i128>,
     ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let root_frn = self.find_root_frn(volume_id)?;
+        let norm_drive = normalize_drive_letter(drive_letter);
         for entry in items {
-            let size_now_bytes = match self.find_dir_frn_by_path(volume_id, drive_letter, &entry.path)? {
+            let resolved = match root_frn {
+                Some(rf) => self.find_dir_frn_by_path_with_root(volume_id, rf, &norm_drive, &entry.path)?,
+                None => None,
+            };
+            let size_now_bytes = match resolved {
                 Some(resolved_frn) => {
                     entry.dir_frn = resolved_frn;
                     self.subtree_allocated_clusters(volume_id, resolved_frn)?.saturating_mul(cluster_bytes)
@@ -1292,10 +1331,14 @@ impl Storage {
     /// Resolves a normalized directory path (e.g. "C:\\Users\\Dev") in O(depth) via `idx_frn_dir_lookup`.
     pub fn find_dir_frn_by_path(&self, volume_id: VolumeId, drive_letter: &str, target_path: &str) -> Result<Option<Frn>> {
         let norm_drive = normalize_drive_letter(drive_letter);
-        let norm_target = crate::path_filter::normalize_windows_path(target_path);
         let Some(root_frn) = self.find_root_frn(volume_id)? else { return Ok(None); };
+        self.find_dir_frn_by_path_with_root(volume_id, root_frn, &norm_drive, target_path)
+    }
+
+    fn find_dir_frn_by_path_with_root(&self, volume_id: VolumeId, root_frn: Frn, norm_drive: &str, target_path: &str) -> Result<Option<Frn>> {
+        let norm_target = crate::path_filter::normalize_windows_path(target_path);
         let stripped = norm_target
-            .strip_prefix(&norm_drive)
+            .strip_prefix(norm_drive)
             .or_else(|| norm_target.strip_prefix(&norm_drive.to_ascii_lowercase()))
             .unwrap_or(&norm_target)
             .trim_matches('\\');
@@ -1315,6 +1358,18 @@ impl Storage {
     }
 
     fn find_root_frn(&self, volume_id: VolumeId) -> Result<Option<Frn>> {
+        const CANONICAL_NTFS_ROOT_FRN: i64 = (5i64 << 48) | 5i64;
+        let fast: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT frn FROM frn_index WHERE volume_id = ?1 AND frn IN (?2, 5) AND is_dir = 1 LIMIT 1",
+                params![volume_id, CANONICAL_NTFS_ROOT_FRN],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(v) = fast {
+            return Ok(Some(Frn(v as u64)));
+        }
         let row: Option<i64> = self
             .conn
             .query_row(
