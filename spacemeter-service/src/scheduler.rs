@@ -1,10 +1,10 @@
 use crate::idle::IdleDetector;
 use spacemeter_core::{
     apply_retention, default_data_dir, evaluate_alerts, normalize_drive_letter, AlertEvent, AppConfig, ConfirmSummary,
-    PathExcluder, Result, RootCauseMatcher, SemVer, Storage, SyncConfig, SyncEngine, SyncKind, SyncSummary,
+    Frn, PathExcluder, Result, RootCauseMatcher, SemVer, Storage, SyncConfig, SyncEngine, SyncKind, SyncSummary,
     SystemCurlTransport, UpdateManager, UpdateOutcome, VolumeBackend, DEFAULT_MANIFEST_URL,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const RETENTION_INTERVAL_SECS: i64 = 3600;
 
@@ -30,6 +30,7 @@ pub struct MultiVolumeScheduler<B: VolumeBackend, I: IdleDetector> {
     monitored_drives: Vec<String>,
     last_watchdog_free: HashMap<String, u64>,
     last_sync_ts: HashMap<String, i64>,
+    dirty_open_files: HashMap<String, HashSet<Frn>>,
     last_retention_ts: i64,
     updater: UpdateManager<SystemCurlTransport>,
     enable_network_updater: bool,
@@ -60,6 +61,7 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
             monitored_drives,
             last_watchdog_free: HashMap::new(),
             last_sync_ts: HashMap::new(),
+            dirty_open_files: HashMap::new(),
             last_retention_ts: 0,
             updater: UpdateManager::new(SystemCurlTransport, DEFAULT_MANIFEST_URL, current_ver, data_dir),
             enable_network_updater: false,
@@ -151,11 +153,15 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
                 } else {
                     SyncKind::Scheduled
                 };
-                let summary = {
+                let (summary, updated_dirty) = {
+                    let prev_dirty = self.dirty_open_files.remove(&drive).unwrap_or_default();
                     let mut engine = SyncEngine::new(&self.backend, &mut self.storage, self.excluder.clone(), SyncConfig::default())
-                        .with_root_cause_matcher(self.root_cause.clone());
-                    engine.sync_volume(&drive, kind, Some(now_ts))?
+                        .with_root_cause_matcher(self.root_cause.clone())
+                        .with_dirty_open_files(prev_dirty);
+                    let res = engine.sync_volume(&drive, kind, Some(now_ts))?;
+                    (res, engine.into_dirty_open_files())
                 };
+                self.dirty_open_files.insert(drive.clone(), updated_dirty);
                 self.last_watchdog_free.insert(drive.clone(), space.free_bytes);
                 self.last_sync_ts.insert(drive.clone(), now_ts);
                 report.syncs.push(summary);
@@ -196,11 +202,15 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
     pub fn trigger_live_sync(&mut self, drive_letter: &str, exact: bool, now_ts: i64) -> Result<(SyncSummary, Vec<AlertEvent>)> {
         let drive = normalize_drive_letter(drive_letter);
         let space = self.backend.query_space(&drive)?;
-        let summary = {
+        let (summary, updated_dirty) = {
+            let prev_dirty = self.dirty_open_files.remove(&drive).unwrap_or_default();
             let mut engine = SyncEngine::new(&self.backend, &mut self.storage, self.excluder.clone(), SyncConfig::default())
-                .with_root_cause_matcher(self.root_cause.clone());
-            engine.sync_volume_with_mode(&drive, SyncKind::Live, exact, Some(now_ts))?
+                .with_root_cause_matcher(self.root_cause.clone())
+                .with_dirty_open_files(prev_dirty);
+            let res = engine.sync_volume_with_mode(&drive, SyncKind::Live, exact, Some(now_ts))?;
+            (res, engine.into_dirty_open_files())
         };
+        self.dirty_open_files.insert(drive.clone(), updated_dirty);
         self.last_watchdog_free.insert(drive.clone(), space.free_bytes);
         self.last_sync_ts.insert(drive.clone(), now_ts);
         let alerts = if let Some(vol) = self.storage.get_volume_by_drive(&drive)? {

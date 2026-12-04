@@ -98,9 +98,20 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         self.storage
     }
 
+    /// Seeds tracked long-lived open FRNs persisted across scheduler ticks.
+    pub fn with_dirty_open_files(mut self, dirty: HashSet<Frn>) -> Self {
+        self.dirty_open_files = dirty;
+        self
+    }
+
     /// Returns currently tracked long-lived open FRNs awaiting close events.
     pub fn dirty_open_files(&self) -> &HashSet<Frn> {
         &self.dirty_open_files
+    }
+
+    /// Consumes the engine and extracts tracked open FRNs for persistence across ticks.
+    pub fn into_dirty_open_files(self) -> HashSet<Frn> {
+        self.dirty_open_files
     }
 
     /// Performs a full baseline scan and stores the initial FRN index and snapshot.

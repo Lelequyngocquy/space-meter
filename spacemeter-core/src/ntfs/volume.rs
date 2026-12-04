@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
 const DRIVE_FIXED: u32 = 3;
 const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
@@ -212,6 +212,13 @@ pub fn current_process_memory_bytes() -> (u64, u64) {
     } else {
         (0, 0)
     }
+}
+
+/// Returns the current Win32 kernel handle count held by this process for leak detection.
+pub fn current_process_handle_count() -> u32 {
+    let mut count = 0u32;
+    let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count).is_ok() };
+    if ok { count } else { 0 }
 }
 
 #[cfg(test)]

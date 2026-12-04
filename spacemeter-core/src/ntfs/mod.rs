@@ -4,7 +4,7 @@ pub mod usn;
 pub mod volume;
 
 pub use priority::BackgroundPriorityGuard;
-pub use volume::{current_process_memory_bytes, enumerate_fixed_ntfs_volumes, FixedNtfsVolume};
+pub use volume::{current_process_handle_count, current_process_memory_bytes, enumerate_fixed_ntfs_volumes, FixedNtfsVolume};
 
 use crate::error::Result;
 use crate::model::{Frn, FrnEntry, RawUsnRecord, UsnJournalState, VolumeBackend, VolumeSpaceInfo};

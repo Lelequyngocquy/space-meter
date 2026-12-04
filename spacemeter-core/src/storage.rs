@@ -288,6 +288,12 @@ impl Storage {
         Ok(total)
     }
 
+    /// Executes `PRAGMA integrity_check` and returns true only when SQLite reports `"ok"`.
+    pub fn integrity_ok(&self) -> Result<bool> {
+        let status: String = self.conn.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+        Ok(status.eq_ignore_ascii_case("ok"))
+    }
+
     /// Queries active SQLite journal mode and cache size for diagnostics/tests.
     pub fn pragma_diagnostics(&self) -> Result<(String, i64, i64)> {
         let journal: String = self.conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
