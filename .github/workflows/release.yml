@@ -1,4 +1,5 @@
-name: Release (Tag on main)
+name: SpaceMeter Release
+run-name: SpaceMeter-${{ github.ref_name }}
 
 on:
   push:
@@ -12,7 +13,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-publish-release:
+  release:
+    name: SpaceMeter-${{ github.ref_name }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository with full history
@@ -83,7 +85,7 @@ jobs:
       - name: Upload GitHub Actions build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: SpaceMeter-v${{ steps.meta.outputs.version }}-x64
+          name: SpaceMeter-${{ github.ref_name }}
           path: target/dist/*
           if-no-files-found: error
 
@@ -102,7 +104,7 @@ jobs:
             gh release upload $tag $files --clobber
           } else {
             gh release create $tag $files `
-              --title "SpaceMeter $tag" `
+              --title "SpaceMeter-$tag" `
               --generate-notes `
               --latest
           }

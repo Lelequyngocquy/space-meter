@@ -1,11 +1,12 @@
 use spacemeter_core::{
-    AppConfig, AppLanguage, AutoUpdateMode, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder, RawUsnRecord,
-    Result, RootCauseMatcher, Storage, SystemSettings, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
+    AppConfig, AppLanguage, AutoUpdateMode, ClusterCount, ConfirmSummary, EstimateStatus, FolderSeriesReport, Frn,
+    FrnEntry, IntervalReport, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, SyncSummary,
+    SystemSettings, TimelineBucket, UserSettings, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::{
     save_system_settings_selective, validate_rules_toml, ApplyOutcome, IpcError, NamedPipeClient, ServiceClient,
-    SettingsDraft, UacElevationRunner,
+    ServiceSnapshot, SettingsDraft, UacElevationRunner,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -61,6 +62,21 @@ impl UacElevationRunner for RecordingElevator {
     }
 }
 
+struct NonAdminSystemClient(NamedPipeClient);
+
+impl ServiceClient for NonAdminSystemClient {
+    fn fetch_snapshot(&self) -> std::result::Result<ServiceSnapshot, IpcError> { self.0.fetch_snapshot() }
+    fn query_interval(&self, drive: &str, range: QueryRange, folder_limit: usize, file_limit: usize) -> std::result::Result<IntervalReport, IpcError> { self.0.query_interval(drive, range, folder_limit, file_limit) }
+    fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> std::result::Result<Vec<TimelineBucket>, IpcError> { self.0.query_timeline(drive, range, bucket_count) }
+    fn query_folder_series(&self, drive: &str, range: QueryRange, max_depth: usize, bucket_count: usize) -> std::result::Result<FolderSeriesReport, IpcError> { self.0.query_folder_series(drive, range, max_depth, bucket_count) }
+    fn trigger_sync(&self, drive: &str, exact: bool) -> std::result::Result<SyncSummary, IpcError> { self.0.trigger_sync(drive, exact) }
+    fn trigger_confirm(&self, drive: &str, path: Option<String>) -> std::result::Result<ConfirmSummary, IpcError> { self.0.trigger_confirm(drive, path) }
+    fn update_user_config(&self, settings: UserSettings) -> std::result::Result<(), IpcError> { self.0.update_user_config(settings) }
+    fn update_system_config(&self, _settings: SystemSettings) -> std::result::Result<(), IpcError> { Err(IpcError::AccessDenied("admin required".to_string())) }
+    fn add_ignore_rule(&self, pattern: String, ttl_secs: Option<i64>) -> std::result::Result<(), IpcError> { self.0.add_ignore_rule(pattern, ttl_secs) }
+    fn remove_ignore_rule(&self, pattern: String) -> std::result::Result<(), IpcError> { self.0.remove_ignore_rule(pattern) }
+}
+
 #[test]
 fn settings_persist_user_prefs_without_uac_trigger_uac_only_for_system_and_validate_rules_toml() {
     let dir = tempdir().unwrap();
@@ -107,11 +123,23 @@ fn settings_persist_user_prefs_without_uac_trigger_uac_only_for_system_and_valid
     let sys_cfg = draft.to_system_settings(&snap.config.system).unwrap();
     assert_eq!(sys_cfg.disabled_drives, vec!["D:".to_string()]);
     assert_eq!(sys_cfg.max_db_bytes, 120 * 1_048_576);
-    let elevator = RecordingElevator::new();
-    let outcome = save_system_settings_selective(&client, &pipe_name, &sys_cfg, &elevator).unwrap();
-    assert_eq!(outcome, ApplyOutcome::SavedElevated);
-    assert_eq!(elevator.invocations.load(Ordering::SeqCst), 1);
-    assert_eq!(elevator.captured_settings.lock().unwrap().as_ref(), Some(&sys_cfg));
+    let live_elevator = RecordingElevator::new();
+    let live_outcome = save_system_settings_selective(&client, &pipe_name, &sys_cfg, &live_elevator).unwrap();
+    match live_outcome {
+        ApplyOutcome::SavedDirect => {
+            assert_eq!(live_elevator.invocations.load(Ordering::SeqCst), 0);
+            assert_eq!(AppConfig::load_or_default(&cfg_path).system, sys_cfg);
+        }
+        ApplyOutcome::SavedElevated => {
+            assert_eq!(live_elevator.invocations.load(Ordering::SeqCst), 1);
+            assert_eq!(live_elevator.captured_settings.lock().unwrap().as_ref(), Some(&sys_cfg));
+        }
+    }
+    let uac_elevator = RecordingElevator::new();
+    let uac_outcome = save_system_settings_selective(&NonAdminSystemClient(client), &pipe_name, &sys_cfg, &uac_elevator).unwrap();
+    assert_eq!(uac_outcome, ApplyOutcome::SavedElevated);
+    assert_eq!(uac_elevator.invocations.load(Ordering::SeqCst), 1);
+    assert_eq!(uac_elevator.captured_settings.lock().unwrap().as_ref(), Some(&sys_cfg));
     let valid_rules = dir.path().join("rules_ok.toml");
     std::fs::write(&valid_rules, "[[rules]]\nid = \"my_cache\"\ncategory = \"custom\"\npatterns = [\"**/my_cache/**\"]\ntitle_en = \"My Cache\"\ntitle_vi = \"Cache của tôi\"\nsafe_hint_en = \"Safe\"\nsafe_hint_vi = \"An toàn\"\n").unwrap();
     let (ok, msg, matcher) = validate_rules_toml(&valid_rules);
