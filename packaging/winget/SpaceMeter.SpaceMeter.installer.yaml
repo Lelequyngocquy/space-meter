@@ -1,0 +1,22 @@
+PackageIdentifier: SpaceMeter.SpaceMeter
+PackageVersion: 0.1.0
+InstallerLocale: en-US
+MinimumOSVersion: 10.0.17763.0
+InstallerType: inno
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Commands:
+  - spacemeter-cli
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Lelequyngocquy/space-meter/releases/download/v0.1.0/SpaceMeter-Setup-v0.1.0-x64.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+    InstallerSwitches:
+      Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+      SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+ManifestType: installer
+ManifestVersion: 1.6.0

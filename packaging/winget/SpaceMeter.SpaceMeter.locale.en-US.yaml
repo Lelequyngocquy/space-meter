@@ -1,0 +1,24 @@
+PackageIdentifier: SpaceMeter.SpaceMeter
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: SpaceMeter Contributors
+PublisherUrl: https://github.com/Lelequyngocquy/space-meter
+PublisherSupportUrl: https://github.com/Lelequyngocquy/space-meter/issues
+PackageName: SpaceMeter
+PackageUrl: https://github.com/Lelequyngocquy/space-meter
+License: MIT
+LicenseUrl: https://github.com/Lelequyngocquy/space-meter/blob/main/LICENSE
+ShortDescription: Zero-lag Windows NTFS disk space delta timeline and root-cause analyzer written in Rust.
+Description: >-
+  SpaceMeter monitors fixed NTFS volumes via MFT and USN Journal at very-low background I/O priority
+  to explain exactly why disk free space changed across any [T1 -> T2] time interval. Includes a native
+  Fluent Dark desktop GUI, system tray notifications, and portable CLI with zero telemetry.
+Tags:
+  - disk-usage
+  - ntfs
+  - storage
+  - diagnostics
+  - rust
+  - usn-journal
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

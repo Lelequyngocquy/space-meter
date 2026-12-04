@@ -1,0 +1,71 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="SpaceMeter"
+    Manufacturer="SpaceMeter Contributors"
+    Version="0.1.0"
+    UpgradeCode="8F64D4A2-7D3A-4C91-9B7E-5D2E41F8A901"
+    Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of SpaceMeter is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="SpaceMeter" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="SpaceMeter" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="ServiceComponent" Guid="1A208B14-6D7C-4D47-9D15-31E811B4C101">
+        <File Id="SpaceMeterServiceExe" Source="..\..\target\release\spacemeter-service.exe" KeyPath="yes" />
+        <ServiceInstall
+          Id="SpaceMeterServiceInstall"
+          Type="ownProcess"
+          Name="SpaceMeterService"
+          DisplayName="SpaceMeter Background Monitor"
+          Description="Ultra-low overhead NTFS storage delta and root-cause background monitor."
+          Start="auto"
+          Account="LocalSystem"
+          ErrorControl="normal"
+          Arguments="--service" />
+        <ServiceControl
+          Id="SpaceMeterServiceControl"
+          Start="install"
+          Stop="both"
+          Remove="uninstall"
+          Name="SpaceMeterService"
+          Wait="yes" />
+      </Component>
+
+      <Component Id="TrayComponent" Guid="2B308B14-6D7C-4D47-9D15-31E811B4C102">
+        <File Id="SpaceMeterTrayExe" Source="..\..\target\release\spacemeter-tray.exe" KeyPath="yes" />
+        <RegistryValue
+          Root="HKLM"
+          Key="Software\Microsoft\Windows\CurrentVersion\Run"
+          Name="SpaceMeterTray"
+          Type="string"
+          Value="&quot;[INSTALLFOLDER]spacemeter-tray.exe&quot;" />
+      </Component>
+
+      <Component Id="UiComponent" Guid="3C408B14-6D7C-4D47-9D15-31E811B4C103">
+        <File Id="SpaceMeterUiExe" Source="..\..\target\release\spacemeter-ui.exe" KeyPath="yes" />
+        <Shortcut
+          Id="StartMenuShortcut"
+          Directory="AppMenuFolder"
+          Name="SpaceMeter"
+          WorkingDirectory="INSTALLFOLDER"
+          Advertise="no" />
+        <RemoveFolder Id="CleanupStartMenu" Directory="AppMenuFolder" On="uninstall" />
+      </Component>
+
+      <Component Id="CliComponent" Guid="4D508B14-6D7C-4D47-9D15-31E811B4C104">
+        <File Id="SpaceMeterCliExe" Source="..\..\target\release\spacemeter-cli.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="SpaceMeter" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+  </Package>
+</Wix>
