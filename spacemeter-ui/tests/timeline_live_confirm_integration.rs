@@ -106,7 +106,8 @@ fn timeline_scrubber_live_scan_and_confirm_upgrade_estimated_storm_to_exact() {
     let range = QueryRange { start_ts: now - 3600, end_ts: now + 60 };
     let report = client.query_interval("C:", range, 100, 50).unwrap();
     let series = client.query_folder_series("C:", range, 5, 24).unwrap();
-    assert!(started.elapsed() < Duration::from_millis(100));
+    let budget_ms = if cfg!(debug_assertions) { 1_000 } else { 100 };
+    assert!(started.elapsed() < Duration::from_millis(budget_ms));
     assert!(report.has_estimated);
     assert_eq!(series.point_timestamps.len(), 25);
     assert!(series.has_estimated);

@@ -73,6 +73,11 @@ fn named_pipe_allows_user_queries_sync_confirm_and_blocks_non_admin_system_confi
     thread::sleep(Duration::from_millis(80));
     let pong = IpcClient::send_oneshot(&pipe_name, &IpcRequest::Ping).unwrap();
     assert!(matches!(pong, IpcResponse::Pong { .. }));
+    {
+        let _initial_busy = runtime.scheduler.lock().unwrap();
+        let initial_status = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetStatus).unwrap();
+        assert!(matches!(initial_status, IpcResponse::Status(s) if s.volumes.is_empty()));
+    }
     let status = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetStatus).unwrap();
     assert!(matches!(status, IpcResponse::Status(s) if s.volumes.len() == 1 && s.volumes[0].drive_letter == "C:"));
     let sync = IpcClient::send_oneshot(&pipe_name, &IpcRequest::TriggerSync { drive: "C:".to_string(), exact: false }).unwrap();
@@ -94,7 +99,7 @@ fn named_pipe_allows_user_queries_sync_confirm_and_blocks_non_admin_system_confi
     {
         let _busy_guard = runtime.scheduler.lock().unwrap();
         let busy_status = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetStatus).unwrap();
-        assert!(matches!(busy_status, IpcResponse::Status(s) if s.volumes.is_empty()));
+        assert!(matches!(busy_status, IpcResponse::Status(s) if s.volumes.len() == 1 && s.volumes[0].drive_letter == "C:"));
         let busy_cfg = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetConfig).unwrap();
         assert!(matches!(busy_cfg, IpcResponse::Config(_)));
     }

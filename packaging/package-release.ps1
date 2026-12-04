@@ -57,7 +57,7 @@ try {
     $Wix = Get-Command "wix.exe" -ErrorAction SilentlyContinue
     if ($null -ne $Wix) {
         Write-Host "==> Building WiX MSI installer v$Version..." -ForegroundColor Cyan
-        & $Wix.Source build -d "ProductVersion=$Version" "packaging\wix\spacemeter.wxs" -o (Join-Path $DistDir "SpaceMeter-v$Version-x64.msi")
+        & $Wix.Source build -arch x64 -d "ProductVersion=$Version" "packaging\wix\spacemeter.wxs" -o (Join-Path $DistDir "SpaceMeter-v$Version-x64.msi")
         if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
     }
 

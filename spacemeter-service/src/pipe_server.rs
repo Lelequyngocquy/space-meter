@@ -9,9 +9,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GetLastError, LocalFree, BOOL, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -35,6 +35,7 @@ pub struct ServiceRuntime<B: VolumeBackend, I: IdleDetector> {
     pub scheduler: Mutex<MultiVolumeScheduler<B, I>>,
     pub config_path: PathBuf,
     cached_config: Mutex<AppConfig>,
+    cached_status: Mutex<Option<ServiceStatusDto>>,
     alerts: Mutex<VecDeque<AlertEvent>>,
 }
 
@@ -46,7 +47,21 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
             scheduler: Mutex::new(scheduler),
             config_path,
             cached_config: Mutex::new(initial_cfg),
+            cached_status: Mutex::new(None),
             alerts: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn try_lock_scheduler_briefly(&self, max_wait: Duration) -> Option<MutexGuard<'_, MultiVolumeScheduler<B, I>>> {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if let Ok(guard) = self.scheduler.try_lock() {
+                return Some(guard);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -81,7 +96,12 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
             IpcRequest::Ping => Ok(IpcResponse::Pong { version: env!("CARGO_PKG_VERSION").to_string() }),
             IpcRequest::GetStatus => {
                 let (ws, peak) = current_process_memory_bytes();
-                let Ok(sched) = self.scheduler.try_lock() else {
+                let Some(sched) = self.try_lock_scheduler_briefly(Duration::from_millis(150)) else {
+                    if let Some(mut cached) = self.cached_status.lock().unwrap().clone() {
+                        cached.working_set_bytes = ws;
+                        cached.peak_ram_bytes = peak;
+                        return Ok(IpcResponse::Status(cached));
+                    }
                     return Ok(IpcResponse::Status(ServiceStatusDto {
                         paused: false,
                         db_size_bytes: 0,
@@ -111,13 +131,17 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                         last_hidden_delta_bytes: snap.as_ref().map(|s| s.hidden_delta_bytes).unwrap_or(0),
                     });
                 }
-                Ok(IpcResponse::Status(ServiceStatusDto {
+                let dto = ServiceStatusDto {
                     paused: sched.is_paused(),
                     db_size_bytes: sched.storage().db_size_bytes()?,
                     working_set_bytes: ws,
                     peak_ram_bytes: peak,
                     volumes: dto_vols,
-                }))
+                };
+                if !dto.volumes.is_empty() {
+                    *self.cached_status.lock().unwrap() = Some(dto.clone());
+                }
+                Ok(IpcResponse::Status(dto))
             }
             IpcRequest::QueryInterval { drive, range, folder_limit, file_limit } => {
                 let sched = self.scheduler.lock().unwrap();

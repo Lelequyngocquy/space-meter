@@ -56,12 +56,21 @@ jobs:
       - name: Build optimized release binaries
         run: cargo build --release --workspace
 
-      - name: Ensure WiX Toolset v4 is available
+      - name: Ensure Inno Setup 6 and WiX Toolset v4 are available
         shell: pwsh
         run: |
+          if (-not (Get-Command "ISCC.exe" -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup 6" }
+          }
+          if (Test-Path "C:\Program Files (x86)\Inno Setup 6") {
+            "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
           if (-not (Get-Command "wix.exe" -ErrorAction SilentlyContinue)) {
             dotnet tool install --global wix --version 4.0.5
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install WiX Toolset v4" }
           }
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Package installers, Portable CLI zip, and SHA-256 release manifest
         shell: pwsh
@@ -85,8 +94,11 @@ jobs:
         run: |
           $tag = "${{ steps.meta.outputs.tag }}"
           $files = Get-ChildItem "target/dist" -File | Select-Object -ExpandProperty FullName
-          $exists = gh release view $tag 2>$null
-          if ($LASTEXITCODE -eq 0) {
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *>$null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = "Stop"
+          if ($releaseExists) {
             gh release upload $tag $files --clobber
           } else {
             gh release create $tag $files `
@@ -94,4 +106,5 @@ jobs:
               --generate-notes `
               --latest
           }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release $tag" }
           Write-Host "Published SpaceMeter $tag from GitHub Actions run ${{ github.run_id }}"

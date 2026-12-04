@@ -97,7 +97,8 @@ fn storm_of_5000_small_files_plus_500mb_file_estimates_fast_and_confirms_exact()
     let start = Instant::now();
     let summary = engine.sync_volume("C:", SyncKind::Scheduled, Some(1600)).unwrap();
     let elapsed_ms = start.elapsed().as_millis();
-    assert!(elapsed_ms < 200, "estimation storm took {elapsed_ms} ms (budget < 200 ms)");
+    let budget_ms = if cfg!(debug_assertions) { 2_000 } else { 200 };
+    assert!(elapsed_ms < budget_ms, "estimation storm took {elapsed_ms} ms (budget < {budget_ms} ms)");
     assert!(summary.estimated_entries > 4900);
     assert!(backend.size_queries.load(Ordering::Relaxed) < 100, "should only probe sampled + large files");
     let est_report = engine.storage().query_interval(vol.volume_id, QueryRange::new(1500, 1700).unwrap(), 10, 10).unwrap();

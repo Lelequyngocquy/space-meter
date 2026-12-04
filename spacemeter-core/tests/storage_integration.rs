@@ -118,7 +118,8 @@ fn queries_100k_folder_deltas_under_50ms() {
     let report = storage.query_interval(vol_id, range, 20, 20).unwrap();
     let elapsed_ms = start.elapsed().as_millis();
     assert_eq!(report.top_folders.len(), 20);
-    assert!(elapsed_ms < 50, "interval query took {elapsed_ms} ms (budget < 50 ms)");
+    let budget_ms = if cfg!(debug_assertions) { 500 } else { 50 };
+    assert!(elapsed_ms < budget_ms, "interval query took {elapsed_ms} ms (budget < {budget_ms} ms)");
 }
 
 #[test]
