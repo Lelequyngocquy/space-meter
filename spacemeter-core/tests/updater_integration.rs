@@ -88,6 +88,8 @@ fn auto_updater_verifies_sha256_stages_clean_upgrade_blocks_1byte_tamper_and_hon
         sha256: valid_sha.clone(),
         file_name: "spacemeter-0.2.0.bin".to_string(),
         require_authenticode: false,
+        commit_sha: "abc1234".to_string(),
+        workflow_run_id: "42001".to_string(),
         release_notes_en: "Performance & Fluent UI update".to_string(),
         release_notes_vi: "Cập nhật hiệu năng & giao diện Fluent".to_string(),
     };

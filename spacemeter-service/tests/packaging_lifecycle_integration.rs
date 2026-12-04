@@ -50,7 +50,11 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     let wg_vi = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.locale.vi-VN.yaml")).unwrap();
     assert!(wg_ver.contains(expected_ver) && wg_inst.contains("/VERYSILENT") && wg_en.contains("MIT") && wg_vi.contains("vi-VN"));
     let packager = fs::read_to_string(root.join("packaging/package-release.ps1")).unwrap();
-    assert!(packager.contains("SpaceMeter-Portable-CLI") && packager.contains("release-manifest.json"));
+    assert!(packager.contains("SpaceMeter-Portable-CLI") && packager.contains("release-manifest.json") && packager.contains(r"target\dist"));
+    assert!(iss.contains(r"target\dist"));
+    assert!(!root.join(".github/workflows/ci.yml").exists(), "only tag-on-main release workflow should run");
+    let rel_wf = fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+    assert!(rel_wf.contains("merge-base --is-ancestor HEAD origin/main") && rel_wf.contains("target/dist") && rel_wf.contains("gh release"));
     let readme = fs::read_to_string(root.join("README.md")).unwrap();
     assert!(readme.contains("spacemeter-cli.exe") && readme.contains("rules.toml") && readme.contains("SHA-256"));
     let sandbox = tempdir().unwrap();

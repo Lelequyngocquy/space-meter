@@ -1,8 +1,11 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?ifndef ProductVersion?>
+    <?define ProductVersion = "0.1.0"?>
+  <?endif?>
   <Package
     Name="SpaceMeter"
     Manufacturer="SpaceMeter Contributors"
-    Version="0.1.0"
+    Version="$(var.ProductVersion)"
     UpgradeCode="8F64D4A2-7D3A-4C91-9B7E-5D2E41F8A901"
     Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of SpaceMeter is already installed." />

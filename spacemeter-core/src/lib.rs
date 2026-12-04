@@ -30,7 +30,7 @@ pub use storage::{
     Storage, SyncCommitBatch, TimelineBucket,
 };
 pub use updater::{
-    sha256_file_hex, sha256_hex, verify_authenticode_signature, PendingUpdate, ReleaseManifest, SemVer, Sha256Hasher,
-    SystemCurlTransport, UpdateManager, UpdateOutcome, UpdateTransport, DEFAULT_MANIFEST_URL,
-    UPDATE_CHECK_INTERVAL_SECS,
+    build_silent_installer_command, sha256_file_hex, sha256_hex, verify_authenticode_signature, PendingUpdate,
+    ReleaseManifest, SemVer, Sha256Hasher, SystemCurlTransport, UpdateManager, UpdateOutcome, UpdateTransport,
+    DEFAULT_MANIFEST_URL, UPDATE_CHECK_INTERVAL_SECS,
 };

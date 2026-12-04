@@ -1,5 +1,7 @@
 #define MyAppName "SpaceMeter"
-#define MyAppVersion "0.1.0"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.1.0"
+#endif
 #define MyAppPublisher "SpaceMeter Contributors"
 #define MyAppURL "https://github.com/Lelequyngocquy/space-meter"
 #define MyAppExeName "spacemeter-ui.exe"
@@ -21,7 +23,7 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 LicenseFile=..\..\LICENSE
-OutputDir=..\..\dist
+OutputDir=..\..\target\dist
 OutputBaseFilename=SpaceMeter-Setup-v{#MyAppVersion}-x64
 Compression=lzma2/ultra64
 SolidCompression=yes

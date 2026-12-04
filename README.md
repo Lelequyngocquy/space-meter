@@ -65,9 +65,13 @@ sc.exe start SpaceMeterService
 .\target\release\spacemeter-ui.exe
 ```
 
-### Packaging Release Artifacts (Portable CLI `.zip`, Suite `.zip`, Setup, SHA-256 Manifest)
+### Automated Releases via GitHub Actions (Tag on `main` Only)
+Local builds and test packaging stay cleanly hidden inside `target/` (`target/release/` and `target/dist/`, gitignored). Pushing a `v*` tag whose commit is merged on `main` automatically triggers GitHub Actions (`windows-latest`) to verify Clippy & tests, build installers (Inno Setup `.exe`, WiX `.msi`, Portable CLI `.zip`, Suite `.zip`), generate `release-manifest.json` (with exact SHA-256 + `workflow_run_id` + `commit_sha`), and publish to **GitHub Releases** for SpaceMeter's Auto-Updater:
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\packaging\package-release.ps1 -Version 0.1.0
+git checkout main
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ---

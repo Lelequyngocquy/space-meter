@@ -193,7 +193,7 @@ impl SemVer {
     }
 }
 
-/// Signed/checksummed release manifest published alongside GitHub Releases.
+/// Signed/checksummed release manifest automatically built and published by GitHub Actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
     pub version: String,
@@ -203,6 +203,10 @@ pub struct ReleaseManifest {
     pub file_name: String,
     #[serde(default)]
     pub require_authenticode: bool,
+    #[serde(default)]
+    pub commit_sha: String,
+    #[serde(default)]
+    pub workflow_run_id: String,
     #[serde(default)]
     pub release_notes_en: String,
     #[serde(default)]
@@ -390,6 +394,15 @@ impl<T: UpdateTransport> UpdateManager<T> {
         Ok(UpdateOutcome::StagedReady(pending))
     }
 
+    /// Re-verifies a staged `.exe`/`.msi` installer via SHA-256 and launches a silent upgrade preserving user data.
+    pub fn launch_verified_installer_if_pending(&self) -> Result<Option<String>> {
+        let Some(pending) = self.load_verified_pending()? else { return Ok(None); };
+        let Some((program, args)) = build_silent_installer_command(&pending.staged_path) else { return Ok(None); };
+        let _ = fs::remove_file(self.pending_metadata_path());
+        let _ = Command::new(program).args(args).spawn()?;
+        Ok(Some(pending.version))
+    }
+
     /// Applies a verified staged binary/bundle into `install_dir` on restart while preserving `data_dir` DB/config.
     pub fn apply_staged_to_install_dir(&self, install_dir: &Path, target_binary_name: &str) -> Result<Option<String>> {
         let Some(pending) = self.load_verified_pending()? else { return Ok(None); };
@@ -410,6 +423,17 @@ impl<T: UpdateTransport> UpdateManager<T> {
         let _ = fs::remove_file(&pending.staged_path);
         let _ = fs::remove_file(self.pending_metadata_path());
         Ok(Some(pending.version))
+    }
+}
+
+/// Maps a verified staged installer file (`.exe` Inno Setup or `.msi` WiX) to its silent upgrade command.
+pub fn build_silent_installer_command(staged_path: &Path) -> Option<(String, Vec<String>)> {
+    let ext = staged_path.extension()?.to_string_lossy().to_ascii_lowercase();
+    let path_str = staged_path.to_string_lossy().to_string();
+    match ext.as_str() {
+        "exe" => Some((path_str, vec!["/VERYSILENT".to_string(), "/SUPPRESSMSGBOXES".to_string(), "/NORESTART".to_string()])),
+        "msi" => Some(("msiexec.exe".to_string(), vec!["/i".to_string(), path_str, "/qn".to_string(), "/norestart".to_string()])),
+        _ => None,
     }
 }
 
@@ -438,5 +462,17 @@ mod tests {
         assert_eq!(sha256_hex(&long_msg), "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
         assert!(SemVer::parse("v0.10.0").unwrap() > SemVer::parse("0.2.9").unwrap());
         assert_eq!(SemVer::parse("1.2.3-beta.1"), Some(SemVer { major: 1, minor: 2, patch: 3 }));
+        let (exe_prog, exe_args) = build_silent_installer_command(Path::new(r"C:\ProgramData\SpaceMeter\updates\SpaceMeter-Setup-v0.2.0-x64.exe")).unwrap();
+        assert!(exe_prog.ends_with(".exe") && exe_args.contains(&"/VERYSILENT".to_string()));
+        let (msi_prog, msi_args) = build_silent_installer_command(Path::new(r"C:\ProgramData\SpaceMeter\updates\SpaceMeter-v0.2.0-x64.msi")).unwrap();
+        assert_eq!(msi_prog, "msiexec.exe");
+        assert!(msi_args.contains(&"/qn".to_string()));
+        assert!(build_silent_installer_command(Path::new("payload.bin")).is_none());
+        let parsed: ReleaseManifest = serde_json::from_str(
+            r#"{"version":"0.2.0","download_url":"https://example.com/setup.exe","sha256":"00","commit_sha":"abc123","workflow_run_id":"98765"}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.commit_sha, "abc123");
+        assert_eq!(parsed.workflow_run_id, "98765");
     }
 }

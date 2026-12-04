@@ -14,9 +14,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
     }
 
-    $DistDir = Join-Path $RepoRoot "dist"
+    $DistDir = Join-Path $RepoRoot "target\dist"
     if (Test-Path $DistDir) { Remove-Item $DistDir -Recurse -Force }
-    New-Item -ItemType Directory -Path $DistDir | Out-Null
+    New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 
     $CliStaging = Join-Path $DistDir "portable-cli"
     New-Item -ItemType Directory -Path $CliStaging | Out-Null
@@ -39,42 +39,58 @@ try {
     Remove-Item $SuiteStaging -Recurse -Force
 
     $PrimaryAsset = $SuiteZip
-    $Iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
-    if ($null -ne $Iscc) {
-        Write-Host "==> Building Inno Setup installer..." -ForegroundColor Cyan
-        & $Iscc.Source "packaging\inno\spacemeter.iss"
-        if ($LASTEXITCODE -eq 0) {
-            $SetupExe = Join-Path $DistDir "SpaceMeter-Setup-v$Version-x64.exe"
-            if (Test-Path $SetupExe) { $PrimaryAsset = $SetupExe }
-        }
+    $IsccPath = $null
+    $IsccCmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($null -ne $IsccCmd) {
+        $IsccPath = $IsccCmd.Source
+    } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+        $IsccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+    }
+    if ($null -ne $IsccPath) {
+        Write-Host "==> Building Inno Setup installer v$Version..." -ForegroundColor Cyan
+        & $IsccPath "/DMyAppVersion=$Version" "packaging\inno\spacemeter.iss"
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup ISCC failed" }
+        $SetupExe = Join-Path $DistDir "SpaceMeter-Setup-v$Version-x64.exe"
+        if (Test-Path $SetupExe) { $PrimaryAsset = $SetupExe }
     }
 
     $Wix = Get-Command "wix.exe" -ErrorAction SilentlyContinue
     if ($null -ne $Wix) {
-        Write-Host "==> Building WiX MSI installer..." -ForegroundColor Cyan
-        & $Wix.Source build "packaging\wix\spacemeter.wxs" -o (Join-Path $DistDir "SpaceMeter-v$Version-x64.msi")
+        Write-Host "==> Building WiX MSI installer v$Version..." -ForegroundColor Cyan
+        & $Wix.Source build -d "ProductVersion=$Version" "packaging\wix\spacemeter.wxs" -o (Join-Path $DistDir "SpaceMeter-v$Version-x64.msi")
+        if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
     }
 
     $PrimaryName = Split-Path -Leaf $PrimaryAsset
     $PrimarySha = (Get-FileHash -Algorithm SHA256 -LiteralPath $PrimaryAsset).Hash.ToLowerInvariant()
+    $CommitSha = if ($env:GITHUB_SHA) { $env:GITHUB_SHA } else { "" }
+    $RunId = if ($env:GITHUB_RUN_ID) { $env:GITHUB_RUN_ID } else { "" }
     $Manifest = [ordered]@{
         version              = $Version
         download_url         = "$RepoUrl/releases/download/v$Version/$PrimaryName"
         sha256               = $PrimarySha
         file_name            = $PrimaryName
         require_authenticode = $false
-        release_notes_en     = "SpaceMeter v$Version release"
-        release_notes_vi     = "Bản phát hành SpaceMeter v$Version"
+        commit_sha           = $CommitSha
+        workflow_run_id      = $RunId
+        release_notes_en     = "SpaceMeter v$Version automated GitHub Actions release"
+        release_notes_vi     = "Bản phát hành tự động SpaceMeter v$Version từ GitHub Actions"
     }
     $ManifestJson = $Manifest | ConvertTo-Json -Depth 4
     Set-Content -Path (Join-Path $DistDir "release-manifest.json") -Value $ManifestJson -Encoding UTF8
+
+    $WingetTemplate = Get-Content "packaging\winget\SpaceMeter.SpaceMeter.installer.yaml" -Raw
+    $WingetOut = $WingetTemplate -replace 'PackageVersion:\s*[^\r\n]+', "PackageVersion: $Version"
+    $WingetOut = $WingetOut -replace 'v0\.1\.0', "v$Version"
+    $WingetOut = $WingetOut -replace 'InstallerSha256:\s*[0-9a-fA-F]+', "InstallerSha256: $($PrimarySha.ToUpperInvariant())"
+    Set-Content -Path (Join-Path $DistDir "SpaceMeter.SpaceMeter.installer.yaml") -Value $WingetOut -Encoding UTF8
 
     $Sums = Get-ChildItem $DistDir -File | ForEach-Object {
         $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
         "$h  $($_.Name)"
     }
     Set-Content -Path (Join-Path $DistDir "SHA256SUMS") -Value ($Sums -join "`n") -Encoding UTF8
-    Write-Host "==> Release artifacts packaged in $DistDir" -ForegroundColor Green
+    Write-Host "==> Release artifacts packaged in $DistDir (primary: $PrimaryName)" -ForegroundColor Green
 }
 finally {
     Pop-Location

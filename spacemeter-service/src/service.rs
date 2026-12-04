@@ -4,7 +4,8 @@ use crate::scheduler::MultiVolumeScheduler;
 use spacemeter_core::ipc::DEFAULT_PIPE_NAME;
 use spacemeter_core::{
     default_config_path, default_data_dir, default_rules_path, enumerate_fixed_ntfs_volumes, AppConfig,
-    BackgroundPriorityGuard, CoreError, NtfsBackend, PathExcluder, Result, RootCauseMatcher, Storage,
+    BackgroundPriorityGuard, CoreError, NtfsBackend, PathExcluder, Result, RootCauseMatcher, SemVer, Storage,
+    SystemCurlTransport, UpdateManager, DEFAULT_MANIFEST_URL,
 };
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +70,11 @@ pub fn uninstall_service() -> Result<()> {
 pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<()> {
     let _bg_guard = BackgroundPriorityGuard::enter_process_background();
     let data_dir = default_data_dir();
+    let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer { major: 0, minor: 1, patch: 0 });
+    let startup_updater = UpdateManager::new(SystemCurlTransport, DEFAULT_MANIFEST_URL, current_ver, &data_dir);
+    if startup_updater.launch_verified_installer_if_pending().ok().flatten().is_some() {
+        return Ok(());
+    }
     let db_path = data_dir.join("spacemeter.db");
     let config_path = default_config_path();
     let config = AppConfig::load_or_default(&config_path);
