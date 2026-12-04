@@ -80,6 +80,11 @@ impl PathExcluder {
         false
     }
 
+    /// Returns true if either `full_path` is under an excluded prefix or `file_name` is an internal DB file.
+    pub fn is_excluded_entry(&self, full_path: &str, file_name: &str) -> bool {
+        self.is_excluded(full_path) || is_internal_spacemeter_file(file_name)
+    }
+
     /// Filters out baseline entries whose resolved paths lie under excluded prefixes.
     pub fn filter_baseline_entries(&self, drive_letter: &str, entries: Vec<FrnEntry>) -> Vec<FrnEntry> {
         let lookup: HashMap<Frn, (Frn, &str)> = entries.iter().map(|e| (e.frn, (e.parent_frn, e.name.as_str()))).collect();
@@ -93,6 +98,11 @@ impl PathExcluder {
             .collect();
         entries.into_iter().filter(|e| !excluded_frns.contains(&e.frn)).collect()
     }
+}
+
+fn is_internal_spacemeter_file(file_name: &str) -> bool {
+    let lower = file_name.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "spacemeter.db" | "spacemeter.db-wal" | "spacemeter.db-shm" | "spacemeter.db-journal")
 }
 
 fn resolve_in_memory_path(drive_letter: &str, target: Frn, lookup: &HashMap<Frn, (Frn, &str)>, cache: &mut HashMap<Frn, String>) -> String {
@@ -144,5 +154,8 @@ mod tests {
         let excluder = PathExcluder::with_default_data_dir();
         let db_path = default_data_dir().join("spacemeter.db");
         assert!(excluder.is_excluded(&db_path.to_string_lossy()));
+        assert!(excluder.is_excluded_entry(r"C:\spacemeter.db", "spacemeter.db"));
+        assert!(excluder.is_excluded_entry(r"C:\spacemeter.db-wal", "SpaceMeter.db-wal"));
+        assert!(!excluder.is_excluded_entry(r"C:\Work\notes.db", "notes.db"));
     }
 }

@@ -215,6 +215,9 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                 let mean_clusters = sample_clusters_sum.checked_div(sample_measured).unwrap_or(1).min(u32::MAX as u64) as u32;
                 for idx in storm.unsampled_indices {
                     let change = &changes[idx];
+                    if self.excluder.is_excluded_entry(&change.latest_name, &change.latest_name) {
+                        continue;
+                    }
                     touched_frns.insert(change.frn);
                     let old_clusters = if change.created {
                         ClusterCount(0)
@@ -354,10 +357,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             if !dirs.insert(cur) {
                 continue;
             }
-            for child in self.storage.list_children(volume_id, cur)? {
-                if child.is_dir {
-                    stack.push(child.frn);
-                }
+            for child in self.storage.list_child_dirs(volume_id, cur)? {
+                stack.push(child.frn);
             }
         }
         Ok(dirs)
@@ -368,7 +369,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let parent_for_path = if change.deleted { old_opt.as_ref().map(|o| o.parent_frn).unwrap_or(change.latest_parent) } else { change.latest_parent };
         let parent_path = self.storage.resolve_path(vol.volume_id, &vol.drive_letter, parent_for_path)?;
         let full_path = if parent_path.ends_with('\\') { format!("{parent_path}{}", change.latest_name) } else { format!(r"{parent_path}\{}", change.latest_name) };
-        if self.excluder.is_excluded(&full_path) {
+        if self.excluder.is_excluded_entry(&full_path, &change.latest_name) {
             return Ok(());
         }
         if change.deleted {
@@ -380,7 +381,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                     acc.dir_deltas.entry(old.parent_frn).or_insert((0, 0, false)).0 -= old_bytes;
                     acc.tracked_delta_bytes -= old_bytes;
                     if old_bytes as u64 >= self.config.notable_file_threshold_bytes {
-                        acc.file_events.push(FileEvent { volume_id: vol.volume_id, bucket_ts: ts, frn: old.frn, parent_frn: old.parent_frn, file_name: old.name, delta_bytes: -old_bytes, event_kind: FileEventKind::Delete, estimate_status: old.estimate_status });
+                        let del_name = if !change.latest_name.is_empty() { change.latest_name.clone() } else { old.name };
+                        acc.file_events.push(FileEvent { volume_id: vol.volume_id, bucket_ts: ts, frn: old.frn, parent_frn: old.parent_frn, file_name: del_name, delta_bytes: -old_bytes, event_kind: FileEventKind::Delete, estimate_status: old.estimate_status });
                     }
                 }
             }

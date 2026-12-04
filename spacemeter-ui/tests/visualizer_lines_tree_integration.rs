@@ -2,7 +2,8 @@ use iced::{Point, Rectangle, Size};
 use spacemeter_core::ntfs::usn::reasons;
 use spacemeter_core::{
     selection_index_range, AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder,
-    QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
+    QueryRange, RawUsnRecord, Result, RootCauseMatcher, SeriesPatchQuery, Storage, UsnJournalState, VolumeBackend,
+    VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::theme::{delta_color, GROWTH_RED, REDUCTION_GREEN};
@@ -189,8 +190,28 @@ fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_o
     assert!(!app.is_loading_any());
     assert_eq!(app.chart_selection, IndexSelection::full(25));
     assert_eq!(app.interval_report.as_ref().unwrap().tracked_delta_bytes, (80 * MIB) as i64);
+    let _ = app.update(Message::SnapshotLoaded(Ok(snap.clone())));
+    assert!(!app.is_loading_any(), "idle refresh with unchanged USN must not reload or blink");
+    let _ = app.update(Message::AutoPollTick);
+    let polled_status = client.fetch_status().unwrap();
+    let _ = app.update(Message::StatusPolled(Ok(polled_status)));
+    assert!(!app.is_loading_any(), "automatic status poll must never show loading indicator");
+    let no_change_patch = client.query_series_patch("C:", SeriesPatchQuery {
+        range: chart_range,
+        max_depth: 10,
+        bucket_count: 24,
+        since_delta_id: app.folder_series.as_ref().unwrap().cursor_delta_id,
+        since_file_id: app.folder_series.as_ref().unwrap().cursor_file_id,
+        since_snapshot_id: app.folder_series.as_ref().unwrap().cursor_snapshot_id,
+    }).unwrap();
+    let _ = app.update(Message::SeriesPatchLoaded(Ok(no_change_patch)));
+    assert!(!app.is_loading_any(), "silent patch merge must keep loading flags false");
+    let _ = app.update(Message::RefreshNow);
+    assert!(app.is_loading_any(), "manual user reload must show explicit loading feedback");
     let _ = app.update(Message::SnapshotLoaded(Ok(snap)));
-    assert!(!app.is_loading_any(), "idle 30s refresh with unchanged USN must not reload or blink");
+    let fresh_series = client.query_folder_series("C:", chart_range, 10, 24).unwrap();
+    let _ = app.update(Message::FolderSeriesLoaded(Ok(fresh_series)));
+    assert!(!app.is_loading_any());
     let _ = app.update(Message::SetMaxDepth(10));
     assert_eq!(app.max_depth, 10);
     assert!(!app.is_loading_any(), "switching L5 <-> L10 must happen instantly in RAM");

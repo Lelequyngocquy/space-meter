@@ -1,7 +1,7 @@
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse, ServiceStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    AppConfig, ConfirmSummary, FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, SyncSummary, SystemSettings,
-    TimelineBucket, UserSettings,
+    AppConfig, ConfirmSummary, FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, SeriesDeltaPatch,
+    SeriesPatchQuery, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -45,10 +45,12 @@ pub struct ServiceSnapshot {
 
 /// Dependency-inverted client contract for communicating with `SpaceMeterService`.
 pub trait ServiceClient: Send + Sync {
+    fn fetch_status(&self) -> Result<ServiceStatusDto, IpcError>;
     fn fetch_snapshot(&self) -> Result<ServiceSnapshot, IpcError>;
     fn query_interval(&self, drive: &str, range: QueryRange, folder_limit: usize, file_limit: usize) -> Result<IntervalReport, IpcError>;
     fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>, IpcError>;
     fn query_folder_series(&self, drive: &str, range: QueryRange, max_depth: usize, bucket_count: usize) -> Result<FolderSeriesReport, IpcError>;
+    fn query_series_patch(&self, drive: &str, query: SeriesPatchQuery) -> Result<SeriesDeltaPatch, IpcError>;
     fn trigger_sync(&self, drive: &str, exact: bool) -> Result<SyncSummary, IpcError>;
     fn trigger_confirm(&self, drive: &str, path: Option<String>) -> Result<ConfirmSummary, IpcError>;
     fn update_user_config(&self, settings: UserSettings) -> Result<(), IpcError>;
@@ -91,11 +93,15 @@ impl NamedPipeClient {
 }
 
 impl ServiceClient for NamedPipeClient {
+    fn fetch_status(&self) -> Result<ServiceStatusDto, IpcError> {
+        match self.call(&IpcRequest::GetStatus)? {
+            IpcResponse::Status(st) => Ok(st),
+            other => Err(IpcError::Protocol(format!("unexpected status response: {other:?}"))),
+        }
+    }
+
     fn fetch_snapshot(&self) -> Result<ServiceSnapshot, IpcError> {
-        let status = match self.call(&IpcRequest::GetStatus)? {
-            IpcResponse::Status(st) => st,
-            other => return Err(IpcError::Protocol(format!("unexpected status response: {other:?}"))),
-        };
+        let status = self.fetch_status()?;
         let config = match self.call(&IpcRequest::GetConfig)? {
             IpcResponse::Config(cfg) => cfg,
             other => return Err(IpcError::Protocol(format!("unexpected config response: {other:?}"))),
@@ -128,6 +134,14 @@ impl ServiceClient for NamedPipeClient {
         match self.call(&req)? {
             IpcResponse::FolderSeries(report) => Ok(report),
             other => Err(IpcError::Protocol(format!("unexpected folder series response: {other:?}"))),
+        }
+    }
+
+    fn query_series_patch(&self, drive: &str, query: SeriesPatchQuery) -> Result<SeriesDeltaPatch, IpcError> {
+        let req = IpcRequest::QuerySeriesPatch { drive: drive.to_string(), query };
+        match self.call(&req)? {
+            IpcResponse::SeriesPatch(patch) => Ok(patch),
+            other => Err(IpcError::Protocol(format!("unexpected series patch response: {other:?}"))),
         }
     }
 
@@ -225,6 +239,16 @@ impl<T> Future for BlockingFuture<T> {
             guard.1 = Some(cx.waker().clone());
             Poll::Pending
         }
+    }
+}
+
+/// Derives UI connection state from a lightweight status poll result.
+pub fn classify_status_result(result: &Result<ServiceStatusDto, IpcError>) -> ConnectionState {
+    match result {
+        Ok(status) if status.volumes.is_empty() => ConnectionState::InitialScanning,
+        Ok(_) => ConnectionState::Connected,
+        Err(IpcError::Offline(msg)) => ConnectionState::ServiceOffline(msg.clone()),
+        Err(err) => ConnectionState::Error(err.to_string()),
     }
 }
 

@@ -69,7 +69,7 @@ pub fn apply_retention(storage: &mut Storage, now_ts: i64, policy: &RetentionPol
     reclaim_free_pages(storage, false)?;
     let mut cap_pruned_rows = 0usize;
     if storage.db_path().is_some() {
-        while storage.db_size_bytes()? > policy.max_db_bytes {
+        while exceeds_history_cap(storage, policy)? {
             let deleted = prune_oldest_history_chunk(storage)?;
             if deleted == 0 {
                 break;
@@ -77,7 +77,7 @@ pub fn apply_retention(storage: &mut Storage, now_ts: i64, policy: &RetentionPol
             cap_pruned_rows += deleted;
             reclaim_free_pages(storage, false)?;
         }
-        if cap_pruned_rows > 0 && storage.db_size_bytes()? > policy.max_db_bytes {
+        if cap_pruned_rows > 0 && exceeds_history_cap(storage, policy)? {
             reclaim_free_pages(storage, true)?;
         }
     }
@@ -211,6 +211,16 @@ fn prune_oldest_history_chunk(storage: &mut Storage) -> Result<usize> {
     };
     tx.commit()?;
     Ok(deleted)
+}
+
+fn exceeds_history_cap(storage: &Storage, policy: &RetentionPolicy) -> Result<bool> {
+    if storage.db_size_bytes()? <= policy.max_db_bytes {
+        return Ok(false);
+    }
+    if !storage.has_frn_baseline()? {
+        return Ok(true);
+    }
+    Ok(storage.history_bytes_estimate()? > policy.max_db_bytes)
 }
 
 fn reclaim_free_pages(storage: &mut Storage, hard_compact: bool) -> Result<()> {

@@ -4,7 +4,7 @@ use crate::engine::{ConfirmSummary, SyncSummary};
 use crate::error::{CoreError, Result};
 use crate::model::QueryRange;
 use crate::ntfs::volume::{to_wide_null, OwnedHandle};
-use crate::storage::{FolderSeriesReport, IgnoreRule, IntervalReport, TimelineBucket};
+use crate::storage::{FolderSeriesReport, IgnoreRule, IntervalReport, SeriesDeltaPatch, SeriesPatchQuery, TimelineBucket};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::thread;
 use std::time::Duration;
@@ -32,6 +32,8 @@ pub struct VolumeStatusDto {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub last_hidden_delta_bytes: i64,
+    #[serde(default)]
+    pub last_delta_id: i64,
 }
 
 /// Overall background service health and tracked volume summary.
@@ -42,6 +44,10 @@ pub struct ServiceStatusDto {
     pub working_set_bytes: u64,
     pub peak_ram_bytes: u64,
     pub volumes: Vec<VolumeStatusDto>,
+    #[serde(default)]
+    pub config_rev: u64,
+    #[serde(default)]
+    pub ignore_rev: u64,
 }
 
 /// IPC request envelope sent from CLI, Tray, or UI clients to `spacemeter-service`.
@@ -63,6 +69,7 @@ pub enum IpcRequest {
     PollAlerts { since_id: i64 },
     QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
     QueryFolderSeries { drive: String, range: QueryRange, max_depth: usize, bucket_count: usize },
+    QuerySeriesPatch { drive: String, query: SeriesPatchQuery },
 }
 
 impl IpcRequest {
@@ -89,6 +96,7 @@ pub enum IpcResponse {
     Error(String),
     Timeline(Vec<TimelineBucket>),
     FolderSeries(FolderSeriesReport),
+    SeriesPatch(SeriesDeltaPatch),
 }
 
 /// Encodes a serializable message into a 4-byte LE length-prefixed postcard frame.

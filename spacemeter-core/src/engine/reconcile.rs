@@ -1,3 +1,4 @@
+use crate::engine::coalesce::is_watched_long_lived_file;
 use crate::model::{ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, VolumeInfo};
 use crate::root_cause::RootCauseMatcher;
 use std::collections::{HashMap, HashSet};
@@ -44,7 +45,8 @@ pub fn reconcile_mft_diff(
                 }
             }
             Some(old) => {
-                let changed = old.parent_frn != entry.parent_frn || old.name != entry.name || old.allocated_clusters != entry.allocated_clusters || old.hardlink_count != entry.hardlink_count || old.estimate_status != entry.estimate_status;
+                let keep_name = entry.is_dir || is_watched_long_lived_file(&entry.name);
+                let changed = old.parent_frn != entry.parent_frn || (keep_name && old.name != entry.name) || old.allocated_clusters != entry.allocated_clusters || old.hardlink_count != entry.hardlink_count || old.estimate_status != entry.estimate_status;
                 if changed {
                     upserted_frns.push(entry.clone());
                 }
@@ -74,7 +76,8 @@ pub fn reconcile_mft_diff(
                 dir_deltas.entry(old.parent_frn).or_default().0 -= old_bytes;
                 tracked_delta_bytes -= old_bytes;
                 if old_bytes as u64 >= notable_file_threshold {
-                    file_events.push(FileEvent { volume_id, bucket_ts, frn: old.frn, parent_frn: old.parent_frn, file_name: old.name.clone(), delta_bytes: -old_bytes, event_kind: FileEventKind::Delete, estimate_status: EstimateStatus::Exact });
+                    let del_name = if !old.name.is_empty() { old.name.clone() } else { format!("file#{}", old.frn.mft_index()) };
+                    file_events.push(FileEvent { volume_id, bucket_ts, frn: old.frn, parent_frn: old.parent_frn, file_name: del_name, delta_bytes: -old_bytes, event_kind: FileEventKind::Delete, estimate_status: EstimateStatus::Exact });
                 }
             }
         }

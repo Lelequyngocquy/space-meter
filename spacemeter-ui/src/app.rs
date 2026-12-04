@@ -5,7 +5,8 @@ use crate::format::{
 };
 use crate::i18n::{strings, toggle_language};
 use crate::ipc_client::{
-    classify_snapshot_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot,
+    classify_snapshot_result, classify_status_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient,
+    ServiceClient, ServiceSnapshot,
 };
 use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_panel_loading};
 use crate::root_cause_view::{
@@ -24,9 +25,10 @@ use iced::widget::{button, column, container, pick_list, row, scrollable, space,
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    build_grid_timestamps, default_rules_path, derive_interval_report, enumerate_fixed_ntfs_volumes,
+    apply_series_patch, build_grid_timestamps, default_rules_path, derive_interval_report, enumerate_fixed_ntfs_volumes,
     normalize_drive_letter, selection_index_range, AppConfig, AppLanguage, AutoUpdateMode, ConfirmSummary,
-    FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SyncSummary,
+    FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, RootCauseMatcher, SeriesDeltaPatch, SeriesPatchQuery,
+    SyncSummary,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -75,10 +77,13 @@ impl fmt::Display for DriveChoice {
 #[derive(Debug, Clone)]
 pub enum Message {
     RefreshNow,
+    AutoPollTick,
     LoadingTick,
+    StatusPolled(Result<ServiceStatusDto, IpcError>),
     SnapshotLoaded(Result<ServiceSnapshot, IpcError>),
     IntervalLoaded(Result<IntervalReport, IpcError>),
     FolderSeriesLoaded(Result<FolderSeriesReport, IpcError>),
+    SeriesPatchLoaded(Result<SeriesDeltaPatch, IpcError>),
     SwitchView(ActiveView),
     SelectDrive(DriveChoice),
     SelectPreset(TimelinePreset),
@@ -129,6 +134,7 @@ pub struct DriveSyncSig {
     pub last_usn: i64,
     pub last_sync_ts: i64,
     pub estimated_entries: u64,
+    pub last_delta_id: i64,
 }
 
 /// Root `iced` application state matching the Fluent Dark mockup in `docs/ui.txt`.
@@ -143,6 +149,8 @@ pub struct SpaceMeterApp {
     pub ignore_rules: Vec<IgnoreRule>,
     pub selected_drive: Option<String>,
     pub loaded_drive_sig: Option<DriveSyncSig>,
+    pub loaded_config_rev: u64,
+    pub loaded_ignore_rev: u64,
     pub force_next_reload: bool,
     pub max_depth: usize,
     pub tree_expanded_paths: HashSet<String>,
@@ -200,6 +208,8 @@ impl SpaceMeterApp {
             ignore_rules: Vec::new(),
             selected_drive,
             loaded_drive_sig: None,
+            loaded_config_rev: 0,
+            loaded_ignore_rev: 0,
             force_next_reload: false,
             max_depth: 5,
             tree_expanded_paths: HashSet::new(),
@@ -275,7 +285,7 @@ impl SpaceMeterApp {
             ConnectionState::InitialScanning | ConnectionState::Connecting | ConnectionState::ServiceOffline(_) => 2,
             ConnectionState::Error(_) => 5,
         };
-        let poll = iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::RefreshNow);
+        let poll = iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::AutoPollTick);
         if self.is_loading_any() {
             let anim = iced::time::every(Duration::from_millis(80)).map(|_| Message::LoadingTick);
             Subscription::batch([poll, anim])
@@ -311,6 +321,8 @@ impl SpaceMeterApp {
                     self.settings_draft = SettingsDraft::from_config(&snap.config);
                     self.settings_hydrated = true;
                 }
+                self.loaded_config_rev = snap.status.config_rev;
+                self.loaded_ignore_rev = snap.status.ignore_rev;
                 self.status = Some(snap.status);
                 self.config = snap.config;
                 self.ignore_rules = snap.ignore_rules;
@@ -371,17 +383,18 @@ impl SpaceMeterApp {
             last_usn: vol.last_usn,
             last_sync_ts: vol.last_sync_ts,
             estimated_entries: vol.estimated_entries,
+            last_delta_id: vol.last_delta_id,
         })
     }
 
-    fn reload_active_drive_data(&mut self) -> Task<Message> {
+    fn reload_active_drive_data(&mut self, show_loading: bool) -> Task<Message> {
         let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
         self.loaded_drive_sig = self.current_drive_sync_sig();
         self.force_next_reload = false;
         let segments = self.active_segment_count();
-        if self.folder_series.is_none() {
+        if show_loading || self.folder_series.is_none() {
             self.is_loading_timeline = true;
-            if self.interval_report.is_none() && !self.chart_selection.is_single_point() {
+            if show_loading || (self.interval_report.is_none() && !self.chart_selection.is_single_point()) {
                 self.is_loading_interval = true;
             }
         }
@@ -389,31 +402,93 @@ impl SpaceMeterApp {
         fetch_folder_series_task(self.client.clone(), drive, self.overview_range, 10, segments)
     }
 
+    fn apply_status_only(&mut self, status: ServiceStatusDto) {
+        if self.selected_drive.is_none() || !status.volumes.iter().any(|v| Some(&v.drive_letter) == self.selected_drive.as_ref()) {
+            self.selected_drive = status.volumes.first().map(|v| v.drive_letter.clone());
+        }
+        for vol in &status.volumes {
+            let norm = normalize_drive_letter(&vol.drive_letter);
+            if !self.available_drives.contains(&norm) {
+                self.available_drives.push(norm);
+            }
+        }
+        self.available_drives.sort();
+        self.status = Some(status);
+    }
+
     /// Handles UI events and async IPC completions.
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::RefreshNow => {
+                self.force_next_reload = true;
                 if matches!(self.connection, ConnectionState::ServiceOffline(_) | ConnectionState::Error(_)) {
                     self.connection = ConnectionState::Connecting;
+                } else {
+                    self.is_loading_timeline = true;
+                    if !self.chart_selection.is_single_point() {
+                        self.is_loading_interval = true;
+                    }
                 }
                 fetch_snapshot_task(self.client.clone())
+            }
+            Message::AutoPollTick => {
+                if self.connection == ConnectionState::Connected && self.status.is_some() {
+                    fetch_status_task(self.client.clone())
+                } else {
+                    fetch_snapshot_task(self.client.clone())
+                }
             }
             Message::LoadingTick => {
                 self.loading_phase = advance_loading_phase(self.loading_phase);
                 Task::none()
             }
+            Message::StatusPolled(result) => {
+                self.now_ts = unix_now();
+                self.connection = classify_status_result(&result);
+                let Ok(status) = result else { return Task::none(); };
+                let meta_changed = status.config_rev != self.loaded_config_rev || status.ignore_rev != self.loaded_ignore_rev;
+                self.apply_status_only(status);
+                if meta_changed {
+                    return fetch_snapshot_task(self.client.clone());
+                }
+                if self.connection != ConnectionState::Connected {
+                    return Task::none();
+                }
+                let sig = self.current_drive_sync_sig();
+                if self.folder_series.is_none() {
+                    return self.reload_active_drive_data(false);
+                }
+                if sig == self.loaded_drive_sig {
+                    return Task::none();
+                }
+                self.loaded_drive_sig = sig;
+                let Some(drive) = self.selected_drive.clone() else { return Task::none(); };
+                let Some(series) = self.folder_series.as_ref() else { return Task::none(); };
+                let query = SeriesPatchQuery {
+                    range: series.range,
+                    max_depth: series.max_depth,
+                    bucket_count: series.point_timestamps.len().saturating_sub(1).max(1),
+                    since_delta_id: series.cursor_delta_id,
+                    since_file_id: series.cursor_file_id,
+                    since_snapshot_id: series.cursor_snapshot_id,
+                };
+                fetch_series_patch_task(self.client.clone(), drive, query)
+            }
             Message::SnapshotLoaded(result) => {
                 self.apply_snapshot(result);
                 if self.connection == ConnectionState::Connected {
                     let sig = self.current_drive_sync_sig();
-                    let needs_reload = self.force_next_reload || self.folder_series.is_none() || sig != self.loaded_drive_sig;
+                    let manual_or_initial = self.force_next_reload || self.folder_series.is_none();
+                    let needs_reload = manual_or_initial || sig != self.loaded_drive_sig;
                     if needs_reload {
                         if self.folder_series.is_some() && self.timeline_preset != TimelinePreset::Custom {
                             let chart_r = self.timeline_preset.chart_range(self.now_ts);
                             self.overview_range = chart_r;
                         }
-                        self.reload_active_drive_data()
+                        self.reload_active_drive_data(manual_or_initial)
                     } else {
+                        self.is_loading_interval = false;
+                        self.is_loading_timeline = false;
                         Task::none()
                     }
                 } else {
@@ -469,6 +544,21 @@ impl SpaceMeterApp {
                 }
                 Task::none()
             }
+            Message::SeriesPatchLoaded(res) => {
+                let Ok(patch) = res else { return Task::none(); };
+                if patch.requires_full_reload {
+                    if self.timeline_preset != TimelinePreset::Custom {
+                        self.overview_range = self.timeline_preset.chart_range(self.now_ts);
+                    }
+                    return self.reload_active_drive_data(false);
+                }
+                if let Some(series) = self.folder_series.as_mut() {
+                    if apply_series_patch(series, &patch) {
+                        self.interval_report = derive_interval_report(series, self.chart_selection.x1, self.chart_selection.x2);
+                    }
+                }
+                Task::none()
+            }
             Message::SwitchView(view) => {
                 self.active_view = view;
                 Task::none()
@@ -482,7 +572,7 @@ impl SpaceMeterApp {
                 self.hidden_series.clear();
                 let pt_count = self.active_segment_count() + 1;
                 self.chart_selection = IndexSelection::full(pt_count);
-                self.reload_active_drive_data()
+                self.reload_active_drive_data(true)
             }
             Message::SelectPreset(preset) => {
                 self.now_ts = unix_now();
@@ -494,7 +584,7 @@ impl SpaceMeterApp {
                 self.folder_series = None;
                 self.interval_report = None;
                 self.chart_selection = IndexSelection::full(preset.point_count());
-                self.reload_active_drive_data()
+                self.reload_active_drive_data(true)
             }
             Message::ChartSelectionChanged(sel) => {
                 let points = self.active_point_timestamps();
@@ -994,6 +1084,10 @@ fn v_divider<'a>() -> Element<'a, Message> {
     container(space::vertical()).width(Length::Fixed(1.0)).height(Length::Fixed(28.0)).style(divider_style).into()
 }
 
+fn fetch_status_task(client: NamedPipeClient) -> Task<Message> {
+    Task::perform(spawn_blocking(move || client.fetch_status()), Message::StatusPolled)
+}
+
 fn fetch_snapshot_task(client: NamedPipeClient) -> Task<Message> {
     Task::perform(spawn_blocking(move || client.fetch_snapshot()), Message::SnapshotLoaded)
 }
@@ -1004,6 +1098,10 @@ fn fetch_interval_task(client: NamedPipeClient, drive: String, range: QueryRange
 
 fn fetch_folder_series_task(client: NamedPipeClient, drive: String, range: QueryRange, max_depth: usize, segments: usize) -> Task<Message> {
     Task::perform(spawn_blocking(move || client.query_folder_series(&drive, range, max_depth, segments)), Message::FolderSeriesLoaded)
+}
+
+fn fetch_series_patch_task(client: NamedPipeClient, drive: String, query: SeriesPatchQuery) -> Task<Message> {
+    Task::perform(spawn_blocking(move || client.query_series_patch(&drive, query)), Message::SeriesPatchLoaded)
 }
 
 fn unix_now() -> i64 {

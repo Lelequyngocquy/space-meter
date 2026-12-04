@@ -1,7 +1,7 @@
 use spacemeter_core::{
-    derive_interval_report, selection_index_range, truncate_path_to_depth, ClusterCount, EstimateStatus, FileEvent,
-    FileEventKind, FolderDelta, Frn, FrnEntry, QueryRange, Storage, SyncCommitBatch, SyncKind, VolumeInfo,
-    VolumeSnapshot,
+    apply_series_patch, derive_interval_report, selection_index_range, truncate_path_to_depth, ClusterCount,
+    EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, QueryRange, SeriesPatchQuery, Storage,
+    SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
 };
 use std::time::Instant;
 use tempfile::tempdir;
@@ -191,4 +191,46 @@ fn reconstructs_real_folder_point_sizes_matching_interval_queries_across_any_x1_
             }
         }
     }
+}
+
+#[test]
+fn slim_frn_v4_omits_regular_file_names_and_incremental_series_patch_matches_full_query() {
+    let dir = tempdir().unwrap();
+    let mut storage = Storage::open(dir.path().join("patch_v4.db")).unwrap();
+    let mib_clusters = (1_048_576 / 4096) as u32;
+    let baseline = vec![
+        FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(10), parent_frn: Frn(5), name: "Docker".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(11), parent_frn: Frn(10), name: "ext4.vhdx".to_string(), allocated_clusters: ClusterCount(10 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(12), parent_frn: Frn(10), name: "ordinary_file.txt".to_string(), allocated_clusters: ClusterCount(2 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+    ];
+    let vol_id = storage.replace_baseline(&sample_volume(), &baseline, &sample_snapshot(0, 1000, 0, 0, SyncKind::Scheduled)).unwrap();
+    assert_eq!(storage.get_frn(vol_id, Frn(10)).unwrap().unwrap().name, "Docker");
+    assert_eq!(storage.get_frn(vol_id, Frn(11)).unwrap().unwrap().name, "ext4.vhdx");
+    assert_eq!(storage.get_frn(vol_id, Frn(12)).unwrap().unwrap().name, "");
+    let chart_range = QueryRange::new(1000, 5000).unwrap();
+    let mut patched = storage.query_folder_series(vol_id, chart_range, 10, 4).unwrap();
+    let noop_patch = storage.query_series_patch(vol_id, SeriesPatchQuery { range: chart_range, max_depth: 10, bucket_count: 4, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
+    assert!(noop_patch.is_empty());
+    assert!(!apply_series_patch(&mut patched, &noop_patch));
+    let growth_batch = SyncCommitBatch {
+        volume_id: vol_id,
+        journal_id: 9001,
+        new_last_usn: 2000,
+        sync_ts: 3200,
+        upserted_frns: vec![FrnEntry { frn: Frn(11), parent_frn: Frn(10), name: "ext4.vhdx".to_string(), allocated_clusters: ClusterCount(18 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 }],
+        deleted_frns: vec![],
+        folder_deltas: vec![FolderDelta { volume_id: vol_id, bucket_ts: 3200, tier: 0, dir_frn: Frn(10), path_hint: r"C:\Docker".to_string(), delta_bytes: 8 * 1_048_576, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None }],
+        file_events: vec![FileEvent { volume_id: vol_id, bucket_ts: 3200, frn: Frn(11), parent_frn: Frn(10), file_name: "ext4.vhdx".to_string(), delta_bytes: 8 * 1_048_576, event_kind: FileEventKind::Grow, estimate_status: EstimateStatus::Exact }],
+        snapshot: sample_snapshot(vol_id, 3200, 8 * 1_048_576, 0, SyncKind::Live),
+    };
+    storage.commit_sync_batch(&growth_batch).unwrap();
+    let patch = storage.query_series_patch(vol_id, SeriesPatchQuery { range: chart_range, max_depth: 10, bucket_count: 4, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
+    assert!(!patch.requires_full_reload && !patch.is_empty());
+    assert!(apply_series_patch(&mut patched, &patch));
+    let full = storage.query_folder_series(vol_id, chart_range, 10, 4).unwrap();
+    assert_eq!(patched.series[0].point_sizes, full.series[0].point_sizes);
+    assert_eq!(patched.all_folders[0].point_sizes, full.all_folders[0].point_sizes);
+    assert_eq!(patched.tracked_delta_bytes, full.tracked_delta_bytes);
+    assert_eq!(derive_interval_report(&patched, 0, 4).unwrap().tracked_delta_bytes, derive_interval_report(&full, 0, 4).unwrap().tracked_delta_bytes);
 }

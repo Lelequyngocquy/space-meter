@@ -8,7 +8,7 @@ use spacemeter_core::{
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,6 +36,8 @@ pub struct ServiceRuntime<B: VolumeBackend, I: IdleDetector> {
     pub config_path: PathBuf,
     cached_config: Mutex<AppConfig>,
     cached_status: Mutex<Option<ServiceStatusDto>>,
+    config_rev: AtomicU64,
+    ignore_rev: AtomicU64,
     alerts: Mutex<VecDeque<AlertEvent>>,
 }
 
@@ -48,6 +50,8 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
             config_path,
             cached_config: Mutex::new(initial_cfg),
             cached_status: Mutex::new(None),
+            config_rev: AtomicU64::new(1),
+            ignore_rev: AtomicU64::new(1),
             alerts: Mutex::new(VecDeque::new()),
         }
     }
@@ -96,10 +100,14 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
             IpcRequest::Ping => Ok(IpcResponse::Pong { version: env!("CARGO_PKG_VERSION").to_string() }),
             IpcRequest::GetStatus => {
                 let (ws, peak) = current_process_memory_bytes();
+                let cfg_rev = self.config_rev.load(Ordering::Relaxed);
+                let ign_rev = self.ignore_rev.load(Ordering::Relaxed);
                 let Some(sched) = self.try_lock_scheduler_briefly(Duration::from_millis(150)) else {
                     if let Some(mut cached) = self.cached_status.lock().unwrap().clone() {
                         cached.working_set_bytes = ws;
                         cached.peak_ram_bytes = peak;
+                        cached.config_rev = cfg_rev;
+                        cached.ignore_rev = ign_rev;
                         return Ok(IpcResponse::Status(cached));
                     }
                     return Ok(IpcResponse::Status(ServiceStatusDto {
@@ -108,6 +116,8 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                         working_set_bytes: ws,
                         peak_ram_bytes: peak,
                         volumes: Vec::new(),
+                        config_rev: cfg_rev,
+                        ignore_rev: ign_rev,
                     }));
                 };
                 let vols = sched.storage().list_volumes()?;
@@ -115,6 +125,7 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 for vol in vols {
                     let (files, directories, cached_alloc, estimated_entries) = sched.storage().fast_volume_stats(vol.volume_id)?;
                     let snap = sched.storage().latest_snapshot(vol.volume_id)?;
+                    let (last_delta_id, _, _) = sched.storage().history_cursors(vol.volume_id)?;
                     let total_bytes = snap.as_ref().map(|s| s.total_bytes).unwrap_or(0);
                     let free_bytes = snap.as_ref().map(|s| s.free_bytes).unwrap_or(0);
                     let allocated_bytes = if cached_alloc > 0 { cached_alloc } else { total_bytes.saturating_sub(free_bytes) };
@@ -129,6 +140,7 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                         total_bytes,
                         free_bytes,
                         last_hidden_delta_bytes: snap.as_ref().map(|s| s.hidden_delta_bytes).unwrap_or(0),
+                        last_delta_id,
                     });
                 }
                 let dto = ServiceStatusDto {
@@ -137,6 +149,8 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                     working_set_bytes: ws,
                     peak_ram_bytes: peak,
                     volumes: dto_vols,
+                    config_rev: cfg_rev,
+                    ignore_rev: ign_rev,
                 };
                 if !dto.volumes.is_empty() {
                     *self.cached_status.lock().unwrap() = Some(dto.clone());
@@ -164,6 +178,13 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 let report = sched.storage().query_folder_series(vol.volume_id, range, max_depth, bucket_count)?;
                 Ok(IpcResponse::FolderSeries(report))
             }
+            IpcRequest::QuerySeriesPatch { drive, query } => {
+                let sched = self.scheduler.lock().unwrap();
+                let norm = normalize_drive_letter(&drive);
+                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
+                let patch = sched.storage().query_series_patch(vol.volume_id, query)?;
+                Ok(IpcResponse::SeriesPatch(patch))
+            }
             IpcRequest::TriggerSync { drive, exact } => {
                 let mut sched = self.scheduler.lock().unwrap();
                 let (summary, alerts) = sched.trigger_live_sync(&drive, exact, now)?;
@@ -189,11 +210,13 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
             IpcRequest::AddIgnoreRule { pattern, ttl_secs } => {
                 let mut sched = self.scheduler.lock().unwrap();
                 sched.storage_mut().add_ignore_rule(&pattern, now, ttl_secs)?;
+                self.ignore_rev.fetch_add(1, Ordering::Relaxed);
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::RemoveIgnoreRule { pattern } => {
                 let mut sched = self.scheduler.lock().unwrap();
                 let _ = sched.storage_mut().remove_ignore_rule(&pattern)?;
+                self.ignore_rev.fetch_add(1, Ordering::Relaxed);
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::GetConfig => Ok(IpcResponse::Config(self.cached_config.lock().unwrap().clone())),
@@ -204,6 +227,7 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 cfg.save(&self.config_path)?;
                 *self.cached_config.lock().unwrap() = cfg.clone();
                 sched.set_config(cfg);
+                self.config_rev.fetch_add(1, Ordering::Relaxed);
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::UpdateSystemConfig { settings } => {
@@ -213,6 +237,7 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 cfg.save(&self.config_path)?;
                 *self.cached_config.lock().unwrap() = cfg.clone();
                 sched.set_config(cfg);
+                self.config_rev.fetch_add(1, Ordering::Relaxed);
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::PollAlerts { since_id } => {
