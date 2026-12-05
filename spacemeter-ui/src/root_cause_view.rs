@@ -8,7 +8,8 @@ use crate::theme::{
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 use spacemeter_core::{
-    AppLanguage, EstimateStatus, FileEvent, FileEventKind, IntervalReport, RootCauseCategory, RootCauseMatcher,
+    files_in_branch_interval, AppLanguage, EstimateStatus, FileEvent, FileEventKind, IntervalReport,
+    RootCauseCategory, RootCauseMatcher, ScopedFileEvent,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -85,10 +86,11 @@ pub fn folder_ignore_pattern(path: &str) -> String {
     format!("{clean}\\**")
 }
 
-/// Resolves the bilingual root cause, sub-paths, and notable files for a clicked Line or Tree branch.
+/// Resolves the bilingual root cause, sub-paths, and notable files for a clicked Line or Delta row.
 pub fn resolve_root_cause_detail(
     target: &InspectedTarget,
     report: Option<&IntervalReport>,
+    scoped_files: Option<&[ScopedFileEvent]>,
     matcher: &RootCauseMatcher,
     lang: AppLanguage,
 ) -> RootCauseDetail {
@@ -125,9 +127,11 @@ pub fn resolve_root_cause_detail(
     }
     subpaths.sort_by_key(|a| std::cmp::Reverse(a.1.unsigned_abs()));
     subpaths.truncate(6);
-    let notable_files: Vec<FileEvent> = report
-        .map(|rep| rep.top_files.iter().filter(|ev| matched_frns.contains(&ev.parent_frn.0)).take(10).cloned().collect())
-        .unwrap_or_default();
+    let notable_files: Vec<FileEvent> = match (report, scoped_files) {
+        (Some(rep), Some(files)) => files_in_branch_interval(files, rep.range, path, 10),
+        (Some(rep), None) => rep.top_files.iter().filter(|ev| matched_frns.contains(&ev.parent_frn.0)).take(10).cloned().collect(),
+        (None, _) => Vec::new(),
+    };
     let rule = best_rule_id.as_deref().and_then(|id| matcher.rule_by_id(id)).or_else(|| matcher.match_path(path));
     let (rule_id, accent, title, safe_hint) = if let Some(r) = rule {
         let t = if lang == AppLanguage::Vi { r.title_vi.clone() } else { r.title_en.clone() };
@@ -172,7 +176,7 @@ const fn category_accent(cat: RootCauseCategory) -> Color {
 }
 
 /// Renders the click-to-inspect Root-Cause Detail Drawer docked below the drive visualizers.
-pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
+pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
     let s = strings(lang);
     let mut header = row![
         text("●").size(13).color(detail.accent),
@@ -235,6 +239,9 @@ pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, is_confirming: bool, 
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        if can_drill_into {
+            actions = actions.push(button(text(format!("{} →", s.btn_drill_into)).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::DrillDownFolder(p.clone())));
+        }
         if detail.has_estimated {
             let mut confirm_btn = button(text(if is_confirming { s.btn_confirming } else { s.btn_confirm_exact }).size(12)).padding([5, 10]).style(amber_button);
             if !is_confirming {
@@ -279,6 +286,7 @@ mod tests {
         let detail = resolve_root_cause_detail(
             &InspectedTarget::Folder { drive: "D:".to_string(), path: r"D:\App\target".to_string() },
             Some(&report),
+            None,
             &matcher,
             AppLanguage::Vi,
         );

@@ -35,6 +35,8 @@ pub struct VolumeStatusDto {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub last_hidden_delta_bytes: i64,
+    #[serde(default)]
+    pub last_delta_id: i64,
 }
 
 /// Overall background service health and tracked volume summary.
@@ -45,6 +47,10 @@ pub struct ServiceStatusDto {
     pub working_set_bytes: u64,
     pub peak_ram_bytes: u64,
     pub volumes: Vec<VolumeStatusDto>,
+    #[serde(default)]
+    pub config_rev: u64,
+    #[serde(default)]
+    pub ignore_rev: u64,
 }
 
 /// IPC request envelope sent from CLI, Tray, or UI clients to `spacemeter-service`.

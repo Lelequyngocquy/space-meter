@@ -12,7 +12,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
-use spacemeter_core::{truncate_path_to_depth, AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport};
+use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport};
 use std::collections::HashMap;
 
 /// Normalized leaf tile rendered inside `Delta Treemap (Space Change %)`.
@@ -35,27 +35,28 @@ pub struct TreemapRect {
     pub rank_ratio: f32,
 }
 
-/// Builds deduplicated depth-rolled `TreemapItem` entries sorted by `|Delta Change|` descending.
-pub fn build_treemap_items(folders: &[AggregatedFolderDelta], max_depth: usize) -> Vec<TreemapItem> {
-    let mut grouped: HashMap<String, (i64, bool)> = HashMap::new();
+/// Builds deduplicated single-level `TreemapItem` entries sorted by `|Delta Change|` descending.
+pub fn build_treemap_items(folders: &[AggregatedFolderDelta], current_path: &str, direct_label: &str) -> Vec<TreemapItem> {
+    let mut grouped: HashMap<String, (String, String, i64, bool)> = HashMap::new();
     for f in folders {
         if f.delta_bytes == 0 {
             continue;
         }
-        let key = truncate_path_to_depth(&f.path_hint, max_depth.clamp(1, 20));
-        if key.is_empty() {
-            continue;
-        }
-        let entry = grouped.entry(key).or_insert((0, false));
-        entry.0 = entry.0.saturating_add(f.delta_bytes);
+        let lower_key = f.path_hint.to_ascii_lowercase();
+        let is_direct = f.path_hint.eq_ignore_ascii_case(current_path);
+        let entry = grouped.entry(lower_key).or_insert_with(|| {
+            let label = if is_direct { direct_label.to_string() } else { short_treemap_label(&f.path_hint) };
+            (f.path_hint.clone(), label, 0, false)
+        });
+        entry.2 = entry.2.saturating_add(f.delta_bytes);
         if f.estimate_status == EstimateStatus::Estimated {
-            entry.1 = true;
+            entry.3 = true;
         }
     }
     let mut items: Vec<TreemapItem> = grouped
-        .into_iter()
-        .filter(|(_, (delta, _))| *delta != 0)
-        .map(|(path, (delta_bytes, is_estimated))| TreemapItem { label: short_treemap_label(&path), path, delta_bytes, is_estimated })
+        .into_values()
+        .filter(|(_, _, delta, _)| *delta != 0)
+        .map(|(path, label, delta_bytes, is_estimated)| TreemapItem { path, label, delta_bytes, is_estimated })
         .collect();
     items.sort_by(|a, b| b.delta_bytes.unsigned_abs().cmp(&a.delta_bytes.unsigned_abs()).then_with(|| a.path.cmp(&b.path)));
     items.truncate(28);
@@ -108,12 +109,7 @@ fn partition_tiles(items: &[&TreemapItem], rect: Rectangle, max_mag: f32, out: &
 }
 
 fn short_treemap_label(path: &str) -> String {
-    let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
-    if parts.len() >= 2 {
-        format!("{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        path.to_string()
-    }
+    path.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(path).to_string()
 }
 
 fn tile_color(delta_bytes: i64, rank_ratio: f32, hovered: bool) -> Color {
@@ -212,26 +208,26 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Props passed into `view_delta_treemap_panel` for clean rendering.
+/// Props passed into `view_delta_treemap_panel` for clean single-level rendering.
 pub struct DeltaTreemapProps<'a> {
     pub drive: &'a str,
+    pub current_path: &'a str,
     pub report: Option<&'a IntervalReport>,
     pub is_single_point: bool,
     pub is_loading: bool,
     pub loading_phase: f32,
-    pub max_depth: usize,
     pub selected_path: Option<&'a str>,
     pub lang: AppLanguage,
 }
 
-/// Renders the right-side `Delta Treemap (Space Change %)` panel matching `docs/ui.txt`.
+/// Renders the right-side `Delta Treemap (Space Change %)` panel scoped strictly to the active level.
 pub fn view_delta_treemap_panel<'a>(props: DeltaTreemapProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
     let title = text(s.treemap_panel_title).size(15).color(INK_PRIMARY);
     let items = if props.is_single_point {
         Vec::new()
     } else {
-        props.report.map(|r| build_treemap_items(&r.top_folders, props.max_depth)).unwrap_or_default()
+        props.report.map(|r| build_treemap_items(&r.top_folders, props.current_path, s.label_direct_files)).unwrap_or_default()
     };
     let body: Element<'a, Message> = if props.is_single_point {
         container(text(s.fallback_single_point_hint).size(12).color(INK_MUTED)).padding(12).center_x(Length::Fill).center_y(Length::Fill).into()
@@ -280,8 +276,9 @@ mod tests {
             AggregatedFolderDelta { dir_frn: Frn(1), path_hint: r"C:\Docker\wsl".to_string(), delta_bytes: 8_100_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
             AggregatedFolderDelta { dir_frn: Frn(2), path_hint: r"C:\Windows\SoftwareDistribution".to_string(), delta_bytes: -1_900_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
         ];
-        let items = build_treemap_items(&folders, 5);
+        let items = build_treemap_items(&folders, r"C:\", "[Files]");
         assert_eq!(items.len(), 2);
+        assert_eq!(items[0].label, "wsl");
         let rects = compute_treemap_layout(&items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 300.0)));
         assert_eq!(rects.len(), 2);
         let a0 = rects[0].rect.width * rects[0].rect.height;

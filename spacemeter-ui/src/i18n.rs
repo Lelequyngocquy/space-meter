@@ -19,10 +19,12 @@ pub struct Strings {
     pub chart_net_delta: &'static str,
     pub chart_scale_linear: &'static str,
     pub chart_scale_log: &'static str,
-    pub chart_depth_l5: &'static str,
-    pub chart_depth_l10: &'static str,
     pub chart_show_all_lines: &'static str,
     pub chart_no_changed_series: &'static str,
+    pub chart_click_line_hint: &'static str,
+    pub btn_back_parent: &'static str,
+    pub btn_drill_into: &'static str,
+    pub label_direct_files: &'static str,
     pub fallback_single_point_hint: &'static str,
     pub tree_panel_title: &'static str,
     pub tree_col_folder: &'static str,
@@ -118,12 +120,14 @@ const EN_STRINGS: Strings = Strings {
     chart_net_delta: "Net Delta",
     chart_scale_linear: "Linear",
     chart_scale_log: "Log",
-    chart_depth_l5: "L5",
-    chart_depth_l10: "L10",
     chart_show_all_lines: "Show all",
-    chart_no_changed_series: "No changed folders in this timeline window.",
+    chart_no_changed_series: "No changed items in this level.",
+    chart_click_line_hint: "Click line to drill down",
+    btn_back_parent: "Back",
+    btn_drill_into: "Open inside",
+    label_direct_files: "[Direct files in folder]",
     fallback_single_point_hint: "Single time mark selected (x1 = x2) — drag across 2 marks (x1 -> x2) to measure storage delta.",
-    tree_panel_title: "Delta Tree Explorer",
+    tree_panel_title: "Delta Level Breakdown",
     tree_col_folder: "Folder / Path",
     tree_col_delta: "Delta Change",
     tree_col_total_size: "Total Size",
@@ -171,7 +175,7 @@ const EN_STRINGS: Strings = Strings {
     label_est_badge: "~Est",
     label_no_changes: "No measurable disk changes in this time window.",
     root_cause_other_title: "Other Folder Activity",
-    root_cause_other_hint: "Expand this folder in Delta Tree Explorer to inspect subfolders and files >= 1 MiB.",
+    root_cause_other_hint: "Click a branch on the Line Chart or open its folder level to inspect subfolders and files >= 1 MiB.",
     root_cause_paths_label: "Top paths",
     inspector_search_placeholder: "Filter folder paths...",
     inspector_top_files: "Notable file events (>= 1 MiB)",
@@ -217,12 +221,14 @@ const VI_STRINGS: Strings = Strings {
     chart_net_delta: "Biến động ròng",
     chart_scale_linear: "Tuyến tính",
     chart_scale_log: "Log",
-    chart_depth_l5: "L5",
-    chart_depth_l10: "L10",
     chart_show_all_lines: "Hiện tất cả",
-    chart_no_changed_series: "Không có thư mục biến động trong khung thời gian này.",
+    chart_no_changed_series: "Không có mục biến động ở cấp thư mục này.",
+    chart_click_line_hint: "Nhấn vào nhánh để xem cấp con",
+    btn_back_parent: "Quay lại",
+    btn_drill_into: "Vào thư mục",
+    label_direct_files: "[Tệp trực tiếp trong thư mục]",
     fallback_single_point_hint: "Đang chọn 1 mốc thời gian (x1 = x2) — kéo chọn khoảng 2 mốc (x1 -> x2) để xem độ biến thiên.",
-    tree_panel_title: "Delta Tree Explorer",
+    tree_panel_title: "Biến động cấp hiện tại",
     tree_col_folder: "Thư mục / Đường dẫn",
     tree_col_delta: "Biến động",
     tree_col_total_size: "Dung lượng",
@@ -270,7 +276,7 @@ const VI_STRINGS: Strings = Strings {
     label_est_badge: "~Ước lượng",
     label_no_changes: "Không có biến động dung lượng đáng kể trong khung thời gian này.",
     root_cause_other_title: "Biến động thư mục khác",
-    root_cause_other_hint: "Mở rộng thư mục này trong Delta Tree Explorer để xem thư mục con và tệp biến động >= 1 MiB.",
+    root_cause_other_hint: "Nhấn trực tiếp vào nhánh trên biểu đồ đường hoặc mở thư mục con để xem các tệp >= 1 MiB.",
     root_cause_paths_label: "Đường dẫn nổi bật",
     inspector_search_placeholder: "Lọc theo đường dẫn thư mục...",
     inspector_top_files: "Tệp tin biến động nổi bật (>= 1 MiB)",
@@ -328,8 +334,8 @@ mod tests {
         assert_ne!(en.nav_visualize, vi.nav_visualize);
         assert_ne!(en.fallback_single_point_hint, vi.fallback_single_point_hint);
         assert_ne!(en.chart_no_changed_series, vi.chart_no_changed_series);
-        assert_eq!(en.chart_depth_l5, "L5");
-        assert_eq!(en.chart_depth_l10, "L10");
+        assert_eq!(en.btn_back_parent, "Back");
+        assert_eq!(vi.btn_back_parent, "Quay lại");
         assert_eq!(en.chart_scale_log, "Log");
         assert_ne!(en.chart_scale_linear, vi.chart_scale_linear);
         assert_ne!(en.chart_show_all_lines, vi.chart_show_all_lines);

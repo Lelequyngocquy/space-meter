@@ -90,8 +90,8 @@ fn root_cause_view_groups_bilingual_cards_and_executes_safe_readonly_actions() {
     let _ = app.update(Message::IntervalLoaded(Ok(report.clone())));
     let _ = app.update(Message::SelectInspectFolder { drive: "C:".to_string(), path: r"C:\Windows\SoftwareDistribution\Download".to_string() });
     assert_eq!(app.inspected_target, Some(InspectedTarget::Folder { drive: "C:".to_string(), path: r"C:\Windows\SoftwareDistribution\Download".to_string() }));
-    let detail_vi = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), &matcher, AppLanguage::Vi);
-    let detail_en = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), &matcher, AppLanguage::En);
+    let detail_vi = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), None, &matcher, AppLanguage::Vi);
+    let detail_en = resolve_root_cause_detail(app.inspected_target.as_ref().unwrap(), Some(&report), None, &matcher, AppLanguage::En);
     assert_eq!(detail_vi.rule_id, "windows_update");
     assert_eq!(detail_vi.net_delta_bytes, 1_800_000_000);
     assert_ne!(detail_vi.title, detail_en.title);

@@ -1,8 +1,8 @@
 use spacemeter_core::{
-    AppConfig, AppLanguage, AutoUpdateMode, ClusterCount, ConfirmSummary, EstimateStatus, FolderSeriesReport, Frn,
-    FrnEntry, IntervalReport, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, SeriesDeltaPatch,
-    SeriesPatchQuery, ServiceStatusDto, Storage, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
-    UsnJournalState, VolumeBackend, VolumeSpaceInfo,
+    AppConfig, AppLanguage, AutoUpdateMode, ClusterCount, ConfirmSummary, EstimateStatus, FolderLevelReport,
+    FolderSeriesReport, Frn, FrnEntry, IntervalReport, LevelDeltaPatch, LevelPatchQuery, PathExcluder, QueryRange,
+    RawUsnRecord, Result, RootCauseMatcher, SeriesDeltaPatch, SeriesPatchQuery, ServiceStatusDto, Storage,
+    SyncSummary, SystemSettings, TimelineBucket, UserSettings, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::{
@@ -72,6 +72,8 @@ impl ServiceClient for NonAdminSystemClient {
     fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> std::result::Result<Vec<TimelineBucket>, IpcError> { self.0.query_timeline(drive, range, bucket_count) }
     fn query_folder_series(&self, drive: &str, range: QueryRange, max_depth: usize, bucket_count: usize) -> std::result::Result<FolderSeriesReport, IpcError> { self.0.query_folder_series(drive, range, max_depth, bucket_count) }
     fn query_series_patch(&self, drive: &str, query: SeriesPatchQuery) -> std::result::Result<SeriesDeltaPatch, IpcError> { self.0.query_series_patch(drive, query) }
+    fn query_folder_level(&self, drive: &str, parent_path: &str, range: QueryRange, bucket_count: usize) -> std::result::Result<FolderLevelReport, IpcError> { self.0.query_folder_level(drive, parent_path, range, bucket_count) }
+    fn query_level_patch(&self, drive: &str, query: LevelPatchQuery) -> std::result::Result<LevelDeltaPatch, IpcError> { self.0.query_level_patch(drive, query) }
     fn trigger_sync(&self, drive: &str, exact: bool) -> std::result::Result<SyncSummary, IpcError> { self.0.trigger_sync(drive, exact) }
     fn trigger_confirm(&self, drive: &str, path: Option<String>) -> std::result::Result<ConfirmSummary, IpcError> { self.0.trigger_confirm(drive, path) }
     fn update_user_config(&self, settings: UserSettings) -> std::result::Result<(), IpcError> { self.0.update_user_config(settings) }

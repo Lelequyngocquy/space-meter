@@ -11,7 +11,10 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineJoin, Path, Stroke, Text};
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
-use spacemeter_core::{build_grid_timestamps, AppLanguage, FolderSeriesDto, FolderSeriesReport, QueryRange};
+use spacemeter_core::{
+    build_grid_timestamps, level_depth, normalize_level_path, AppLanguage, FolderLevelReport, FolderSeriesDto,
+    QueryRange,
+};
 use std::collections::HashSet;
 use std::fmt;
 
@@ -31,6 +34,9 @@ const NICE_HEADROOM_STEPS: [f64; 27] = [
 
 /// Fixed canvas height yielding a spacious `~350 px` Hero Multi-Line Storage Chart card.
 pub const HERO_CANVAS_HEIGHT: f32 = 290.0;
+/// Maximum pixel distance from a polyline segment to treat hover or click as hitting that line.
+pub const LINE_CLICK_HIT_RADIUS_PX: f32 = 12.0;
+const DRAG_CLICK_THRESHOLD_PX: f32 = 6.0;
 
 /// Predefined quick-select intervals defining the Hero chart span and discrete X-axis grid density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,10 +251,14 @@ enum DragKind {
 pub struct TimelineInteraction {
     drag: Option<DragKind>,
     preview: Option<IndexSelection>,
+    press_pos: Option<Point>,
+    moved_beyond_click: bool,
 }
 
-/// Hero Multi-Line Folder Storage Chart (`0 -> max + 1 GB`) with transparent `(x1 -> x2)` selection frame.
+/// Hero Multi-Line Folder Storage Chart (`0 -> max + headroom`) with `(x1 -> x2)` selection and click-to-drill.
 pub struct MultiLineStorageChart {
+    pub drive: String,
+    pub current_path: String,
     pub point_timestamps: Vec<i64>,
     pub series: Vec<FolderSeriesDto>,
     pub hidden_series: HashSet<String>,
@@ -275,41 +285,49 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 let sel_x0 = PAD_LEFT + index_to_x(self.selection.x1, n, plot_w);
                 let sel_x1 = PAD_LEFT + index_to_x(self.selection.x2, n, plot_w);
                 let span = self.selection.x2.saturating_sub(self.selection.x1);
-                let (drag, initial_preview) = if (pos.x - sel_x0).abs() <= 11.0 {
-                    (DragKind::LeftHandle, self.selection)
+                state.press_pos = Some(pos);
+                state.moved_beyond_click = false;
+                if (pos.x - sel_x0).abs() <= 11.0 {
+                    state.drag = Some(DragKind::LeftHandle);
+                    state.preview = Some(self.selection);
                 } else if (pos.x - sel_x1).abs() <= 11.0 {
-                    (DragKind::RightHandle, self.selection)
+                    state.drag = Some(DragKind::RightHandle);
+                    state.preview = Some(self.selection);
                 } else if span > 0 && span + 1 < n && pos.x > sel_x0 + 11.0 && pos.x < sel_x1 - 11.0 {
-                    (DragKind::PanInterval { anchor_idx: idx, orig_x1: self.selection.x1, span }, self.selection)
+                    state.drag = Some(DragKind::PanInterval { anchor_idx: idx, orig_x1: self.selection.x1, span });
+                    state.preview = Some(self.selection);
                 } else {
-                    (DragKind::NewInterval { anchor_idx: idx }, IndexSelection::new(idx, idx, n))
-                };
-                state.drag = Some(drag);
-                state.preview = Some(initial_preview);
-                if initial_preview != self.selection {
-                    Some(canvas::Action::publish(Message::ChartSelectionChanged(initial_preview)).and_capture())
-                } else {
-                    Some(canvas::Action::request_redraw().and_capture())
+                    state.drag = Some(DragKind::NewInterval { anchor_idx: idx });
+                    state.preview = None;
                 }
+                Some(canvas::Action::request_redraw().and_capture())
             }
             mouse::Event::CursorMoved { .. } => {
                 if let Some(drag) = state.drag {
                     if let Some(pos) = cursor.position() {
-                        let rel_x = (pos.x - bounds.x - PAD_LEFT).clamp(0.0, plot_w);
-                        let idx = x_to_nearest_index(rel_x, n, plot_w);
-                        let next = match drag {
-                            DragKind::LeftHandle => IndexSelection::new(idx, self.selection.x2, n),
-                            DragKind::RightHandle => IndexSelection::new(self.selection.x1, idx, n),
-                            DragKind::PanInterval { anchor_idx, orig_x1, span } => {
-                                let max_start = (n - 1).saturating_sub(span);
-                                let shifted = (orig_x1 as isize + idx as isize - anchor_idx as isize).clamp(0, max_start as isize) as usize;
-                                IndexSelection { x1: shifted, x2: (shifted + span).min(n - 1) }
+                        let local_pos = Point::new(pos.x - bounds.x, pos.y - bounds.y);
+                        if let Some(pp) = state.press_pos {
+                            if (local_pos.x - pp.x).hypot(local_pos.y - pp.y) >= DRAG_CLICK_THRESHOLD_PX {
+                                state.moved_beyond_click = true;
                             }
-                            DragKind::NewInterval { anchor_idx } => IndexSelection::new(anchor_idx, idx, n),
-                        };
-                        if state.preview != Some(next) {
-                            state.preview = Some(next);
-                            return Some(canvas::Action::publish(Message::ChartSelectionChanged(next)).and_capture());
+                        }
+                        if state.moved_beyond_click || !matches!(drag, DragKind::NewInterval { .. }) {
+                            let rel_x = (local_pos.x - PAD_LEFT).clamp(0.0, plot_w);
+                            let idx = x_to_nearest_index(rel_x, n, plot_w);
+                            let next = match drag {
+                                DragKind::LeftHandle => IndexSelection::new(idx, self.selection.x2, n),
+                                DragKind::RightHandle => IndexSelection::new(self.selection.x1, idx, n),
+                                DragKind::PanInterval { anchor_idx, orig_x1, span } => {
+                                    let max_start = (n - 1).saturating_sub(span);
+                                    let shifted = (orig_x1 as isize + idx as isize - anchor_idx as isize).clamp(0, max_start as isize) as usize;
+                                    IndexSelection { x1: shifted, x2: (shifted + span).min(n - 1) }
+                                }
+                                DragKind::NewInterval { anchor_idx } => IndexSelection::new(anchor_idx, idx, n),
+                            };
+                            if state.preview != Some(next) {
+                                state.preview = Some(next);
+                                return Some(canvas::Action::publish(Message::ChartSelectionChanged(next)).and_capture());
+                            }
                         }
                     }
                     Some(canvas::Action::request_redraw().and_capture())
@@ -320,8 +338,30 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 }
             }
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                state.drag.take()?;
-                let committed = state.preview.take().unwrap_or(self.selection);
+                let drag = state.drag.take()?;
+                let press_pos = state.press_pos.take();
+                let was_click = !state.moved_beyond_click && matches!(drag, DragKind::NewInterval { .. });
+                state.moved_beyond_click = false;
+                let preview = state.preview.take();
+                if was_click {
+                    let release_pos = cursor.position_in(bounds).or(press_pos);
+                    if let Some(rpos) = release_pos {
+                        if let Some((_, hit_series, _)) = hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), rpos, self.scale_mode) {
+                            if is_drillable_series(hit_series, &self.current_path) {
+                                return Some(canvas::Action::publish(Message::DrillDownFolder(hit_series.path.clone())).and_capture());
+                            }
+                            return Some(canvas::Action::publish(Message::SelectInspectFolder { drive: self.drive.clone(), path: hit_series.path.clone() }).and_capture());
+                        }
+                    }
+                    if let DragKind::NewInterval { anchor_idx } = drag {
+                        let single = IndexSelection::new(anchor_idx, anchor_idx, n);
+                        if single != self.selection {
+                            return Some(canvas::Action::publish(Message::ChartSelectionChanged(single)).and_capture());
+                        }
+                    }
+                    return Some(canvas::Action::request_redraw().and_capture());
+                }
+                let committed = preview.unwrap_or(self.selection);
                 if committed != self.selection {
                     Some(canvas::Action::publish(Message::ChartSelectionChanged(committed)).and_capture())
                 } else {
@@ -370,6 +410,10 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 frame.fill_text(Text { content: tick_str, position: Point::new(tx, plot_bottom + 7.0), color: INK_MUTED, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
             }
         }
+        let hovered_line = cursor
+            .position_in(bounds)
+            .filter(|_| state.drag.is_none())
+            .and_then(|pos| hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), pos, self.scale_mode).map(|(c, item, sz)| (pos, c, item, sz)));
         let mut visible_drawn = 0usize;
         for (idx, item) in self.series.iter().enumerate() {
             if self.hidden_series.contains(&item.path) || item.point_sizes.len() < 2 {
@@ -377,6 +421,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             }
             visible_drawn += 1;
             let col = series_color(idx);
+            let is_hovered = hovered_line.as_ref().is_some_and(|(_, _, h, _)| h.path == item.path);
             let count = item.point_sizes.len().min(n);
             let line_path = Path::new(|b| {
                 for (k, &sz) in item.point_sizes.iter().take(count).enumerate() {
@@ -384,12 +429,12 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                     if k == 0 { b.move_to(pt); } else { b.line_to(pt); }
                 }
             });
-            frame.stroke(&line_path, Stroke::default().with_color(col).with_width(2.1).with_line_join(LineJoin::Round));
+            frame.stroke(&line_path, Stroke::default().with_color(col).with_width(if is_hovered { 3.3 } else { 2.1 }).with_line_join(LineJoin::Round));
             for k in 1..count {
                 if item.bucket_deltas.get(k - 1).copied().unwrap_or(0) != 0 {
                     let pt = Point::new(PAD_LEFT + index_to_x(k, n, plot_w), y_to_px(item.point_sizes[k]));
-                    frame.fill(&Path::circle(pt, 3.0), col);
-                    frame.stroke(&Path::circle(pt, 3.0), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
+                    frame.fill(&Path::circle(pt, if is_hovered { 3.8 } else { 3.0 }), col);
+                    frame.stroke(&Path::circle(pt, if is_hovered { 3.8 } else { 3.0 }), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
                 }
             }
         }
@@ -437,23 +482,24 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             frame.fill(&Path::rounded_rectangle(Point::new(bot_x, plot_bottom - 12.0), Size::new(bot_w, 20.0), Radius::from(5.0)), SELECTION_BLUE);
             frame.fill_text(Text { content: bot_text, position: Point::new(bot_x + 8.0, plot_bottom - 8.0), color: CANVAS_BG, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
         }
-        if let Some(pos) = cursor.position_in(bounds) {
-            if pos.x >= PAD_LEFT && pos.x <= PAD_LEFT + plot_w && pos.y >= PAD_TOP && pos.y <= plot_bottom && state.drag.is_none() {
-                let hover_idx = x_to_nearest_index(pos.x - PAD_LEFT, n, plot_w);
-                let hx = PAD_LEFT + index_to_x(hover_idx, n, plot_w);
-                frame.stroke(&Path::line(Point::new(hx, PAD_TOP), Point::new(hx, plot_bottom)), Stroke::default().with_color(Color::from_rgba(0.90, 0.93, 0.95, 0.28)).with_width(1.0));
-                if let Some((best_col, best_series, sz)) = nearest_hovered_series(&self.series, &self.hidden_series, hover_idx, pos.y, &y_to_px) {
-                    let h_ts = self.point_timestamps.get(hover_idx).copied().unwrap_or(0);
-                    let tip = format!("{} | {}: {}", format_short_datetime(h_ts), short_series_name(&best_series.path), format_bytes(sz));
-                    let tw = (tip.chars().count() as f32 * 6.5 + 18.0).min(plot_w - 12.0);
-                    let tx = (hx + 10.0).min((PAD_LEFT + plot_w - tw - 4.0).max(PAD_LEFT + 4.0));
-                    let ty = (pos.y - 26.0).clamp(PAD_TOP + 12.0, plot_bottom - 34.0);
-                    let pill = Path::rounded_rectangle(Point::new(tx, ty), Size::new(tw, 21.0), Radius::from(5.0));
-                    frame.fill(&pill, Color::from_rgba(0.051, 0.067, 0.090, 0.94));
-                    frame.stroke(&pill, Stroke::default().with_color(best_col).with_width(1.1));
-                    frame.fill_text(Text { content: tip, position: Point::new(tx + 8.0, ty + 4.0), color: INK_PRIMARY, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
-                }
-            }
+        if let Some((pos, best_col, best_series, sz)) = hovered_line {
+            let hover_idx = x_to_nearest_index(pos.x - PAD_LEFT, n, plot_w);
+            let hx = PAD_LEFT + index_to_x(hover_idx, n, plot_w);
+            frame.stroke(&Path::line(Point::new(hx, PAD_TOP), Point::new(hx, plot_bottom)), Stroke::default().with_color(Color::from_rgba(0.90, 0.93, 0.95, 0.28)).with_width(1.0));
+            let h_ts = self.point_timestamps.get(hover_idx).copied().unwrap_or(0);
+            let name = series_display_label(best_series, &self.current_path, s.label_direct_files);
+            let tip = if is_drillable_series(best_series, &self.current_path) {
+                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_line_hint)
+            } else {
+                format!("{} | {}: {}", format_short_datetime(h_ts), name, format_bytes(sz))
+            };
+            let tw = (tip.chars().count() as f32 * 6.3 + 18.0).min(plot_w - 12.0);
+            let tx = (hx + 10.0).min((PAD_LEFT + plot_w - tw - 4.0).max(PAD_LEFT + 4.0));
+            let ty = (pos.y - 26.0).clamp(PAD_TOP + 12.0, plot_bottom - 34.0);
+            let pill = Path::rounded_rectangle(Point::new(tx, ty), Size::new(tw, 21.0), Radius::from(5.0));
+            frame.fill(&pill, Color::from_rgba(0.051, 0.067, 0.090, 0.94));
+            frame.stroke(&pill, Stroke::default().with_color(best_col).with_width(1.1));
+            frame.fill_text(Text { content: tip, position: Point::new(tx + 8.0, ty + 4.0), color: INK_PRIMARY, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
         }
         vec![frame.into_geometry()]
     }
@@ -470,6 +516,8 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         let span = self.selection.x2.saturating_sub(self.selection.x1);
         if (pos.x - sel_x0).abs() <= 11.0 || (pos.x - sel_x1).abs() <= 11.0 {
             mouse::Interaction::ResizingHorizontally
+        } else if hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), pos, self.scale_mode).is_some() {
+            mouse::Interaction::Pointer
         } else if span > 0 && span + 1 < n && pos.x > sel_x0 && pos.x < sel_x1 {
             mouse::Interaction::Grab
         } else {
@@ -478,34 +526,99 @@ impl canvas::Program<Message> for MultiLineStorageChart {
     }
 }
 
-fn nearest_hovered_series<'a>(
+/// Returns ordered `(label, canonical_path)` pairs forming the clickable breadcrumb trail.
+pub fn build_breadcrumb_segments(drive_letter: &str, current_path: &str) -> Vec<(String, String)> {
+    let canonical = normalize_level_path(drive_letter, current_path);
+    let parts: Vec<&str> = canonical.split('\\').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let root = format!(r"{}\", parts[0]);
+    let mut out = vec![(root.clone(), root)];
+    let mut acc = parts[0].to_string();
+    for seg in parts.iter().skip(1) {
+        acc.push('\\');
+        acc.push_str(seg);
+        out.push(((*seg).to_string(), acc.clone()));
+    }
+    out
+}
+
+/// Returns true when `item` represents a child directory beneath `current_path` (eligible for drill-down).
+pub fn is_drillable_series(item: &FolderSeriesDto, current_path: &str) -> bool {
+    !item.path.eq_ignore_ascii_case(current_path)
+}
+
+/// Builds visible chart lines (up to 12 direct child branches, plus direct-files series when present).
+pub fn build_chart_series(level_report: Option<&FolderLevelReport>) -> Vec<FolderSeriesDto> {
+    let Some(rep) = level_report else { return Vec::new(); };
+    let mut items: Vec<FolderSeriesDto> = rep.series.iter().take(12).cloned().collect();
+    if let Some(ds) = &rep.direct_series {
+        if items.len() < 12 {
+            items.push(ds.clone());
+        }
+    }
+    items
+}
+
+/// Hit-tests drawn series polylines within `LINE_CLICK_HIT_RADIUS_PX`; returns `(color, series, nearest_point_bytes)`.
+pub fn hit_test_series_line<'a>(
     series: &'a [FolderSeriesDto],
     hidden: &HashSet<String>,
-    hover_idx: usize,
-    cursor_y: f32,
-    y_to_px: &dyn Fn(u64) -> f32,
+    point_len: usize,
+    bounds_size: Size,
+    cursor_pos: Point,
+    scale_mode: YScaleMode,
 ) -> Option<(Color, &'a FolderSeriesDto, u64)> {
+    let plot_w = (bounds_size.width - PAD_LEFT - PAD_RIGHT).max(40.0);
+    let plot_h = (bounds_size.height - PAD_TOP - PAD_BOTTOM).max(40.0);
+    let plot_bottom = PAD_TOP + plot_h;
+    if cursor_pos.x < PAD_LEFT || cursor_pos.x > PAD_LEFT + plot_w || cursor_pos.y < PAD_TOP || cursor_pos.y > plot_bottom {
+        return None;
+    }
+    let n = point_len.max(2);
+    let ceiling_bytes = compute_positive_y_ceiling(series, hidden);
+    let hover_idx = x_to_nearest_index(cursor_pos.x - PAD_LEFT, n, plot_w);
     let mut best: Option<(f32, Color, &'a FolderSeriesDto, u64)> = None;
-    for (i, item) in series.iter().enumerate() {
-        if hidden.contains(&item.path) {
+    for (idx, item) in series.iter().enumerate() {
+        if hidden.contains(&item.path) || item.point_sizes.len() < 2 {
             continue;
         }
-        let Some(&sz) = item.point_sizes.get(hover_idx) else { continue; };
-        let dist = (y_to_px(sz) - cursor_y).abs();
-        if best.is_none_or(|b| dist < b.0) {
-            best = Some((dist, series_color(i), item, sz));
+        let count = item.point_sizes.len().min(n);
+        let mut min_dist = f32::MAX;
+        for k in 0..count.saturating_sub(1) {
+            let p0 = Point::new(PAD_LEFT + index_to_x(k, n, plot_w), PAD_TOP + plot_h * (1.0 - y_value_to_norm(item.point_sizes[k], ceiling_bytes, scale_mode)));
+            let p1 = Point::new(PAD_LEFT + index_to_x(k + 1, n, plot_w), PAD_TOP + plot_h * (1.0 - y_value_to_norm(item.point_sizes[k + 1], ceiling_bytes, scale_mode)));
+            if cursor_pos.x >= p0.x - LINE_CLICK_HIT_RADIUS_PX && cursor_pos.x <= p1.x + LINE_CLICK_HIT_RADIUS_PX {
+                min_dist = min_dist.min(point_to_segment_distance(cursor_pos, p0, p1));
+            }
+        }
+        if min_dist <= LINE_CLICK_HIT_RADIUS_PX && best.is_none_or(|b| min_dist < b.0) {
+            let sz = item.point_sizes.get(hover_idx).copied().unwrap_or(item.current_size_bytes);
+            best = Some((min_dist, series_color(idx), item, sz));
         }
     }
     best.map(|(_, c, s, sz)| (c, s, sz))
 }
 
-fn short_series_name(path: &str) -> String {
-    let parts: Vec<&str> = path.split('\\').filter(|s| !s.is_empty()).collect();
-    if parts.len() >= 2 {
-        format!("{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
-    } else {
-        path.to_string()
+fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f32 {
+    let abx = b.x - a.x;
+    let aby = b.y - a.y;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= f32::EPSILON {
+        return (p.x - a.x).hypot(p.y - a.y);
     }
+    let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.x + t * abx;
+    let proj_y = a.y + t * aby;
+    (p.x - proj_x).hypot(p.y - proj_y)
+}
+
+fn series_display_label(item: &FolderSeriesDto, current_path: &str, direct_label: &str) -> String {
+    if !is_drillable_series(item, current_path) {
+        return direct_label.to_string();
+    }
+    item.path.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(&item.path).to_string()
 }
 
 fn legend_chip_button(col: Color, visible: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
@@ -527,11 +640,12 @@ fn legend_chip_button(col: Color, visible: bool) -> impl Fn(&Theme, button::Stat
 
 /// Props passed into `view_timeline_panel` for the Hero Multi-Line Storage Chart card.
 pub struct TimelinePanelProps<'a> {
-    pub series_report: Option<&'a FolderSeriesReport>,
+    pub drive: &'a str,
+    pub current_path: &'a str,
+    pub level_report: Option<&'a FolderLevelReport>,
     pub fallback_range: QueryRange,
     pub fallback_segments: usize,
     pub selection: IndexSelection,
-    pub max_depth: usize,
     pub scale_mode: YScaleMode,
     pub hidden_series: &'a HashSet<String>,
     pub has_resync_gap: bool,
@@ -540,7 +654,7 @@ pub struct TimelinePanelProps<'a> {
     pub lang: AppLanguage,
 }
 
-/// Renders the spacious `~350 px` Hero Multi-Line Storage Chart with `L5/L10`, `Linear/Log`, and legend toggles.
+/// Renders the Hero Multi-Line Storage Chart with Breadcrumb/Back navigation, `Linear/Log`, and line toggles.
 pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
     let mut header = row![text(s.chart_timeline_title).size(13).color(INK_PRIMARY), space::horizontal()].spacing(6).align_y(Alignment::Center);
@@ -551,30 +665,44 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         header = header.push(button(text(s.chart_show_all_lines).size(10)).padding([2, 7]).style(nav_button(false)).on_press(Message::ShowAllSeries));
     }
     header = header
-        .push(button(text(s.chart_depth_l5).size(10).font(Font::MONOSPACE)).padding([2, 7]).style(nav_button(props.max_depth == 5)).on_press(Message::SetMaxDepth(5)))
-        .push(button(text(s.chart_depth_l10).size(10).font(Font::MONOSPACE)).padding([2, 7]).style(nav_button(props.max_depth == 10)).on_press(Message::SetMaxDepth(10)))
         .push(button(text(s.chart_scale_linear).size(10)).padding([2, 7]).style(nav_button(props.scale_mode == YScaleMode::Linear)).on_press(Message::SetChartScale(YScaleMode::Linear)))
         .push(button(text(s.chart_scale_log).size(10).font(Font::MONOSPACE)).padding([2, 7]).style(nav_button(props.scale_mode == YScaleMode::Log)).on_press(Message::SetChartScale(YScaleMode::Log)));
+    let depth = level_depth(props.drive, props.current_path);
+    let mut back_btn = button(text(format!("← {}", s.btn_back_parent)).size(11)).padding([2, 8]).style(nav_button(false));
+    if depth > 0 {
+        back_btn = back_btn.on_press(Message::NavigateUp);
+    }
+    let mut breadcrumb_row = row![
+        back_btn,
+        container(text(format!("L{}", depth + 1)).size(10.5).font(Font::MONOSPACE).color(SELECTION_BLUE)).padding([2, 6]).style(badge_style(SELECTION_BLUE)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let segments = build_breadcrumb_segments(props.drive, props.current_path);
+    let seg_len = segments.len();
+    for (idx, (label, seg_path)) in segments.into_iter().enumerate() {
+        if idx > 0 {
+            breadcrumb_row = breadcrumb_row.push(text("›").size(12).color(INK_MUTED));
+        }
+        let is_current = idx + 1 == seg_len;
+        let mut crumb = button(text(label).size(11).font(Font::MONOSPACE)).padding([2, 7]).style(nav_button(is_current));
+        if !is_current {
+            crumb = crumb.on_press(Message::NavigateBreadcrumb(seg_path));
+        }
+        breadcrumb_row = breadcrumb_row.push(crumb);
+    }
     let point_timestamps = props
-        .series_report
+        .level_report
         .map(|r| r.point_timestamps.clone())
         .filter(|v| v.len() >= 2)
         .unwrap_or_else(|| build_grid_timestamps(props.fallback_range, props.fallback_segments));
-    let series_vec: Vec<FolderSeriesDto> = props
-        .series_report
-        .map(|r| {
-            if props.max_depth <= 5 && !r.series_l5.is_empty() {
-                r.series_l5.clone()
-            } else {
-                r.series.clone()
-            }
-        })
-        .unwrap_or_default();
+    let series_vec = build_chart_series(props.level_report);
     let mut legend_row = row![].spacing(6).align_y(Alignment::Center);
-    for (idx, item) in series_vec.iter().take(12).enumerate() {
+    for (idx, item) in series_vec.iter().enumerate() {
         let visible = !props.hidden_series.contains(&item.path);
         let col = series_color(idx);
-        let label = format!("● {} ({})", short_series_name(&item.path), format_bytes(item.current_size_bytes));
+        let name = series_display_label(item, props.current_path, s.label_direct_files);
+        let label = format!("● {} ({})", name, format_bytes(item.current_size_bytes));
         legend_row = legend_row.push(
             button(text(label).size(10.5).font(Font::MONOSPACE))
                 .padding([2, 7])
@@ -582,13 +710,15 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
                 .on_press(Message::ToggleSeriesVisibility(item.path.clone())),
         );
     }
-    let body: Element<'a, Message> = if props.is_loading && props.series_report.is_none() {
+    let body: Element<'a, Message> = if props.is_loading && props.level_report.is_none() {
         container(view_panel_loading(s.loading_timeline, props.loading_phase))
             .width(Length::Fill)
             .height(Length::Fixed(HERO_CANVAS_HEIGHT))
             .into()
     } else {
         Canvas::new(MultiLineStorageChart {
+            drive: props.drive.to_string(),
+            current_path: props.current_path.to_string(),
             point_timestamps,
             series: series_vec.clone(),
             hidden_series: props.hidden_series.clone(),
@@ -600,7 +730,8 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         .height(Length::Fixed(HERO_CANVAS_HEIGHT))
         .into()
     };
-    let mut col = column![header, body].spacing(6).width(Length::Fill);
+    let nav_bar = scrollable(breadcrumb_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
+    let mut col = column![header, nav_bar, body].spacing(6).width(Length::Fill);
     if !series_vec.is_empty() {
         let legend_scroll = scrollable(legend_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
         col = col.push(legend_scroll);
@@ -704,5 +835,17 @@ mod tests {
         assert!((y_value_to_norm(0, 4 * gib, YScaleMode::Linear) - 0.0).abs() < 1e-5);
         assert!((y_value_to_norm(4 * gib, 4 * gib, YScaleMode::Log) - 1.0).abs() < 1e-5);
         assert!(y_value_to_norm(64 * mib, 40 * gib, YScaleMode::Log) > y_value_to_norm(64 * mib, 40 * gib, YScaleMode::Linear));
+        let crumbs = build_breadcrumb_segments("c:", r"C:\Users\dev");
+        assert_eq!(crumbs, vec![(r"C:\".to_string(), r"C:\".to_string()), ("Users".to_string(), r"C:\Users".to_string()), ("dev".to_string(), r"C:\Users\dev".to_string())]);
+        let ceiling = compute_positive_y_ceiling(&series, &HashSet::new());
+        let plot_w = 500.0 - PAD_LEFT - PAD_RIGHT;
+        let plot_h = HERO_CANVAS_HEIGHT - PAD_TOP - PAD_BOTTOM;
+        let docker_mid_x = PAD_LEFT + index_to_x(1, 4, plot_w);
+        let docker_y = PAD_TOP + plot_h * (1.0 - y_value_to_norm(32 * gib, ceiling, YScaleMode::Linear));
+        let (_, hit, _) = hit_test_series_line(&series, &HashSet::new(), 4, Size::new(500.0, HERO_CANVAS_HEIGHT), Point::new(docker_mid_x, docker_y), YScaleMode::Linear).unwrap();
+        assert_eq!(hit.path, r"C:\Docker");
+        assert!(is_drillable_series(hit, r"C:\"));
+        assert!(!is_drillable_series(hit, r"C:\Docker"));
+        assert!(hit_test_series_line(&series, &HashSet::new(), 4, Size::new(500.0, HERO_CANVAS_HEIGHT), Point::new(docker_mid_x, PAD_TOP + 2.0), YScaleMode::Linear).is_none());
     }
 }

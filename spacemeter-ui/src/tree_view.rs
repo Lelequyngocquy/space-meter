@@ -9,187 +9,95 @@ use crate::theme::{
 use iced::border::Radius;
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow};
-use spacemeter_core::{
-    truncate_path_to_depth, AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, RootCauseMatcher,
-};
-use std::collections::{HashMap, HashSet};
+use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, RootCauseMatcher};
 
-/// Ordering mode for siblings in Delta Tree Explorer.
+/// Ordering mode for siblings in Delta Level Breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeSortMode {
     Magnitude,
     Alphabetical,
 }
 
-/// Flattened visible folder row rendered in the 4-column `Delta Tree Explorer` grid.
+/// Flattened single-level row rendered in the 4-column Delta Level Breakdown grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChangedTreeRow {
+pub struct ChangedLevelRow {
     pub path: String,
     pub display_name: String,
-    pub depth: usize,
     pub delta_bytes: i64,
     pub moved_bytes: i64,
     pub total_size_bytes: u64,
     pub is_estimated: bool,
-    pub has_children: bool,
-    pub is_expanded: bool,
+    pub is_direct_files: bool,
     pub root_cause_tag: Option<String>,
 }
 
-struct TreeNodeAgg {
-    path: String,
-    parent: Option<String>,
-    name: String,
-    depth: usize,
-    delta_bytes: i64,
-    moved_bytes: i64,
-    total_size_bytes: u64,
-    is_estimated: bool,
-    root_cause_id: Option<String>,
-    children: Vec<String>,
-}
-
-/// Configuration bundle passed into `build_changed_depth_tree`.
-pub struct TreeBuildConfig<'a> {
-    pub max_depth: usize,
+/// Configuration bundle passed into `build_level_rows`.
+pub struct LevelBuildConfig<'a> {
+    pub current_path: &'a str,
     pub search_query: &'a str,
-    pub expanded_paths: &'a HashSet<String>,
-    pub expand_all: bool,
     pub sort_mode: TreeSortMode,
     pub matcher: &'a RootCauseMatcher,
     pub lang: AppLanguage,
 }
 
-/// Builds a changed-only hierarchical folder tree rolled up to `max_depth` with resolved Root-Cause tags.
-pub fn build_changed_depth_tree(folders: &[AggregatedFolderDelta], cfg: &TreeBuildConfig<'_>) -> Vec<ChangedTreeRow> {
-    let depth_limit = cfg.max_depth.clamp(1, 20);
-    let mut nodes: HashMap<String, TreeNodeAgg> = HashMap::new();
+/// Builds a strict single-level list of changed immediate children and optional direct files.
+pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfig<'_>) -> Vec<ChangedLevelRow> {
+    let s = strings(cfg.lang);
+    let query = cfg.search_query.trim().to_ascii_lowercase();
+    let mut rows = Vec::new();
     for folder in folders {
         if folder.delta_bytes == 0 && folder.moved_bytes == 0 {
             continue;
         }
-        let truncated = truncate_path_to_depth(&folder.path_hint, depth_limit);
-        if truncated.is_empty() {
+        let is_direct_files = folder.path_hint.eq_ignore_ascii_case(cfg.current_path);
+        let display_name = if is_direct_files {
+            s.label_direct_files.to_string()
+        } else {
+            folder.path_hint.rsplit('\\').find(|seg| !seg.is_empty()).unwrap_or(&folder.path_hint).to_string()
+        };
+        if !query.is_empty()
+            && !display_name.to_ascii_lowercase().contains(&query)
+            && !folder.path_hint.to_ascii_lowercase().contains(&query)
+        {
             continue;
         }
-        insert_with_ancestors(&mut nodes, &truncated, folder);
+        let is_estimated = folder.estimate_status == EstimateStatus::Estimated;
+        let root_cause_tag = resolve_tag(folder, is_direct_files, cfg.matcher, cfg.lang);
+        rows.push(ChangedLevelRow {
+            path: folder.path_hint.clone(),
+            display_name,
+            delta_bytes: folder.delta_bytes,
+            moved_bytes: folder.moved_bytes,
+            total_size_bytes: folder.current_size_bytes,
+            is_estimated,
+            is_direct_files,
+            root_cause_tag,
+        });
     }
-    let links: Vec<(String, String)> = nodes.values().filter_map(|n| n.parent.as_ref().map(|p| (p.clone(), n.path.clone()))).collect();
-    for (parent, child) in links {
-        if let Some(p_node) = nodes.get_mut(&parent) {
-            if !p_node.children.contains(&child) {
-                p_node.children.push(child);
-            }
-        }
-    }
-    let query = cfg.search_query.trim().to_ascii_lowercase();
-    let mut rows = Vec::new();
-    if query.is_empty() {
-        let mut roots: Vec<String> = nodes.values().filter(|n| n.parent.is_none()).map(|n| n.path.clone()).collect();
-        sort_keys(&mut roots, &nodes, cfg.sort_mode);
-        for r in roots {
-            flatten_changed_node(&r, &nodes, cfg, &mut rows);
-            if rows.len() >= 250 {
-                break;
-            }
-        }
-    } else {
-        let mut matched: Vec<String> = nodes.values().filter(|n| n.path.to_ascii_lowercase().contains(&query)).map(|n| n.path.clone()).collect();
-        sort_keys(&mut matched, &nodes, cfg.sort_mode);
-        for key in matched.into_iter().take(250) {
-            if let Some(n) = nodes.get(&key) {
-                rows.push(ChangedTreeRow {
-                    path: n.path.clone(),
-                    display_name: n.path.clone(),
-                    depth: n.depth,
-                    delta_bytes: n.delta_bytes,
-                    moved_bytes: n.moved_bytes,
-                    total_size_bytes: n.total_size_bytes,
-                    is_estimated: n.is_estimated,
-                    has_children: !n.children.is_empty(),
-                    is_expanded: true,
-                    root_cause_tag: resolve_tag(n, cfg.matcher, cfg.lang),
-                });
-            }
-        }
-    }
+    rows.sort_by(|a, b| match cfg.sort_mode {
+        TreeSortMode::Alphabetical => a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase()),
+        TreeSortMode::Magnitude => b
+            .delta_bytes
+            .unsigned_abs()
+            .cmp(&a.delta_bytes.unsigned_abs())
+            .then_with(|| b.moved_bytes.unsigned_abs().cmp(&a.moved_bytes.unsigned_abs()))
+            .then_with(|| a.display_name.to_ascii_lowercase().cmp(&b.display_name.to_ascii_lowercase())),
+    });
+    rows.truncate(200);
     rows
 }
 
-fn insert_with_ancestors(nodes: &mut HashMap<String, TreeNodeAgg>, truncated_path: &str, folder: &AggregatedFolderDelta) {
-    let is_est = folder.estimate_status == EstimateStatus::Estimated;
-    let mut cur = Some(truncated_path.to_string());
-    while let Some(key) = cur {
-        let parent = parent_key(&key);
-        let depth = key.matches('\\').count();
-        let name = key.rsplit('\\').next().unwrap_or(&key).to_string();
-        let entry = nodes.entry(key.clone()).or_insert_with(|| TreeNodeAgg {
-            path: key.clone(),
-            parent: parent.clone(),
-            name,
-            depth,
-            delta_bytes: 0,
-            moved_bytes: 0,
-            total_size_bytes: 0,
-            is_estimated: false,
-            root_cause_id: None,
-            children: Vec::new(),
-        });
-        entry.delta_bytes = entry.delta_bytes.saturating_add(folder.delta_bytes);
-        entry.moved_bytes = entry.moved_bytes.saturating_add(folder.moved_bytes);
-        entry.total_size_bytes = entry.total_size_bytes.saturating_add(folder.current_size_bytes);
-        if is_est {
-            entry.is_estimated = true;
-        }
-        if entry.root_cause_id.is_none() && key == truncated_path {
-            entry.root_cause_id = folder.root_cause_id.clone();
-        }
-        cur = parent;
-    }
-}
-
-fn flatten_changed_node(key: &str, nodes: &HashMap<String, TreeNodeAgg>, cfg: &TreeBuildConfig<'_>, out: &mut Vec<ChangedTreeRow>) {
-    if out.len() >= 250 {
-        return;
-    }
-    let Some(node) = nodes.get(key) else { return; };
-    let is_expanded = cfg.expand_all || node.depth <= 1 || cfg.expanded_paths.contains(key);
-    let display_name = if node.depth <= 1 { node.path.clone() } else { format!("\\{}", node.name) };
-    out.push(ChangedTreeRow {
-        path: node.path.clone(),
-        display_name,
-        depth: node.depth,
-        delta_bytes: node.delta_bytes,
-        moved_bytes: node.moved_bytes,
-        total_size_bytes: node.total_size_bytes,
-        is_estimated: node.is_estimated,
-        has_children: !node.children.is_empty(),
-        is_expanded,
-        root_cause_tag: resolve_tag(node, cfg.matcher, cfg.lang),
-    });
-    if is_expanded && !node.children.is_empty() {
-        let mut kids = node.children.clone();
-        sort_keys(&mut kids, nodes, cfg.sort_mode);
-        for child in kids {
-            flatten_changed_node(&child, nodes, cfg, out);
-            if out.len() >= 250 {
-                break;
-            }
-        }
-    }
-}
-
-fn resolve_tag(node: &TreeNodeAgg, matcher: &RootCauseMatcher, lang: AppLanguage) -> Option<String> {
-    let rule = node
+fn resolve_tag(folder: &AggregatedFolderDelta, is_direct_files: bool, matcher: &RootCauseMatcher, lang: AppLanguage) -> Option<String> {
+    let rule = folder
         .root_cause_id
         .as_deref()
         .and_then(|id| matcher.rule_by_id(id))
-        .or_else(|| matcher.match_path(&node.path));
+        .or_else(|| matcher.match_path(&folder.path_hint));
     if let Some(r) = rule {
         let raw = if lang == AppLanguage::Vi { &r.title_vi } else { &r.title_en };
         return Some(short_tag(raw));
     }
-    if node.delta_bytes < 0 && node.children.is_empty() {
+    if folder.delta_bytes < 0 && !is_direct_files {
         return Some(if lang == AppLanguage::Vi { "Đã xóa".to_string() } else { "User Deleted".to_string() });
     }
     None
@@ -203,55 +111,35 @@ fn short_tag(title: &str) -> String {
     }
 }
 
-fn sort_keys(keys: &mut [String], nodes: &HashMap<String, TreeNodeAgg>, mode: TreeSortMode) {
-    keys.sort_by(|a, b| {
-        let na = &nodes[a];
-        let nb = &nodes[b];
-        match mode {
-            TreeSortMode::Alphabetical => na.name.to_ascii_lowercase().cmp(&nb.name.to_ascii_lowercase()),
-            TreeSortMode::Magnitude => nb.delta_bytes.unsigned_abs().cmp(&na.delta_bytes.unsigned_abs()).then_with(|| na.name.to_ascii_lowercase().cmp(&nb.name.to_ascii_lowercase())),
-        }
-    });
-}
-
-fn parent_key(path: &str) -> Option<String> {
-    let idx = path.rfind('\\')?;
-    if idx == 0 { None } else { Some(path[..idx].to_string()) }
-}
-
 /// Compact fixed height (`275 px`) for both lower Delta panels so the Hero Multi-Line Chart fits cleanly.
 pub const COMPACT_DELTA_PANEL_HEIGHT: f32 = 275.0;
 
-/// Props passed into `view_delta_tree_panel` for the left-side `Delta Tree Explorer` card.
+/// Props passed into `view_delta_tree_panel` for the left-side single-level Delta Breakdown card.
 pub struct DeltaTreeProps<'a> {
     pub drive: &'a str,
+    pub current_path: &'a str,
     pub report: Option<&'a IntervalReport>,
     pub is_single_point: bool,
     pub is_loading: bool,
     pub loading_phase: f32,
-    pub max_depth: usize,
     pub search_query: &'a str,
-    pub expanded_paths: &'a HashSet<String>,
-    pub expand_all: bool,
     pub sort_mode: TreeSortMode,
     pub selected_path: Option<&'a str>,
     pub matcher: &'a RootCauseMatcher,
     pub lang: AppLanguage,
 }
 
-/// Renders the left-side 4-column `Delta Tree Explorer` panel matching `docs/ui.txt`.
+/// Renders the left-side single-level `Delta Breakdown` panel without nested sub-branch expansion.
 pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
     let header_bar = row![
         text(s.tree_panel_title).size(15).color(INK_PRIMARY),
         space::horizontal(),
-        button(text("L5").size(10).font(Font::MONOSPACE)).padding([2, 6]).style(nav_button(props.max_depth == 5)).on_press(Message::SetMaxDepth(5)),
-        button(text("L10").size(10).font(Font::MONOSPACE)).padding([2, 6]).style(nav_button(props.max_depth == 10)).on_press(Message::SetMaxDepth(10)),
         text_input(s.inspector_search_placeholder, props.search_query)
             .on_input(Message::SearchQueryChanged)
             .padding([3, 8])
             .size(11)
-            .width(Length::Fixed(140.0))
+            .width(Length::Fixed(160.0))
             .style(slate_input),
     ]
     .spacing(6)
@@ -287,13 +175,11 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             .style(panel_style)
             .into();
     };
-    let rows = build_changed_depth_tree(
+    let rows = build_level_rows(
         &rep.top_folders,
-        &TreeBuildConfig {
-            max_depth: props.max_depth,
+        &LevelBuildConfig {
+            current_path: props.current_path,
             search_query: props.search_query,
-            expanded_paths: props.expanded_paths,
-            expand_all: props.expand_all,
             sort_mode: props.sort_mode,
             matcher: props.matcher,
             lang: props.lang,
@@ -307,28 +193,14 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
         let max_total = rows.iter().map(|r| r.total_size_bytes).max().unwrap_or(1).max(1) as f32;
         for r in rows {
             let is_selected = props.selected_path == Some(r.path.as_str());
-            let indent = (r.depth.min(8) * 14) as f32;
             let delta_frac = (r.delta_bytes.unsigned_abs() as f32 / max_delta).clamp(0.08, 1.0);
             let total_frac = (r.total_size_bytes as f32 / max_total).clamp(0.08, 1.0);
-            let chevron: Element<'a, Message> = if r.has_children {
-                button(text(if r.is_expanded { "v" } else { ">" }).size(10).font(Font::MONOSPACE).color(INK_MUTED))
-                    .padding([1, 4])
-                    .style(tree_row_button(false))
-                    .on_press(Message::TreeToggleExpand(r.path.clone()))
-                    .into()
-            } else {
-                space::horizontal().width(Length::Fixed(16.0)).into()
-            };
-            let folder_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0))).style(folder_chip_style);
-            let path_cell = row![
-                space::horizontal().width(Length::Fixed(indent)),
-                chevron,
-                folder_glyph,
-                text(r.display_name).size(12).color(INK_PRIMARY),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .width(Length::FillPortion(5));
+            let item_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0)))
+                .style(if r.is_direct_files { file_chip_style } else { folder_chip_style });
+            let path_cell = row![item_glyph, text(r.display_name).size(12).color(INK_PRIMARY)]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::FillPortion(5));
             let d_col = delta_color(r.delta_bytes);
             let delta_cell = row![
                 text(format_signed_bytes(r.delta_bytes)).size(12).font(Font::MONOSPACE).color(d_col).width(Length::Fixed(78.0)),
@@ -354,8 +226,17 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             } else {
                 space::horizontal().into()
             };
-            let row_content = row![path_cell, delta_cell, size_cell, container(tag_cell).width(Length::Fixed(142.0))]
-                .spacing(8)
+            let drill_btn: Element<'a, Message> = if !r.is_direct_files {
+                button(text("→").size(11).font(Font::MONOSPACE))
+                    .padding([1, 6])
+                    .style(nav_button(false))
+                    .on_press(Message::DrillDownFolder(r.path.clone()))
+                    .into()
+            } else {
+                space::horizontal().width(Length::Fixed(24.0)).into()
+            };
+            let row_content = row![path_cell, delta_cell, size_cell, container(tag_cell).width(Length::Fixed(112.0)), drill_btn]
+                .spacing(6)
                 .align_y(Alignment::Center)
                 .width(Length::Fill);
             let drv = props.drive.to_string();
@@ -405,35 +286,47 @@ fn folder_chip_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
+fn file_chip_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        text_color: None,
+        background: Some(Background::Color(SELECTION_BLUE)),
+        border: Border { color: BORDER, width: 0.5, radius: Radius::from(2.0) },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use spacemeter_core::Frn;
 
     #[test]
-    fn builds_4_column_changed_tree_with_sizes_tags_and_depth_rollup() {
+    fn builds_single_level_rows_with_exact_sizes_tags_and_direct_files() {
         let folders = vec![
-            AggregatedFolderDelta { dir_frn: Frn(10), path_hint: r"C:\Users\dev\AppData\Local\Docker\wsl\data".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()) },
-            AggregatedFolderDelta { dir_frn: Frn(11), path_hint: r"C:\Windows\SoftwareDistribution\Download".to_string(), delta_bytes: -120_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("windows_update".to_string()) },
-            AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"C:\Unchanged\Folder".to_string(), delta_bytes: 0, moved_bytes: 0, current_size_bytes: 1_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            AggregatedFolderDelta { dir_frn: Frn(5), path_hint: r"C:\".to_string(), delta_bytes: 32_000_000, moved_bytes: 0, current_size_bytes: 96_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            AggregatedFolderDelta { dir_frn: Frn(10), path_hint: r"C:\Users".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()) },
+            AggregatedFolderDelta { dir_frn: Frn(11), path_hint: r"C:\Windows".to_string(), delta_bytes: -120_000_000, moved_bytes: 0, current_size_bytes: 18_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("windows_update".to_string()) },
+            AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"C:\Unchanged".to_string(), delta_bytes: 0, moved_bytes: 0, current_size_bytes: 1_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
         ];
         let matcher = RootCauseMatcher::builtin();
-        let rows = build_changed_depth_tree(
+        let rows = build_level_rows(
             &folders,
-            &TreeBuildConfig {
-                max_depth: 5,
+            &LevelBuildConfig {
+                current_path: r"C:\",
                 search_query: "",
-                expanded_paths: &HashSet::new(),
-                expand_all: true,
                 sort_mode: TreeSortMode::Magnitude,
                 matcher: &matcher,
                 lang: AppLanguage::En,
             },
         );
-        assert!(rows.iter().all(|r| r.depth <= 5));
-        assert!(!rows.iter().any(|r| r.path.contains("Unchanged")));
-        let docker = rows.iter().find(|r| r.path == r"C:\Users\dev\AppData\Local\Docker").unwrap();
-        assert_eq!(docker.total_size_bytes, 32_000_000_000);
-        assert!(docker.root_cause_tag.as_deref().unwrap().contains("WSL2"));
+        assert_eq!(rows.len(), 3);
+        assert!(!rows.iter().any(|r| r.display_name == "Unchanged"));
+        assert_eq!(rows[0].display_name, "Users");
+        assert_eq!(rows[0].total_size_bytes, 32_000_000_000);
+        assert!(!rows[0].is_direct_files);
+        assert!(rows[0].root_cause_tag.as_deref().unwrap().contains("WSL2"));
+        let direct = rows.iter().find(|r| r.is_direct_files).unwrap();
+        assert_eq!(direct.total_size_bytes, 96_000_000);
     }
 }
