@@ -120,9 +120,16 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
                 let _ = engine.scan_baseline(&drive, format!("vol-{drive}"), Some(now_ts))?;
                 self.last_watchdog_free.insert(drive.clone(), space.free_bytes);
                 self.last_sync_ts.insert(drive, now_ts);
-            } else if let Some(snap) = self.storage.get_volume_by_drive(&drive)?.and_then(|v| self.storage.latest_snapshot(v.volume_id).ok().flatten()) {
-                self.last_watchdog_free.entry(drive.clone()).or_insert(snap.free_bytes);
-                self.last_sync_ts.entry(drive).or_insert(snap.ts);
+            } else {
+                if self.storage.volume_needs_baseline_refresh(&drive)? {
+                    let mut engine = SyncEngine::new(&self.backend, &mut self.storage, self.excluder.clone(), SyncConfig::default())
+                        .with_root_cause_matcher(self.root_cause.clone());
+                    let _ = engine.refresh_baseline_preserving_history(&drive)?;
+                }
+                if let Some(snap) = self.storage.get_volume_by_drive(&drive)?.and_then(|v| self.storage.latest_snapshot(v.volume_id).ok().flatten()) {
+                    self.last_watchdog_free.entry(drive.clone()).or_insert(snap.free_bytes);
+                    self.last_sync_ts.entry(drive).or_insert(snap.ts);
+                }
             }
         }
         Ok(())

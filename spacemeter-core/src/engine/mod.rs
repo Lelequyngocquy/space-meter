@@ -8,7 +8,7 @@ use crate::engine::reconcile::reconcile_mft_diff;
 use crate::error::{CoreError, Result};
 use crate::model::{
     ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, SyncKind, VolumeBackend,
-    VolumeInfo, VolumeSnapshot,
+    VolumeId, VolumeInfo, VolumeSnapshot,
 };
 use crate::ntfs::BackgroundPriorityGuard;
 use crate::path_filter::PathExcluder;
@@ -145,13 +145,29 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             sync_kind: SyncKind::Scheduled,
         };
         vol_info.volume_id = self.storage.replace_baseline(&vol_info, &entries, &snapshot)?;
+        self.seed_dirty_open_files(&entries);
+        Ok(vol_info)
+    }
+
+    /// Re-scans the volume's NTFS baseline to refresh `frn_index` and `dir_sizes` while keeping delta history intact.
+    pub fn refresh_baseline_preserving_history(&mut self, drive_letter: &str) -> Result<VolumeId> {
+        let drive = normalize_drive_letter(drive_letter);
+        let space = self.backend.query_space(&drive)?;
+        let journal = self.backend.query_usn_journal(&drive)?;
+        let raw_entries = self.backend.scan_baseline(&drive)?;
+        let entries = self.excluder.filter_baseline_entries(&drive, raw_entries);
+        let vol_id = self.storage.refresh_baseline_preserving_history(&drive, journal.journal_id, journal.next_usn, space.cluster_size, &entries)?;
+        self.seed_dirty_open_files(&entries);
+        Ok(vol_id)
+    }
+
+    fn seed_dirty_open_files(&mut self, entries: &[FrnEntry]) {
         self.dirty_open_files.clear();
-        for entry in &entries {
+        for entry in entries {
             if !entry.is_dir && is_watched_long_lived_file(&entry.name) {
                 self.dirty_open_files.insert(entry.frn);
             }
         }
-        Ok(vol_info)
     }
 
     /// Runs an incremental USN sync cycle (Estimate-First on file storms unless `force_exact`).
@@ -328,7 +344,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         for (entry, alloc_opt) in estimated.into_iter().zip(queried_sizes) {
             match alloc_opt {
                 Some((exact_bytes, hardlinks)) => {
-                    let exact_clusters = ClusterCount::from_bytes(exact_bytes, vol.cluster_size)?;
+                    let exact_clusters = ClusterCount::from_ntfs_allocation(exact_bytes, vol.cluster_size)?;
                     let diff = ClusterCount::delta_bytes(entry.allocated_clusters, exact_clusters, vol.cluster_size);
                     if diff != 0 {
                         *dir_corrections.entry(entry.parent_frn).or_insert(0) += diff;
@@ -479,7 +495,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let Some((new_alloc_bytes, hardlinks)) = queried else {
             return Ok(());
         };
-        let new_clusters = ClusterCount::from_bytes(new_alloc_bytes, vol.cluster_size)?;
+        let new_clusters = ClusterCount::from_ntfs_allocation(new_alloc_bytes, vol.cluster_size)?;
         let old_clusters = old_opt.as_ref().map(|o| o.allocated_clusters).unwrap_or(ClusterCount(0));
         let old_bytes = old_clusters.to_bytes(vol.cluster_size) as i64;
         let new_bytes = new_clusters.to_bytes(vol.cluster_size) as i64;
@@ -528,7 +544,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let Some((new_alloc_bytes, hardlinks)) = queried else {
             return Ok(());
         };
-        let new_clusters = ClusterCount::from_bytes(new_alloc_bytes, vol.cluster_size)?;
+        let new_clusters = ClusterCount::from_ntfs_allocation(new_alloc_bytes, vol.cluster_size)?;
         let net_delta = ClusterCount::delta_bytes(old.allocated_clusters, new_clusters, vol.cluster_size);
         if net_delta != 0 {
             acc.dir_deltas.entry(old.parent_frn).or_insert((0, 0, false)).0 += net_delta;
@@ -578,12 +594,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             snapshot,
         };
         self.storage.commit_sync_batch(&batch)?;
-        self.dirty_open_files.clear();
-        for entry in &new_entries {
-            if !entry.is_dir && is_watched_long_lived_file(&entry.name) {
-                self.dirty_open_files.insert(entry.frn);
-            }
-        }
+        self.seed_dirty_open_files(&new_entries);
         Ok(SyncSummary {
             drive_letter: vol.drive_letter.clone(),
             sync_kind: SyncKind::ResyncGap,

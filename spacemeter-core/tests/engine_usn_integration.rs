@@ -232,3 +232,48 @@ fn same_batch_new_subdirs_resolve_full_paths_and_confirm_updates_volume_allocate
     assert_eq!(fast_alloc, exact_alloc);
     assert!(backend.batch_calls.load(Ordering::Relaxed) >= 2);
 }
+
+#[test]
+fn usn_sync_treats_ntfs_resident_allocations_under_cluster_size_as_zero_clusters() {
+    let dir = tempdir().unwrap();
+    let mut storage = Storage::open(dir.path().join("resident.db")).unwrap();
+    let baseline = vec![entry(5, 5, ".", 0, true), entry(10, 5, "DesktopBubbleChat", 0, true)];
+    let backend = MockBackend::new(100 * 1_048_576, baseline);
+    let mut engine = SyncEngine::new(&backend, &mut storage, PathExcluder::with_default_data_dir(), SyncConfig::default());
+    let vol = engine.scan_baseline("C:", "guid-res".to_string(), Some(1000)).unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.live_sizes.insert(Frn(101), (56, 1));
+        st.live_sizes.insert(Frn(102), (656, 1));
+        st.live_sizes.insert(Frn(103), (4095, 1));
+        st.live_sizes.insert(Frn(104), (4096, 1));
+        st.usn_records = vec![
+            RawUsnRecord { usn: 110, timestamp_unix: 1600, frn: Frn(101), parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: "HEAD".to_string() },
+            RawUsnRecord { usn: 120, timestamp_unix: 1600, frn: Frn(102), parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: "obj1".to_string() },
+            RawUsnRecord { usn: 130, timestamp_unix: 1600, frn: Frn(103), parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: "edge".to_string() },
+            RawUsnRecord { usn: 140, timestamp_unix: 1600, frn: Frn(104), parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: "FETCH_HEAD".to_string() },
+        ];
+    }
+    engine.sync_volume("C:", SyncKind::Live, Some(1600)).unwrap();
+    assert_eq!(engine.storage().get_frn(vol.volume_id, Frn(101)).unwrap().unwrap().allocated_clusters.0, 0);
+    assert_eq!(engine.storage().get_frn(vol.volume_id, Frn(102)).unwrap().unwrap().allocated_clusters.0, 0);
+    assert_eq!(engine.storage().get_frn(vol.volume_id, Frn(103)).unwrap().unwrap().allocated_clusters.0, 0);
+    assert_eq!(engine.storage().get_frn(vol.volume_id, Frn(104)).unwrap().unwrap().allocated_clusters.0, 1);
+    assert_eq!(engine.storage().subtree_allocated_clusters(vol.volume_id, Frn(10)).unwrap(), 1);
+    let (_, _, alloc_bytes, _) = engine.storage().fast_volume_stats(vol.volume_id).unwrap();
+    assert_eq!(alloc_bytes, 4096);
+    {
+        let mut st = backend.state.lock().unwrap();
+        let mut recs = Vec::with_capacity(520);
+        for i in 0..520u64 {
+            let f = Frn(20_000 + i);
+            st.live_sizes.insert(f, (if i % 2 == 0 { 128 } else { 4096 }, 1));
+            recs.push(RawUsnRecord { usn: 300 + i as i64, timestamp_unix: 1800, frn: f, parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: format!("r_{i}.txt") });
+        }
+        st.usn_records = recs;
+        st.space.free_bytes = 98 * 1_048_576;
+    }
+    engine.sync_volume("C:", SyncKind::Watchdog, Some(1800)).unwrap();
+    engine.confirm_estimates("C:", None, Some(1850)).unwrap();
+    assert_eq!(storage.subtree_allocated_clusters(vol.volume_id, Frn(10)).unwrap(), 1 + 260);
+}

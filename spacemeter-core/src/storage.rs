@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 const LEVEL_SERIES_LIMIT: usize = 100;
 
 const SCHEMA_V1_SQL: &str = r#"
@@ -381,6 +381,9 @@ impl Storage {
             if current_version < 7 && current_version > 0 {
                 tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_frn_parent ON frn_index(volume_id, parent_frn);")?;
             }
+            if current_version < 8 {
+                tx.execute_batch("ALTER TABLE volumes ADD COLUMN index_epoch INTEGER NOT NULL DEFAULT 0;")?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -465,66 +468,68 @@ impl Storage {
     /// Atomically replaces a volume's baseline FRN index and records an initial snapshot.
     pub fn replace_baseline(&mut self, volume: &VolumeInfo, entries: &[FrnEntry], snapshot: &VolumeSnapshot) -> Result<VolumeId> {
         let drive_upper = normalize_drive_letter(&volume.drive_letter);
-        let mut synthesized: Option<Vec<FrnEntry>> = None;
-        if entries.iter().any(|e| e.parent_frn.mft_index() == 5 && e.parent_frn.0 != 0) && !entries.iter().any(|e| e.is_dir && (e.frn == e.parent_frn || e.frn.mft_index() == 5)) {
-            let mut cloned = entries.to_vec();
-            crate::ntfs::mft::ensure_root_directory_entry(&mut cloned);
-            synthesized = Some(cloned);
-        }
+        let synthesized = synthesize_root_if_missing(entries);
         let entries_ref: &[FrnEntry] = synthesized.as_deref().unwrap_or(entries);
+        let (file_count, dir_count, allocated_bytes) = baseline_counts(entries_ref, volume.cluster_size);
         let tx = self.conn.transaction()?;
         let existing_id: Option<VolumeId> = tx
             .query_row("SELECT volume_id FROM volumes WHERE drive_letter = ?1", params![drive_upper], |r| r.get(0))
             .optional()?;
-        let mut file_count = 0i64;
-        let mut dir_count = 0i64;
-        let mut total_clusters = 0u64;
-        for entry in entries_ref {
-            if entry.is_dir {
-                dir_count += 1;
-            } else {
-                file_count += 1;
-            }
-            total_clusters = total_clusters.saturating_add(entry.allocated_clusters.0 as u64);
-        }
-        let allocated_bytes = total_clusters.saturating_mul(volume.cluster_size as u64) as i64;
         let volume_id = if let Some(id) = existing_id {
             tx.execute(
-                "UPDATE volumes SET volume_guid = ?1, journal_id = ?2, last_usn = ?3, cluster_size = ?4, enabled = ?5, last_sync_ts = ?6, file_count = ?7, dir_count = ?8, allocated_bytes = ?9 WHERE volume_id = ?10",
+                "UPDATE volumes SET volume_guid = ?1, journal_id = ?2, last_usn = ?3, cluster_size = ?4, enabled = ?5, last_sync_ts = ?6, file_count = ?7, dir_count = ?8, allocated_bytes = ?9, index_epoch = 1 WHERE volume_id = ?10",
                 params![volume.volume_guid, volume.journal_id as i64, volume.last_usn, volume.cluster_size as i64, i32::from(volume.enabled), volume.last_sync_ts, file_count, dir_count, allocated_bytes, id],
             )?;
-            tx.execute("DELETE FROM frn_index WHERE volume_id = ?1", params![id])?;
-            tx.execute("DELETE FROM dir_sizes WHERE volume_id = ?1", params![id])?;
             id
         } else {
             tx.execute(
-                "INSERT INTO volumes (drive_letter, volume_guid, journal_id, last_usn, cluster_size, enabled, last_sync_ts, file_count, dir_count, allocated_bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO volumes (drive_letter, volume_guid, journal_id, last_usn, cluster_size, enabled, last_sync_ts, file_count, dir_count, allocated_bytes, index_epoch) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)",
                 params![drive_upper, volume.volume_guid, volume.journal_id as i64, volume.last_usn, volume.cluster_size as i64, i32::from(volume.enabled), volume.last_sync_ts, file_count, dir_count, allocated_bytes],
             )?;
             tx.last_insert_rowid()
         };
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO frn_index (volume_id, frn, parent_frn, name, allocated_clusters, is_dir, is_estimated, hardlink_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for entry in entries_ref {
-                stmt.execute(params![
-                    volume_id,
-                    entry.frn.0 as i64,
-                    entry.parent_frn.0 as i64,
-                    stored_frn_name(entry),
-                    entry.allocated_clusters.0 as i64,
-                    i32::from(entry.is_dir),
-                    entry.estimate_status.as_flag(),
-                    entry.hardlink_count as i64,
-                ])?;
-            }
-        }
-        populate_baseline_dir_sizes(&tx, volume_id, entries_ref)?;
+        rewrite_baseline_frn_tables(&tx, volume_id, entries_ref)?;
         tx.execute(
             "INSERT INTO volume_snapshots (volume_id, ts, total_bytes, free_bytes, tracked_delta_bytes, hidden_delta_bytes, sync_kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![volume_id, snapshot.ts, snapshot.total_bytes as i64, snapshot.free_bytes as i64, snapshot.tracked_delta_bytes, snapshot.hidden_delta_bytes, snapshot.sync_kind.as_str()],
         )?;
+        tx.commit()?;
+        Ok(volume_id)
+    }
+
+    /// Returns true when an upgraded volume needs a one-time FRN baseline refresh (`index_epoch < 1`).
+    pub fn volume_needs_baseline_refresh(&self, drive_letter: &str) -> Result<bool> {
+        let drive_upper = normalize_drive_letter(drive_letter);
+        let epoch: Option<i64> = self
+            .conn
+            .query_row("SELECT index_epoch FROM volumes WHERE drive_letter = ?1", params![drive_upper], |r| r.get(0))
+            .optional()?;
+        Ok(matches!(epoch, Some(e) if e < 1))
+    }
+
+    /// Replaces `frn_index` and `dir_sizes` for an existing volume while preserving historical deltas and events.
+    pub fn refresh_baseline_preserving_history(
+        &mut self,
+        drive_letter: &str,
+        journal_id: u64,
+        last_usn: i64,
+        cluster_size: u32,
+        entries: &[FrnEntry],
+    ) -> Result<VolumeId> {
+        let drive_upper = normalize_drive_letter(drive_letter);
+        let synthesized = synthesize_root_if_missing(entries);
+        let entries_ref: &[FrnEntry] = synthesized.as_deref().unwrap_or(entries);
+        let (file_count, dir_count, allocated_bytes) = baseline_counts(entries_ref, cluster_size);
+        let tx = self.conn.transaction()?;
+        let volume_id: VolumeId = tx
+            .query_row("SELECT volume_id FROM volumes WHERE drive_letter = ?1", params![drive_upper], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| CoreError::VolumeNotFound(drive_upper.clone()))?;
+        tx.execute(
+            "UPDATE volumes SET journal_id = ?1, last_usn = ?2, cluster_size = ?3, file_count = ?4, dir_count = ?5, allocated_bytes = ?6, index_epoch = 1 WHERE volume_id = ?7",
+            params![journal_id as i64, last_usn, cluster_size as i64, file_count, dir_count, allocated_bytes, volume_id],
+        )?;
+        rewrite_baseline_frn_tables(&tx, volume_id, entries_ref)?;
         tx.commit()?;
         Ok(volume_id)
     }
@@ -2276,6 +2281,54 @@ fn reconstruct_point_sizes_into(entry: &mut FolderSeriesDto, segments: usize, si
     entry.current_size_bytes = *entry.point_sizes.last().unwrap_or(&0);
 }
 
+fn synthesize_root_if_missing(entries: &[FrnEntry]) -> Option<Vec<FrnEntry>> {
+    if entries.iter().any(|e| e.parent_frn.mft_index() == 5 && e.parent_frn.0 != 0) && !entries.iter().any(|e| e.is_dir && (e.frn == e.parent_frn || e.frn.mft_index() == 5)) {
+        let mut cloned = entries.to_vec();
+        crate::ntfs::mft::ensure_root_directory_entry(&mut cloned);
+        return Some(cloned);
+    }
+    None
+}
+
+fn baseline_counts(entries: &[FrnEntry], cluster_size: u32) -> (i64, i64, i64) {
+    let mut file_count = 0i64;
+    let mut dir_count = 0i64;
+    let mut total_clusters = 0u64;
+    for entry in entries {
+        if entry.is_dir {
+            dir_count += 1;
+        } else {
+            file_count += 1;
+        }
+        total_clusters = total_clusters.saturating_add(entry.allocated_clusters.0 as u64);
+    }
+    (file_count, dir_count, total_clusters.saturating_mul(cluster_size as u64) as i64)
+}
+
+fn rewrite_baseline_frn_tables(tx: &Transaction<'_>, volume_id: VolumeId, entries: &[FrnEntry]) -> Result<()> {
+    tx.execute("DELETE FROM frn_index WHERE volume_id = ?1", params![volume_id])?;
+    tx.execute("DELETE FROM dir_sizes WHERE volume_id = ?1", params![volume_id])?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO frn_index (volume_id, frn, parent_frn, name, allocated_clusters, is_dir, is_estimated, hardlink_count) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for entry in entries {
+            stmt.execute(params![
+                volume_id,
+                entry.frn.0 as i64,
+                entry.parent_frn.0 as i64,
+                stored_frn_name(entry),
+                entry.allocated_clusters.0 as i64,
+                i32::from(entry.is_dir),
+                entry.estimate_status.as_flag(),
+                entry.hardlink_count as i64,
+            ])?;
+        }
+    }
+    populate_baseline_dir_sizes(tx, volume_id, entries)?;
+    Ok(())
+}
+
 fn populate_baseline_dir_sizes(tx: &Transaction<'_>, volume_id: VolumeId, entries: &[FrnEntry]) -> Result<()> {
     let mut dir_parents: HashMap<u64, u64> = HashMap::new();
     let mut direct_clusters: HashMap<u64, u64> = HashMap::new();
@@ -2890,11 +2943,12 @@ mod tests {
             conn.execute("DROP INDEX IF EXISTS idx_frn_parent", []).unwrap();
             conn.pragma_update(None, "user_version", 4).unwrap();
         }
-        let storage = Storage::open(&db_path).unwrap();
+        let mut storage = Storage::open(&db_path).unwrap();
         let idx_count: i64 = storage.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_frn_parent'", [], |r| r.get(0)).unwrap();
         assert_eq!(idx_count, 1);
         let ver: i32 = storage.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!(ver, SCHEMA_VERSION);
+        assert!(storage.volume_needs_baseline_refresh("C:").unwrap());
         assert_eq!(storage.find_root_frn(1).unwrap(), Some(Frn(ntfs_root)));
         let (files, dirs, alloc_bytes, _) = storage.fast_volume_stats(1).unwrap();
         assert_eq!((files, dirs, alloc_bytes), (1, 3, 150 * mib));
@@ -2906,6 +2960,17 @@ mod tests {
         assert_eq!(l1.series[0].net_delta_bytes, 20 * mib as i64);
         assert_eq!(l1.series[0].point_sizes, vec![130 * mib, 140 * mib, 120 * mib, 150 * mib, 150 * mib]);
         assert_eq!(storage.subtree_allocated_clusters(1, Frn(999_999)).unwrap(), 0);
+        let snap_count_before: i64 = storage.conn.query_row("SELECT COUNT(*) FROM folder_deltas WHERE volume_id = 1", [], |r| r.get(0)).unwrap();
+        let refreshed = vec![
+            FrnEntry { frn: Frn(ntfs_root), parent_frn: Frn(ntfs_root), name: ".".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+            FrnEntry { frn: Frn(users_frn), parent_frn: Frn(ntfs_root), name: "Users".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+            FrnEntry { frn: Frn(file_frn), parent_frn: Frn(users_frn), name: String::new(), allocated_clusters: ClusterCount(100 * mib_c as u32), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        ];
+        storage.refresh_baseline_preserving_history("C:", 1, 150, 4096, &refreshed).unwrap();
+        assert!(!storage.volume_needs_baseline_refresh("C:").unwrap());
+        assert_eq!(storage.subtree_allocated_clusters(1, Frn(users_frn)).unwrap(), 100 * mib_c as u64);
+        let snap_count_after: i64 = storage.conn.query_row("SELECT COUNT(*) FROM folder_deltas WHERE volume_id = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(snap_count_after, snap_count_before);
     }
 
     #[test]

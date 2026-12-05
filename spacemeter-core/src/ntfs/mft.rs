@@ -487,7 +487,7 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
                         frn,
                         parent_frn: Frn(rec.ParentFileReferenceNumber),
                         name,
-                        allocated_clusters: ClusterCount::from_bytes(alloc_bytes, cluster_size)?,
+                        allocated_clusters: ClusterCount::from_ntfs_allocation(alloc_bytes, cluster_size)?,
                         is_dir,
                         estimate_status: EstimateStatus::Exact,
                         hardlink_count: links,
