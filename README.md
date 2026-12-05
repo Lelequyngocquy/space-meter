@@ -19,8 +19,8 @@ SpaceMeter fills the gap left by static disk scanners (WizTree, TreeSize, WinDir
   - `spacemeter-service`: LocalSystem Windows Service running under `PROCESS_MODE_BACKGROUND_BEGIN` + `IoPriorityVeryLow`, O(1) 60s Watchdog, O(1) `dir_sizes` index, single SQLite WAL database (`4 MB` cache cap, `< 150 MB` automatic tiered rollup), and 2-tier ACL Named Pipe IPC.
   - `spacemeter-tray`: Pure Win32 System Tray stub (`~2–3 MB` RAM, zero GPU/wgpu overhead) delivering interactive 3-button Windows Toast spike alerts.
 - **Native Fluent Dark Desktop GUI (`spacemeter-ui`, `iced`):**
-  - **Multi-Line Storage History Chart (`0 → dynamic ceiling`):** Plots real stored folder sizes (`L5` / `L10`), supports `Linear / Log` scaling, per-line visibility toggles, and transparent `#58A6FF` discrete Selection Interval `(x1 → x2)` dragging with **0-IPC live in-RAM updates**.
-  - **Delta Tree Explorer & Delta Treemap:** Red (`#F85149`) = Growth, Green (`#3FB950`) = Reduction, synced 100% to `(x1 → x2)` with clean single-point (`x1 == x2`) fallback.
+  - **Multi-Line Storage History Chart (`0 → dynamic ceiling`):** Plots real stored folder sizes starting at drive root (`L1` children) with direct click-on-line **on-demand drill-down** (`L1 → L2 → … → Ln`), **Breadcrumb & Back** navigation with cached instant parent restore, `Linear / Log` scaling, per-line visibility toggles, silent background delta patching, and `#58A6FF` discrete Selection Interval `(x1 → x2)` dragging with **0-IPC live in-RAM updates**.
+  - **Single-Level Delta Breakdown & Delta Treemap:** Strictly synced 100% to the browsed level and `(x1 → x2)` interval without nested branch clutter (Red `#F85149` = Growth, Green `#3FB950` = Reduction), with direct-file visibility and clean single-point (`x1 == x2`) fallback.
   - **Read-Only Safety (v1):** Click any folder to inspect bilingual (**English & Vietnamese**) root-cause explanations, notable file events (`>= 1 MiB`), and safe read-only actions (*Open in Explorer*, *Copy Path*, *Ignore*, *Confirm Exact Measurement*).
 - **Privacy & Security First:**
   - **Zero telemetry.**

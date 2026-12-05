@@ -186,6 +186,11 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             Err(err) => return Err(err),
         };
         let (changes, cancelled_transient) = coalesce_usn_records(&records);
+        let dir_overlay: HashMap<Frn, (Frn, String)> = changes
+            .iter()
+            .filter(|c| c.is_dir && !c.deleted && !c.latest_name.is_empty())
+            .map(|c| (c.frn, (c.latest_parent, c.latest_name.clone())))
+            .collect();
         let mut acc = SyncAccumulator::default();
         let mut touched_frns: HashSet<Frn> = HashSet::new();
         let mut estimated_entries = 0usize;
@@ -195,22 +200,29 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             for idx in plan.exact_indices {
                 let change = &changes[idx];
                 touched_frns.insert(change.frn);
-                self.apply_exact_change(&vol, change, ts, &mut acc)?;
+                self.apply_exact_change(&vol, change, ts, &dir_overlay, &mut acc)?;
             }
             let mut raw_est_records: Vec<(Frn, &CoalescedFrnChange, ClusterCount, i64)> = Vec::new();
             let mut raw_est_total_bytes = 0i64;
             for (dir_frn, storm) in plan.storm_dirs {
+                let storm_dir_excluded = self
+                    .storage
+                    .resolve_path_checked(vol.volume_id, &vol.drive_letter, dir_frn, &dir_overlay)?
+                    .is_some_and(|p| self.excluder.is_excluded(&p));
                 let mut sample_clusters_sum = 0u64;
                 let mut sample_measured = 0u64;
                 for idx in storm.sample_indices {
                     let change = &changes[idx];
                     touched_frns.insert(change.frn);
                     let before_len = acc.upserted_frns.len();
-                    self.apply_exact_change(&vol, change, ts, &mut acc)?;
+                    self.apply_exact_change(&vol, change, ts, &dir_overlay, &mut acc)?;
                     if acc.upserted_frns.len() > before_len {
                         sample_clusters_sum += acc.upserted_frns.last().unwrap().allocated_clusters.0 as u64;
                         sample_measured += 1;
                     }
+                }
+                if storm_dir_excluded {
+                    continue;
                 }
                 let mean_clusters = sample_clusters_sum.checked_div(sample_measured).unwrap_or(1).min(u32::MAX as u64) as u32;
                 for idx in storm.unsampled_indices {
@@ -245,14 +257,14 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         } else {
             for change in &changes {
                 touched_frns.insert(change.frn);
-                self.apply_exact_change(&vol, change, ts, &mut acc)?;
+                self.apply_exact_change(&vol, change, ts, &dir_overlay, &mut acc)?;
             }
         }
         let extra_dirty: Vec<Frn> = self.dirty_open_files.iter().copied().filter(|f| !touched_frns.contains(f)).collect();
         for frn in extra_dirty {
             self.probe_dirty_open_frn(&vol, frn, ts, &mut acc)?;
         }
-        let folder_deltas = self.materialize_folder_deltas(&vol, ts, &acc.dir_deltas)?;
+        let folder_deltas = self.materialize_folder_deltas(&vol, ts, &dir_overlay, &acc.dir_deltas)?;
         let hidden_delta_bytes = os_used_delta.unwrap_or(acc.tracked_delta_bytes) - acc.tracked_delta_bytes;
         let snapshot = VolumeSnapshot {
             volume_id: vol.volume_id,
@@ -330,12 +342,13 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                 }
             }
         }
+        let empty_overlay = HashMap::new();
         let mut correction_deltas = Vec::with_capacity(dir_corrections.len());
         for (dir_frn, delta_bytes) in dir_corrections {
             if delta_bytes == 0 {
                 continue;
             }
-            let path_hint = self.storage.resolve_path(vol.volume_id, &drive, dir_frn)?;
+            let path_hint = resolve_delta_path_hint(self.storage, vol.volume_id, &drive, dir_frn, &empty_overlay)?;
             let root_cause_id = self.root_cause.match_path(&path_hint).map(|r| r.id.clone());
             correction_deltas.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id });
         }
@@ -364,10 +377,13 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         Ok(dirs)
     }
 
-    fn apply_exact_change(&mut self, vol: &VolumeInfo, change: &CoalescedFrnChange, ts: i64, acc: &mut SyncAccumulator) -> Result<()> {
+    fn apply_exact_change(&mut self, vol: &VolumeInfo, change: &CoalescedFrnChange, ts: i64, dir_overlay: &HashMap<Frn, (Frn, String)>, acc: &mut SyncAccumulator) -> Result<()> {
         let old_opt = self.storage.get_frn(vol.volume_id, change.frn)?;
         let parent_for_path = if change.deleted { old_opt.as_ref().map(|o| o.parent_frn).unwrap_or(change.latest_parent) } else { change.latest_parent };
-        let parent_path = self.storage.resolve_path(vol.volume_id, &vol.drive_letter, parent_for_path)?;
+        let parent_path = self
+            .storage
+            .resolve_path_checked(vol.volume_id, &vol.drive_letter, parent_for_path, dir_overlay)?
+            .unwrap_or_else(|| format!(r"{}\", normalize_drive_letter(&vol.drive_letter)));
         let full_path = if parent_path.ends_with('\\') { format!("{parent_path}{}", change.latest_name) } else { format!(r"{parent_path}\{}", change.latest_name) };
         if self.excluder.is_excluded_entry(&full_path, &change.latest_name) {
             return Ok(());
@@ -520,19 +536,35 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         })
     }
 
-    fn materialize_folder_deltas(&self, vol: &VolumeInfo, ts: i64, dir_deltas: &HashMap<Frn, (i64, i64, bool)>) -> Result<Vec<FolderDelta>> {
+    fn materialize_folder_deltas(&self, vol: &VolumeInfo, ts: i64, dir_overlay: &HashMap<Frn, (Frn, String)>, dir_deltas: &HashMap<Frn, (i64, i64, bool)>) -> Result<Vec<FolderDelta>> {
         let mut result = Vec::with_capacity(dir_deltas.len());
         for (&dir_frn, &(delta_bytes, moved_bytes, is_est)) in dir_deltas {
             if delta_bytes == 0 && moved_bytes == 0 {
                 continue;
             }
-            let path_hint = self.storage.resolve_path(vol.volume_id, &vol.drive_letter, dir_frn)?;
+            let path_hint = resolve_delta_path_hint(self.storage, vol.volume_id, &vol.drive_letter, dir_frn, dir_overlay)?;
             let estimate_status = if is_est { EstimateStatus::Estimated } else { EstimateStatus::Exact };
             let root_cause_id = self.root_cause.match_path(&path_hint).map(|r| r.id.clone());
             result.push(FolderDelta { volume_id: vol.volume_id, bucket_ts: ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status, root_cause_id });
         }
         Ok(result)
     }
+}
+
+fn resolve_delta_path_hint(
+    storage: &Storage,
+    volume_id: i64,
+    drive_letter: &str,
+    dir_frn: Frn,
+    dir_overlay: &HashMap<Frn, (Frn, String)>,
+) -> Result<String> {
+    if let Some(resolved) = storage.resolve_path_checked(volume_id, drive_letter, dir_frn, dir_overlay)? {
+        return Ok(resolved);
+    }
+    if let Some(prior) = storage.find_last_known_folder_path(volume_id, drive_letter, dir_frn)? {
+        return Ok(prior);
+    }
+    Ok(String::new())
 }
 
 fn unix_now() -> i64 {

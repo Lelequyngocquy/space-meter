@@ -1,9 +1,8 @@
 use spacemeter_core::{
-    apply_level_patch, apply_series_patch, classify_under_parent, derive_interval_report,
-    derive_level_interval_report, files_in_branch_interval, level_depth, normalize_level_path, parent_level_path,
-    selection_index_range, truncate_path_to_depth, ClusterCount, EstimateStatus, FileEvent, FileEventKind,
-    FolderDelta, Frn, FrnEntry, LevelChildKind, LevelPatchQuery, QueryRange, SeriesPatchQuery, Storage,
-    SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
+    apply_level_patch, classify_under_parent, derive_level_interval_report, files_in_branch_interval, level_depth,
+    normalize_level_path, parent_level_path, selection_index_range, ClusterCount, EstimateStatus, FileEvent,
+    FileEventKind, FolderDelta, Frn, FrnEntry, LevelChildKind, LevelPatchQuery, QueryRange, Storage, SyncCommitBatch,
+    SyncKind, VolumeInfo, VolumeSnapshot,
 };
 use std::time::Instant;
 use tempfile::tempdir;
@@ -163,30 +162,32 @@ fn reconstructs_real_folder_point_sizes_matching_interval_queries_across_any_x1_
     };
     storage.commit_sync_batch(&delete_batch).unwrap();
     let chart_range = QueryRange::new(1000, 4600).unwrap();
-    let series_report = storage.query_folder_series(vol_id, chart_range, 5, 4).unwrap();
-    assert_eq!(series_report.point_timestamps, vec![1000, 1900, 2800, 3700, 4600]);
-    let docker = series_report.series.iter().find(|s| s.path == r"C:\Docker\wsl").unwrap();
-    let old_patch = series_report.series.iter().find(|s| s.path == r"C:\OldPatch").unwrap();
+    let l1_report = storage.query_folder_level(vol_id, r"C:\", chart_range, 4).unwrap();
+    let l2_docker = storage.query_folder_level(vol_id, r"C:\Docker", chart_range, 4).unwrap();
+    assert_eq!(l1_report.point_timestamps, vec![1000, 1900, 2800, 3700, 4600]);
+    let docker = l1_report.series.iter().find(|s| s.path == r"C:\Docker").unwrap();
+    let old_patch = l1_report.series.iter().find(|s| s.path == r"C:\OldPatch").unwrap();
     let mib = 1_048_576u64;
     assert_eq!(docker.point_sizes, vec![32 * mib, 32 * mib, 44 * mib, 44 * mib, 44 * mib]);
     assert_eq!(old_patch.point_sizes, vec![16 * mib, 16 * mib, 16 * mib, 16 * mib, 0]);
-    assert_eq!(selection_index_range(&series_report.point_timestamps, 2, 2), None);
+    let docker_wsl = l2_docker.series.iter().find(|s| s.path == r"C:\Docker\wsl").unwrap();
+    assert_eq!(docker_wsl.point_sizes, vec![32 * mib, 32 * mib, 44 * mib, 44 * mib, 44 * mib]);
+    assert_eq!(selection_index_range(&l1_report.point_timestamps, 2, 2), None);
     for x1 in 0..4 {
         for x2 in (x1 + 1)..=4 {
-            let sub_range = selection_index_range(&series_report.point_timestamps, x1, x2).unwrap();
+            let sub_range = selection_index_range(&l1_report.point_timestamps, x1, x2).unwrap();
             let interval = storage.query_interval(vol_id, sub_range, 50, 20).unwrap();
-            let derived = derive_interval_report(&series_report, x1, x2).unwrap();
+            let derived = derive_level_interval_report(&l1_report, x1, x2).unwrap();
             assert_eq!(derived.range, interval.range);
             assert_eq!(derived.tracked_delta_bytes, interval.tracked_delta_bytes);
             assert_eq!(derived.total_added_bytes, interval.total_added_bytes);
             assert_eq!(derived.total_removed_bytes, interval.total_removed_bytes);
-            assert_eq!(derived.top_folders.len(), interval.top_folders.len());
-            for s in &series_report.series {
+            for s in &l1_report.series {
                 let expected = s.point_sizes[x2] as i64 - s.point_sizes[x1] as i64;
                 let actual: i64 = interval
                     .top_folders
                     .iter()
-                    .filter(|f| truncate_path_to_depth(&f.path_hint, 5) == s.path)
+                    .filter(|f| classify_under_parent(&f.path_hint, &s.path).is_some())
                     .map(|f| f.delta_bytes)
                     .sum();
                 assert_eq!(actual, expected, "mismatch on {} for ({x1} -> {x2})", s.path);
@@ -211,10 +212,10 @@ fn slim_frn_v4_omits_regular_file_names_and_incremental_series_patch_matches_ful
     assert_eq!(storage.get_frn(vol_id, Frn(11)).unwrap().unwrap().name, "ext4.vhdx");
     assert_eq!(storage.get_frn(vol_id, Frn(12)).unwrap().unwrap().name, "");
     let chart_range = QueryRange::new(1000, 5000).unwrap();
-    let mut patched = storage.query_folder_series(vol_id, chart_range, 10, 4).unwrap();
-    let noop_patch = storage.query_series_patch(vol_id, SeriesPatchQuery { range: chart_range, max_depth: 10, bucket_count: 4, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
+    let mut patched = storage.query_folder_level(vol_id, r"C:\", chart_range, 4).unwrap();
+    let noop_patch = storage.query_level_patch(vol_id, LevelPatchQuery { range: chart_range, parent_path: r"C:\".to_string(), bucket_count: 4, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
     assert!(noop_patch.is_empty());
-    assert!(!apply_series_patch(&mut patched, &noop_patch));
+    assert!(!apply_level_patch(&mut patched, &noop_patch));
     let growth_batch = SyncCommitBatch {
         volume_id: vol_id,
         journal_id: 9001,
@@ -227,14 +228,13 @@ fn slim_frn_v4_omits_regular_file_names_and_incremental_series_patch_matches_ful
         snapshot: sample_snapshot(vol_id, 3200, 8 * 1_048_576, 0, SyncKind::Live),
     };
     storage.commit_sync_batch(&growth_batch).unwrap();
-    let patch = storage.query_series_patch(vol_id, SeriesPatchQuery { range: chart_range, max_depth: 10, bucket_count: 4, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
+    let patch = storage.query_level_patch(vol_id, LevelPatchQuery { range: chart_range, parent_path: r"C:\".to_string(), bucket_count: 4, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
     assert!(!patch.requires_full_reload && !patch.is_empty());
-    assert!(apply_series_patch(&mut patched, &patch));
-    let full = storage.query_folder_series(vol_id, chart_range, 10, 4).unwrap();
+    assert!(apply_level_patch(&mut patched, &patch));
+    let full = storage.query_folder_level(vol_id, r"C:\", chart_range, 4).unwrap();
     assert_eq!(patched.series[0].point_sizes, full.series[0].point_sizes);
-    assert_eq!(patched.all_folders[0].point_sizes, full.all_folders[0].point_sizes);
     assert_eq!(patched.tracked_delta_bytes, full.tracked_delta_bytes);
-    assert_eq!(derive_interval_report(&patched, 0, 4).unwrap().tracked_delta_bytes, derive_interval_report(&full, 0, 4).unwrap().tracked_delta_bytes);
+    assert_eq!(derive_level_interval_report(&patched, 0, 4).unwrap().tracked_delta_bytes, derive_level_interval_report(&full, 0, 4).unwrap().tracked_delta_bytes);
 }
 
 #[test]
@@ -412,4 +412,36 @@ fn query_level_patch_incrementally_updates_active_depth_and_direct_files() {
     assert_eq!(patched_l2.series, full_l2.series);
     assert_eq!(patched_l2.window_files, full_l2.window_files);
     assert_eq!(derive_level_interval_report(&patched_l2, 0, 4).unwrap().top_folders, derive_level_interval_report(&full_l2, 0, 4).unwrap().top_folders);
+}
+
+#[test]
+fn baseline_without_root_entry_synthesizes_root_and_preserves_real_level_sizes() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let ntfs_root = Frn((5u64 << 48) | 5u64);
+    let mib_c = (1_048_576 / 4096) as u32;
+    let mib = 1_048_576u64;
+    let baseline = vec![
+        FrnEntry { frn: Frn(10), parent_frn: ntfs_root, name: "Users".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(11), parent_frn: Frn(10), name: "dev".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(100), parent_frn: Frn(11), name: "vhdx.img".to_string(), allocated_clusters: ClusterCount(120 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+    ];
+    let vol_id = storage.replace_baseline(&sample_volume(), &baseline, &sample_snapshot(0, 1000, 0, 0, SyncKind::Scheduled)).unwrap();
+    let rep = storage.query_folder_level(vol_id, r"C:\", QueryRange::new(1000, 2000).unwrap(), 4).unwrap();
+    assert!(rep.series.is_empty());
+    storage.commit_sync_batch(&SyncCommitBatch {
+        volume_id: vol_id,
+        journal_id: 9001,
+        new_last_usn: 2000,
+        sync_ts: 1500,
+        upserted_frns: vec![FrnEntry { frn: Frn(100), parent_frn: Frn(11), name: "vhdx.img".to_string(), allocated_clusters: ClusterCount(148 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 }],
+        deleted_frns: vec![],
+        folder_deltas: vec![FolderDelta { volume_id: vol_id, bucket_ts: 1500, tier: 0, dir_frn: Frn(11), path_hint: r"C:\Users\dev".to_string(), delta_bytes: (28 * mib) as i64, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None }],
+        file_events: vec![],
+        snapshot: sample_snapshot(vol_id, 1500, (28 * mib) as i64, 0, SyncKind::Live),
+    }).unwrap();
+    let l1 = storage.query_folder_level(vol_id, r"C:\", QueryRange::new(1000, 2000).unwrap(), 4).unwrap();
+    assert_eq!(l1.series.len(), 1);
+    assert_eq!(l1.series[0].path, r"C:\Users");
+    assert_eq!(l1.series[0].current_size_bytes, 148 * mib);
+    assert_eq!(l1.series[0].point_sizes, vec![120 * mib, 120 * mib, 148 * mib, 148 * mib, 148 * mib]);
 }

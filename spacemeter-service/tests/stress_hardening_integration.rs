@@ -1,6 +1,6 @@
 use spacemeter_core::ntfs::usn::reasons;
 use spacemeter_core::{
-    current_process_handle_count, current_process_memory_bytes, derive_interval_report, AlertKind, AppConfig,
+    current_process_handle_count, current_process_memory_bytes, derive_level_interval_report, AlertKind, AppConfig,
     ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher,
     Storage, SyncCommitBatch, SyncConfig, SyncEngine, SyncKind, UsnJournalState, VolumeBackend, VolumeSnapshot,
     VolumeSpaceInfo,
@@ -284,8 +284,8 @@ fn scenario_4_24h_soak_ram_db_cap_and_zero_handle_leak() {
         }
         let _ = sched.tick(ts).unwrap();
         let vol = sched.storage().get_volume_by_drive("C:").unwrap().unwrap();
-        let series = sched.storage().query_folder_series(vol.volume_id, QueryRange::new(start_ts, ts).unwrap(), 10, 24).unwrap();
-        let derived = derive_interval_report(&series, 0, 24).unwrap();
+        let series = sched.storage().query_folder_level(vol.volume_id, r"C:\", QueryRange::new(start_ts, ts).unwrap(), 24).unwrap();
+        let derived = derive_level_interval_report(&series, 0, 24).unwrap();
         assert!(derived.tracked_delta_bytes > 0);
         if cycle == 5 {
             warmup_handles = current_process_handle_count();

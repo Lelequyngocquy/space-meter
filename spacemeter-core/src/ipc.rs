@@ -4,10 +4,7 @@ use crate::engine::{ConfirmSummary, SyncSummary};
 use crate::error::{CoreError, Result};
 use crate::model::QueryRange;
 use crate::ntfs::volume::{to_wide_null, OwnedHandle};
-use crate::storage::{
-    FolderLevelReport, FolderSeriesReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery,
-    SeriesDeltaPatch, SeriesPatchQuery, TimelineBucket,
-};
+use crate::storage::{FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery, TimelineBucket};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::thread;
 use std::time::Duration;
@@ -71,8 +68,6 @@ pub enum IpcRequest {
     UpdateSystemConfig { settings: SystemSettings },
     PollAlerts { since_id: i64 },
     QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
-    QueryFolderSeries { drive: String, range: QueryRange, max_depth: usize, bucket_count: usize },
-    QuerySeriesPatch { drive: String, query: SeriesPatchQuery },
     QueryFolderLevel { drive: String, parent_path: String, range: QueryRange, bucket_count: usize },
     QueryLevelPatch { drive: String, query: LevelPatchQuery },
 }
@@ -100,9 +95,7 @@ pub enum IpcResponse {
     AccessDenied(String),
     Error(String),
     Timeline(Vec<TimelineBucket>),
-    FolderSeries(FolderSeriesReport),
-    SeriesPatch(SeriesDeltaPatch),
-    FolderLevel(FolderLevelReport),
+    FolderLevel(Box<FolderLevelReport>),
     LevelPatch(LevelDeltaPatch),
 }
 

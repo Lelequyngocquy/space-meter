@@ -1,8 +1,8 @@
 use spacemeter_core::{
-    AppConfig, AppLanguage, AutoUpdateMode, ClusterCount, ConfirmSummary, EstimateStatus, FolderLevelReport,
-    FolderSeriesReport, Frn, FrnEntry, IntervalReport, LevelDeltaPatch, LevelPatchQuery, PathExcluder, QueryRange,
-    RawUsnRecord, Result, RootCauseMatcher, SeriesDeltaPatch, SeriesPatchQuery, ServiceStatusDto, Storage,
-    SyncSummary, SystemSettings, TimelineBucket, UserSettings, UsnJournalState, VolumeBackend, VolumeSpaceInfo,
+    AppConfig, AppLanguage, AutoUpdateMode, ClusterCount, ConfirmSummary, EstimateStatus, FolderLevelReport, Frn,
+    FrnEntry, IntervalReport, LevelDeltaPatch, LevelPatchQuery, PathExcluder, QueryRange, RawUsnRecord, Result,
+    RootCauseMatcher, ServiceStatusDto, Storage, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
+    UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::{
@@ -70,8 +70,6 @@ impl ServiceClient for NonAdminSystemClient {
     fn fetch_snapshot(&self) -> std::result::Result<ServiceSnapshot, IpcError> { self.0.fetch_snapshot() }
     fn query_interval(&self, drive: &str, range: QueryRange, folder_limit: usize, file_limit: usize) -> std::result::Result<IntervalReport, IpcError> { self.0.query_interval(drive, range, folder_limit, file_limit) }
     fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> std::result::Result<Vec<TimelineBucket>, IpcError> { self.0.query_timeline(drive, range, bucket_count) }
-    fn query_folder_series(&self, drive: &str, range: QueryRange, max_depth: usize, bucket_count: usize) -> std::result::Result<FolderSeriesReport, IpcError> { self.0.query_folder_series(drive, range, max_depth, bucket_count) }
-    fn query_series_patch(&self, drive: &str, query: SeriesPatchQuery) -> std::result::Result<SeriesDeltaPatch, IpcError> { self.0.query_series_patch(drive, query) }
     fn query_folder_level(&self, drive: &str, parent_path: &str, range: QueryRange, bucket_count: usize) -> std::result::Result<FolderLevelReport, IpcError> { self.0.query_folder_level(drive, parent_path, range, bucket_count) }
     fn query_level_patch(&self, drive: &str, query: LevelPatchQuery) -> std::result::Result<LevelDeltaPatch, IpcError> { self.0.query_level_patch(drive, query) }
     fn trigger_sync(&self, drive: &str, exact: bool) -> std::result::Result<SyncSummary, IpcError> { self.0.trigger_sync(drive, exact) }
