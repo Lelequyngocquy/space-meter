@@ -120,6 +120,32 @@ fn short_tag(title: &str) -> String {
 
 /// Compact fixed height (`275 px`) for both lower Delta panels so the Hero Multi-Line Chart fits cleanly.
 pub const COMPACT_DELTA_PANEL_HEIGHT: f32 = 275.0;
+const COL_DELTA_W: f32 = 148.0;
+const COL_SIZE_W: f32 = 112.0;
+const COL_TAG_W: f32 = 118.0;
+const COL_ACTION_W: f32 = 24.0;
+const COL_GAP: f32 = 6.0;
+const ROW_PAD_H: f32 = 6.0;
+const SCROLL_RIGHT_PAD: f32 = 8.0;
+const ROW_FIXED_H: f32 = 30.0;
+const DELTA_TEXT_W: f32 = 88.0;
+const DELTA_BAR_W: f32 = 54.0;
+const SIZE_TEXT_W: f32 = 66.0;
+const SIZE_BAR_W: f32 = 40.0;
+
+/// Computes invariant pill-bar reference scales across all changed entries at the current level before filtering.
+pub fn level_bar_reference_scales(folders: &[AggregatedFolderDelta]) -> (f32, f32) {
+    let mut max_delta: u64 = 1;
+    let mut max_total: u64 = 1;
+    for folder in folders {
+        if folder.delta_bytes == 0 && folder.moved_bytes == 0 {
+            continue;
+        }
+        max_delta = max_delta.max(folder.delta_bytes.unsigned_abs());
+        max_total = max_total.max(folder.current_size_bytes);
+    }
+    (max_delta as f32, max_total as f32)
+}
 
 /// Props passed into `view_delta_tree_panel` for the left-side single-level Delta Breakdown card.
 pub struct DeltaTreeProps<'a> {
@@ -153,13 +179,15 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
     .spacing(6)
     .align_y(Alignment::Center);
     let col_headers = row![
-        text(s.tree_col_folder).size(11).color(INK_MUTED).width(Length::FillPortion(5)),
-        text(s.tree_col_delta).size(11).color(INK_MUTED).width(Length::Fixed(148.0)),
-        text(s.tree_col_total_size).size(11).color(INK_MUTED).width(Length::Fixed(112.0)),
-        text(s.tree_col_root_cause).size(11).color(INK_MUTED).width(Length::Fixed(142.0)),
+        container(text(s.tree_col_folder).size(11).color(INK_MUTED).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
+        text(s.tree_col_delta).size(11).color(INK_MUTED).wrapping(text::Wrapping::None).width(Length::Fixed(COL_DELTA_W)),
+        text(s.tree_col_total_size).size(11).color(INK_MUTED).wrapping(text::Wrapping::None).width(Length::Fixed(COL_SIZE_W)),
+        text(s.tree_col_root_cause).size(11).color(INK_MUTED).wrapping(text::Wrapping::None).width(Length::Fixed(COL_TAG_W)),
+        space::horizontal().width(Length::Fixed(COL_ACTION_W)),
     ]
-    .spacing(8)
-    .padding(iced::Padding { top: 4.0, right: 14.0, bottom: 4.0, left: 6.0 });
+    .spacing(COL_GAP)
+    .align_y(Alignment::Center)
+    .padding(iced::Padding { top: 4.0, right: ROW_PAD_H + SCROLL_RIGHT_PAD, bottom: 4.0, left: ROW_PAD_H });
     let sep = container(space::horizontal()).height(Length::Fixed(1.0)).width(Length::Fill).style(divider_style);
     if props.is_single_point {
         let hint = container(text(s.fallback_single_point_hint).size(12).color(INK_MUTED)).padding(12).center_x(Length::Fill).center_y(Length::Fill);
@@ -194,12 +222,11 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             lang: props.lang,
         },
     );
+    let (max_delta, max_total) = level_bar_reference_scales(&rep.top_folders);
     let mut body = column![].spacing(3).width(Length::Fill);
     if rows.is_empty() {
         body = body.push(container(text(s.label_no_changes).size(12).color(INK_MUTED)).padding(12));
     } else {
-        let max_delta = rows.iter().map(|r| r.delta_bytes.unsigned_abs()).max().unwrap_or(1).max(1) as f32;
-        let max_total = rows.iter().map(|r| r.total_size_bytes).max().unwrap_or(1).max(1) as f32;
         for r in rows {
             let is_selected = props.selected_path == Some(r.path.as_str());
             let delta_frac = (r.delta_bytes.unsigned_abs() as f32 / max_delta).clamp(0.08, 1.0);
@@ -208,70 +235,86 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             let chip_style = if r.is_deleted { deleted_chip_style } else if is_file { file_chip_style } else { folder_chip_style };
             let item_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0))).style(chip_style);
             let name_col = if r.is_deleted { INK_MUTED } else { INK_PRIMARY };
-            let path_cell = row![item_glyph, text(r.display_name).size(12).color(name_col)]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Length::FillPortion(5));
+            let name_clip = container(text(r.display_name).size(12).color(name_col).wrapping(text::Wrapping::None)).width(Length::Fill).center_y(Length::Fill).clip(true);
+            let path_cell = row![item_glyph, name_clip].spacing(COL_GAP).align_y(Alignment::Center).width(Length::Fill).height(Length::Fill);
             let d_col = if r.is_deleted { INK_MUTED } else { delta_color(r.delta_bytes) };
-            let delta_cell = row![
-                text(format_signed_bytes(r.delta_bytes)).size(12).font(Font::MONOSPACE).color(d_col).width(Length::Fixed(78.0)),
-                mini_pill_bar(delta_frac, d_col, 52.0),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .width(Length::Fixed(148.0));
-            let size_cell = if r.is_deleted {
-                row![text(s.label_deleted_status).size(12).color(INK_MUTED).width(Length::Fill)]
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fixed(112.0))
+            let delta_label = container(text(format_signed_bytes(r.delta_bytes)).size(12).font(Font::MONOSPACE).color(d_col).wrapping(text::Wrapping::None))
+                .width(Length::Fixed(DELTA_TEXT_W))
+                .center_y(Length::Fill)
+                .clip(true);
+            let delta_cell = row![delta_label, mini_pill_bar(delta_frac, d_col, DELTA_BAR_W)]
+                .spacing(COL_GAP)
+                .align_y(Alignment::Center)
+                .width(Length::Fixed(COL_DELTA_W))
+                .height(Length::Fill);
+            let size_cell: Element<'a, Message> = if r.is_deleted {
+                container(text(s.label_deleted_status).size(12).color(INK_MUTED).wrapping(text::Wrapping::None))
+                    .width(Length::Fixed(COL_SIZE_W))
+                    .center_y(Length::Fill)
+                    .clip(true)
+                    .into()
             } else {
                 let total_label = if r.total_size_bytes > 0 { format_bytes(r.total_size_bytes) } else { "-".to_string() };
-                row![
-                    text(total_label).size(12).font(Font::MONOSPACE).color(INK_PRIMARY).width(Length::Fixed(64.0)),
-                    mini_pill_bar(total_frac, Color::from_rgb(0.498, 0.545, 0.600), 34.0),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .width(Length::Fixed(112.0))
+                let size_text = container(text(total_label).size(12).font(Font::MONOSPACE).color(INK_PRIMARY).wrapping(text::Wrapping::None))
+                    .width(Length::Fixed(SIZE_TEXT_W))
+                    .center_y(Length::Fill)
+                    .clip(true);
+                row![size_text, mini_pill_bar(total_frac, Color::from_rgb(0.498, 0.545, 0.600), SIZE_BAR_W)]
+                    .spacing(COL_GAP)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fixed(COL_SIZE_W))
+                    .height(Length::Fill)
+                    .into()
             };
-            let tag_cell: Element<'a, Message> = if r.is_estimated {
-                container(text(s.label_est_badge).size(10).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 7]).style(badge_style(ESTIMATE_AMBER)).into()
+            let tag_pill: Element<'a, Message> = if r.is_estimated {
+                container(text(s.label_est_badge).size(10).font(Font::MONOSPACE).color(ESTIMATE_AMBER).wrapping(text::Wrapping::None))
+                    .padding([2, 7])
+                    .style(badge_style(ESTIMATE_AMBER))
+                    .into()
             } else if r.moved_bytes != 0 && r.delta_bytes == 0 {
-                container(text(s.label_moved_badge).size(10).font(Font::MONOSPACE).color(SELECTION_BLUE)).padding([2, 7]).style(badge_style(SELECTION_BLUE)).into()
+                container(text(s.label_moved_badge).size(10).font(Font::MONOSPACE).color(SELECTION_BLUE).wrapping(text::Wrapping::None))
+                    .padding([2, 7])
+                    .style(badge_style(SELECTION_BLUE))
+                    .into()
             } else if let Some(tag) = r.root_cause_tag {
-                container(text(tag).size(10).color(INK_PRIMARY)).padding([2, 7]).style(tag_pill_style).into()
+                container(text(tag).size(10).color(INK_PRIMARY).wrapping(text::Wrapping::None)).padding([2, 7]).style(tag_pill_style).into()
             } else {
                 space::horizontal().into()
             };
+            let tag_slot = container(tag_pill).width(Length::Fixed(COL_TAG_W)).center_y(Length::Fill).clip(true);
             let drill_btn: Element<'a, Message> = if r.entry_kind == LevelEntryKind::Directory {
-                button(text("→").size(11).font(Font::MONOSPACE))
-                    .padding([1, 6])
+                button(container(text("→").size(11).font(Font::MONOSPACE)).center(Length::Fill))
+                    .padding(0)
+                    .width(Length::Fixed(COL_ACTION_W))
+                    .height(Length::Fixed(20.0))
                     .style(nav_button(false))
                     .on_press(Message::DrillDownFolder(r.path.clone()))
                     .into()
             } else {
-                space::horizontal().width(Length::Fixed(24.0)).into()
+                space::horizontal().width(Length::Fixed(COL_ACTION_W)).into()
             };
-            let row_content = row![path_cell, delta_cell, size_cell, container(tag_cell).width(Length::Fixed(112.0)), drill_btn]
-                .spacing(6)
+            let row_content = row![path_cell, delta_cell, size_cell, tag_slot, drill_btn]
+                .spacing(COL_GAP)
                 .align_y(Alignment::Center)
-                .width(Length::Fill);
+                .width(Length::Fill)
+                .height(Length::Fill);
             let drv = props.drive.to_string();
             let path_click = r.path.clone();
             body = body.push(
                 button(row_content)
-                    .padding([5, 6])
+                    .padding(iced::Padding { top: 0.0, right: ROW_PAD_H, bottom: 0.0, left: ROW_PAD_H })
                     .width(Length::Fill)
+                    .height(Length::Fixed(ROW_FIXED_H))
+                    .clip(true)
                     .style(tree_row_button(is_selected))
                     .on_press(Message::SelectInspectFolder { drive: drv, path: path_click }),
             );
         }
     }
-    let scroll_rows = scrollable(container(body).padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Length::Fill))
+    let scroll_rows = scrollable(container(body).padding(iced::Padding { top: 0.0, right: SCROLL_RIGHT_PAD, bottom: 0.0, left: 0.0 }).width(Length::Fill))
         .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
         .height(Length::Fill);
-    let content = column![header_bar, col_headers, sep, scroll_rows].spacing(5).width(Length::Fill).height(Length::Fill);
+    let content = column![header_bar, col_headers, sep, scroll_rows].spacing(6).width(Length::Fill).height(Length::Fill);
     container(content).padding(12).width(Length::FillPortion(53)).height(Length::Fill).style(panel_style).into()
 }
 
@@ -381,5 +424,8 @@ mod tests {
         assert_eq!(filtered.len(), 2);
         assert!(!filtered.iter().any(|r| r.path.eq_ignore_ascii_case(r"C:\Users")));
         assert!(!filtered.iter().any(|r| r.entry_kind == LevelEntryKind::OtherDirectFiles));
+        let (scale_delta, scale_total) = level_bar_reference_scales(&folders);
+        assert_eq!(scale_delta, 500_000_000.0);
+        assert_eq!(scale_total, 32_000_000_000.0);
     }
 }
