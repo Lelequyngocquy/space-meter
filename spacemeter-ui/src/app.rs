@@ -8,14 +8,14 @@ use crate::ipc_client::{
     classify_snapshot_result, classify_status_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient,
     ServiceClient, ServiceSnapshot,
 };
-use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_panel_loading, StatusStripProps};
+use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_state_card as render_state_card, StateCardProps, StatusStripProps};
 use crate::root_cause_view::{
     resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
 };
 use crate::settings_view::{validate_rules_toml, view_settings, SettingsDraft, SettingsViewProps};
 use crate::theme::{
-    divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme,
-    strip_style, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+    divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme, GROWTH_RED,
+    INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
 use crate::timeline::{view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode};
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
@@ -966,7 +966,7 @@ impl SpaceMeterApp {
         let main_area = match &self.connection {
             ConnectionState::Connecting => self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false, true),
             ConnectionState::ServiceOffline(detail) => self.view_state_card(s.status_offline_title, s.status_offline_body, Some(format!("{}\n({detail})", s.status_offline_hint)), true, false),
-            ConnectionState::InitialScanning => self.view_state_card(s.status_initial_scan_title, s.status_initial_scan_body, None, true, true),
+            ConnectionState::InitialScanning => self.view_state_card(s.status_initial_scan_title, s.status_initial_scan_body, None, false, true),
             ConnectionState::Error(detail) => self.view_state_card(s.status_error_prefix, detail, None, true, false),
             ConnectionState::Connected => self.view_connected_dashboard(s),
         };
@@ -976,21 +976,7 @@ impl SpaceMeterApp {
     }
 
     fn view_state_card<'a>(&'a self, title: &'a str, body: &'a str, hint: Option<String>, show_retry: bool, show_spinner: bool) -> Element<'a, Message> {
-        let s = strings(self.language);
-        let mut inner = column![].spacing(12).max_width(680);
-        if show_spinner {
-            inner = inner.push(container(view_panel_loading(title, self.loading_phase)).height(Length::Fixed(64.0)).width(Length::Fill));
-        } else {
-            inner = inner.push(text(title).size(20).color(INK_PRIMARY));
-        }
-        inner = inner.push(text(body).size(14).color(INK_MUTED));
-        if let Some(code_hint) = hint {
-            inner = inner.push(container(text(code_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY)).padding(10).style(strip_style));
-        }
-        if show_retry {
-            inner = inner.push(button(text(s.btn_retry).size(13)).padding([8, 16]).style(primary_button).on_press(Message::RefreshNow));
-        }
-        container(container(inner).padding(24).style(panel_style)).center_x(Length::Fill).center_y(Length::Fill).height(Length::Fill).into()
+        render_state_card(StateCardProps { title, body, hint, show_retry, show_spinner, phase: self.loading_phase, lang: self.language })
     }
 
     fn view_connected_dashboard<'a>(&'a self, s: &'static crate::i18n::Strings) -> Element<'a, Message> {

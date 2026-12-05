@@ -63,6 +63,7 @@ pub struct Strings {
     pub status_offline_hint: &'static str,
     pub status_initial_scan_title: &'static str,
     pub status_initial_scan_body: &'static str,
+    pub status_auto_polling: &'static str,
     pub status_error_prefix: &'static str,
     pub label_last_sync: &'static str,
     pub label_never: &'static str,
@@ -167,6 +168,7 @@ const EN_STRINGS: Strings = Strings {
     status_offline_hint: "Run as Administrator: spacemeter-service.exe install && sc.exe start SpaceMeterService",
     status_initial_scan_title: "Building initial NTFS baseline",
     status_initial_scan_body: "SpaceMeterService is indexing fixed NTFS volumes at background I/O priority. Drives will appear automatically once the baseline commits.",
+    status_auto_polling: "Connected to service · refreshing every 2s",
     status_error_prefix: "Error",
     label_last_sync: "Last sync",
     label_never: "never",
@@ -271,6 +273,7 @@ const VI_STRINGS: Strings = Strings {
     status_offline_hint: "Chạy PowerShell quyền Admin: spacemeter-service.exe install; sc.exe start SpaceMeterService",
     status_initial_scan_title: "Đang quét baseline NTFS lần đầu",
     status_initial_scan_body: "SpaceMeterService đang lập chỉ mục các ổ NTFS cố định ở mức ưu tiên I/O nền thấp. Dữ liệu ổ đĩa sẽ tự hiện ngay khi hoàn tất.",
+    status_auto_polling: "Đã kết nối service · tự động cập nhật mỗi 2 giây",
     status_error_prefix: "Lỗi",
     label_last_sync: "Đồng bộ gần nhất",
     label_never: "chưa có",
@@ -350,6 +353,8 @@ mod tests {
         assert_ne!(en.chart_show_all_lines, vi.chart_show_all_lines);
         assert!(vi.btn_confirm_exact.contains("chính xác"));
         assert!(vi.status_offline_title.contains("Dịch vụ"));
+        assert!(!en.status_auto_polling.is_empty());
+        assert!(!vi.status_auto_polling.is_empty());
         assert_eq!(toggle_language(AppLanguage::Vi), AppLanguage::En);
         assert_eq!(toggle_language(AppLanguage::En), AppLanguage::Vi);
     }

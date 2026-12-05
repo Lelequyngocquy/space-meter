@@ -1,11 +1,15 @@
 use crate::app::Message;
 use crate::i18n::strings;
-use crate::theme::{amber_button, BORDER, ESTIMATE_AMBER, INK_MUTED, REDUCTION_GREEN, SELECTION_BLUE};
+use crate::theme::{
+    amber_button, badge_style, panel_style, primary_button, strip_style, BORDER, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED,
+    INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+};
+use iced::alignment::Horizontal;
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path, Stroke};
 use iced::widget::{button, column, container, row, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use spacemeter_core::AppLanguage;
 use std::f32::consts::TAU;
 
@@ -125,6 +129,68 @@ fn status_summary_row<'a>(leading: Option<Element<'a, Message>>, accent: Color, 
         .push(text(label).size(11.5).color(accent))
         .push(text(last_sync_info).size(11.0).color(INK_MUTED));
     items.into()
+}
+
+/// Props configuring the centered connection, initial-scan, or error state card.
+pub struct StateCardProps<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub hint: Option<String>,
+    pub show_retry: bool,
+    pub show_spinner: bool,
+    pub phase: f32,
+    pub lang: AppLanguage,
+}
+
+/// Renders a centered, symmetrical Fluent Dark state card for Connecting, InitialScanning, Offline, or Error.
+pub fn view_state_card<'a>(props: StateCardProps<'a>) -> Element<'a, Message> {
+    let s = strings(props.lang);
+    let badge_el: Element<'a, Message> = if props.show_spinner {
+        Canvas::new(FluentSpinner { phase: props.phase }).width(Length::Fixed(36.0)).height(Length::Fixed(36.0)).into()
+    } else {
+        container(text("!").size(16).font(Font::MONOSPACE).color(GROWTH_RED))
+            .center_x(Length::Fixed(36.0))
+            .center_y(Length::Fixed(36.0))
+            .style(badge_style(GROWTH_RED))
+            .into()
+    };
+    let mut inner = column![
+        badge_el,
+        text(props.title).size(19).color(INK_PRIMARY).align_x(Horizontal::Center).width(Length::Fill),
+        text(props.body).size(13.5).color(INK_MUTED).align_x(Horizontal::Center).width(Length::Fill),
+    ]
+    .spacing(12)
+    .align_x(Alignment::Center)
+    .width(Length::Fill);
+    if props.show_spinner {
+        let bar: Element<'a, Message> = Canvas::new(IndeterminateBar { phase: props.phase }).width(Length::Fill).height(Length::Fixed(4.0)).into();
+        inner = inner.push(bar);
+    } else if let Some(code_hint) = props.hint {
+        inner = inner.push(
+            container(text(code_hint).size(11.5).font(Font::MONOSPACE).color(INK_PRIMARY).align_x(Horizontal::Center).width(Length::Fill))
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(strip_style),
+        );
+    }
+    if props.show_retry {
+        inner = inner.push(
+            container(button(text(s.btn_retry).size(13)).padding([8, 20]).style(primary_button).on_press(Message::RefreshNow))
+                .padding(iced::Padding { top: 4.0, right: 0.0, bottom: 0.0, left: 0.0 }),
+        );
+    } else {
+        inner = inner.push(
+            container(text(format!("●  {}", s.status_auto_polling)).size(11.5).color(SELECTION_BLUE))
+                .padding([5, 12])
+                .style(badge_style(SELECTION_BLUE)),
+        );
+    }
+    container(container(inner).padding([26, 30]).width(Length::Fixed(540.0)).style(panel_style))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 /// Renders a fixed-height Fluent status/loading strip under the Top Bar (zero vertical layout shift).
