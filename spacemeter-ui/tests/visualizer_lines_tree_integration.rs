@@ -156,12 +156,14 @@ fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_o
     assert_eq!(full_interval.total_removed_bytes, -((40 * MIB) as i64));
     assert_eq!(full_interval.tracked_delta_bytes, (80 * MIB) as i64);
     let matcher = RootCauseMatcher::builtin();
+    let empty_hidden = HashSet::new();
     let level_rows = build_level_rows(
         &full_interval.top_folders,
         &LevelBuildConfig {
             current_path: r"C:\",
             search_query: "",
             sort_mode: TreeSortMode::Magnitude,
+            hidden_series: &empty_hidden,
             matcher: &matcher,
             lang: AppLanguage::En,
         },
@@ -236,6 +238,36 @@ fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_o
     assert_eq!(app.current_path, r"C:\");
     assert!(!app.is_loading_any(), "returning to cached parent level via breadcrumb must be instant");
     assert_eq!(app.folder_level.as_ref().unwrap().parent_path, r"C:\");
+    let _ = app.update(Message::SelectInspectFolder { drive: "C:".to_string(), path: r"C:\Windows".to_string() });
+    let _ = app.update(Message::IsolateSeriesVisibility(r"C:\Users".to_string()));
+    assert!(app.inspected_target.is_none(), "hiding an inspected series must close its detail drawer");
+    let isolated_rows = build_level_rows(
+        &full_interval.top_folders,
+        &LevelBuildConfig {
+            current_path: r"C:\",
+            search_query: "",
+            sort_mode: TreeSortMode::Magnitude,
+            hidden_series: &app.hidden_series,
+            matcher: &matcher,
+            lang: AppLanguage::En,
+        },
+    );
+    assert_eq!(isolated_rows.len(), 1);
+    assert_eq!(isolated_rows[0].display_name, "Users");
+    let _ = app.update(Message::HideAllSeries);
+    assert!(build_level_rows(
+        &full_interval.top_folders,
+        &LevelBuildConfig {
+            current_path: r"C:\",
+            search_query: "",
+            sort_mode: TreeSortMode::Magnitude,
+            hidden_series: &app.hidden_series,
+            matcher: &matcher,
+            lang: AppLanguage::En,
+        },
+    ).is_empty());
+    let _ = app.update(Message::ShowAllSeries);
+    assert!(app.hidden_series.is_empty());
     let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(18, 22, 25)));
     assert!(!app.is_loading_interval);
     let del_slice = app.interval_report.as_ref().unwrap();

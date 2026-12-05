@@ -153,7 +153,7 @@ pub fn compute_positive_y_ceiling<'a>(
 ) -> u64 {
     let mut max_bytes = 0u64;
     for item in series {
-        if hidden.contains(&item.path) {
+        if is_series_hidden(hidden, &item.path) {
             continue;
         }
         if let Some(&line_max) = item.point_sizes.iter().max() {
@@ -233,7 +233,7 @@ pub fn selection_net_delta(series: &[FolderSeriesDto], hidden: &HashSet<String>,
     }
     let mut total = 0i64;
     for item in series {
-        if hidden.contains(&item.path) || item.point_sizes.len() <= sel.x2 {
+        if is_series_hidden(hidden, &item.path) || item.point_sizes.len() <= sel.x2 {
             continue;
         }
         let d = (item.point_sizes[sel.x2] as i128) - (item.point_sizes[sel.x1] as i128);
@@ -420,7 +420,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             .and_then(|pos| hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), pos, self.scale_mode).map(|(c, item, sz)| (pos, c, item, sz)));
         let mut visible_drawn = 0usize;
         for (idx, item) in self.series.iter().enumerate() {
-            if self.hidden_series.contains(&item.path) || item.point_sizes.len() < 2 {
+            if is_series_hidden(&self.hidden_series, &item.path) || item.point_sizes.len() < 2 {
                 continue;
             }
             visible_drawn += 1;
@@ -607,7 +607,7 @@ pub fn hit_test_series_line<'a>(
     let hover_idx = x_to_nearest_index(cursor_pos.x - PAD_LEFT, n, plot_w);
     let mut best: Option<(f32, Color, &'a FolderSeriesDto, u64)> = None;
     for (idx, item) in series.iter().enumerate() {
-        if hidden.contains(&item.path) || item.point_sizes.len() < 2 {
+        if is_series_hidden(hidden, &item.path) || item.point_sizes.len() < 2 {
             continue;
         }
         let count = item.point_sizes.len().min(n);
@@ -675,18 +675,40 @@ fn legend_tooltip_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// Returns all unique level series paths (folders, direct files, and residual direct activity).
+pub fn all_level_series_paths(level_report: Option<&FolderLevelReport>) -> Vec<String> {
+    let Some(rep) = level_report else { return Vec::new(); };
+    let mut out: Vec<String> = rep.series.iter().map(|s| s.path.clone()).collect();
+    if let Some(ds) = &rep.direct_series {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&ds.path)) {
+            out.push(ds.path.clone());
+        }
+    }
+    out
+}
+
+/// Returns true when `path` is hidden inside `hidden_series` (case-insensitive for NTFS paths).
+pub fn is_series_hidden(hidden_series: &HashSet<String>, path: &str) -> bool {
+    hidden_series.contains(path) || hidden_series.iter().any(|h| h.eq_ignore_ascii_case(path))
+}
+
 /// Returns true when `target_path` is visible while every other path in `all_paths` is hidden.
 pub fn is_series_isolated(hidden_series: &HashSet<String>, all_paths: &[String], target_path: &str) -> bool {
-    if all_paths.len() <= 1 || hidden_series.contains(target_path) {
+    if all_paths.len() <= 1 || is_series_hidden(hidden_series, target_path) {
         return false;
     }
-    all_paths.iter().all(|p| p == target_path || hidden_series.contains(p))
+    all_paths.iter().all(|p| p.eq_ignore_ascii_case(target_path) || is_series_hidden(hidden_series, p))
 }
 
 /// Toggles visibility of a single chart series on legend left-click.
 pub fn toggle_series_visibility(hidden_series: &mut HashSet<String>, target_path: &str) {
-    if !hidden_series.remove(target_path) {
+    let existing: Vec<String> = hidden_series.iter().filter(|h| h.eq_ignore_ascii_case(target_path)).cloned().collect();
+    if existing.is_empty() {
         hidden_series.insert(target_path.to_string());
+    } else {
+        for key in existing {
+            hidden_series.remove(&key);
+        }
     }
 }
 
@@ -729,8 +751,8 @@ pub struct TimelinePanelProps<'a> {
 pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
     let series_vec = build_chart_series(props.level_report);
-    let all_paths: Vec<String> = series_vec.iter().map(|it| it.path.clone()).collect();
-    let any_visible = all_paths.iter().any(|p| !props.hidden_series.contains(p));
+    let all_paths = all_level_series_paths(props.level_report);
+    let any_visible = series_vec.iter().any(|it| !is_series_hidden(props.hidden_series, &it.path));
     let mut header = row![text(s.chart_timeline_title).size(13).color(INK_PRIMARY), space::horizontal()].spacing(6).align_y(Alignment::Center);
     if props.has_resync_gap {
         header = header.push(container(text(s.label_resync_gap).size(11).color(ESTIMATE_AMBER)).padding([2, 8]).style(badge_style(ESTIMATE_AMBER)));
@@ -775,7 +797,7 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         .unwrap_or_else(|| build_grid_timestamps(props.fallback_range, props.fallback_segments));
     let mut legend_row = row![].spacing(6).align_y(Alignment::Center);
     for (idx, item) in series_vec.iter().enumerate() {
-        let visible = !props.hidden_series.contains(&item.path);
+        let visible = !is_series_hidden(props.hidden_series, &item.path);
         let isolated = is_series_isolated(props.hidden_series, &all_paths, &item.path);
         let col = series_color(idx);
         let name = series_display_label(item, props.current_path, s.label_direct_files);

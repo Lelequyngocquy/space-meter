@@ -18,8 +18,8 @@ use crate::theme::{
     INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
 use crate::timeline::{
-    build_chart_series, hide_all_series, toggle_isolate_series, toggle_series_visibility, view_timeline_panel,
-    IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode,
+    all_level_series_paths, hide_all_series, is_series_hidden, toggle_isolate_series, toggle_series_visibility,
+    view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode,
 };
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
@@ -411,6 +411,14 @@ impl SpaceMeterApp {
         self.level_cache.iter().find(|(k, _)| k == &key).map(|(_, rep)| rep.clone())
     }
 
+    fn prune_hidden_inspected_target(&mut self) {
+        if let Some(InspectedTarget::Folder { path, .. }) = &self.inspected_target {
+            if is_series_hidden(&self.hidden_series, path) {
+                self.inspected_target = None;
+            }
+        }
+    }
+
     fn active_volume(&self) -> Option<&VolumeStatusDto> {
         let drive = self.selected_drive.as_deref()?;
         self.status.as_ref()?.volumes.iter().find(|v| v.drive_letter == drive)
@@ -751,11 +759,13 @@ impl SpaceMeterApp {
             }
             Message::ToggleSeriesVisibility(path) => {
                 toggle_series_visibility(&mut self.hidden_series, &path);
+                self.prune_hidden_inspected_target();
                 Task::none()
             }
             Message::IsolateSeriesVisibility(path) => {
-                let all_paths: Vec<String> = build_chart_series(self.folder_level.as_ref()).into_iter().map(|s| s.path).collect();
+                let all_paths = all_level_series_paths(self.folder_level.as_ref());
                 toggle_isolate_series(&mut self.hidden_series, &all_paths, &path);
+                self.prune_hidden_inspected_target();
                 Task::none()
             }
             Message::ShowAllSeries => {
@@ -763,8 +773,9 @@ impl SpaceMeterApp {
                 Task::none()
             }
             Message::HideAllSeries => {
-                let all_paths: Vec<String> = build_chart_series(self.folder_level.as_ref()).into_iter().map(|s| s.path).collect();
+                let all_paths = all_level_series_paths(self.folder_level.as_ref());
                 hide_all_series(&mut self.hidden_series, &all_paths);
+                self.prune_hidden_inspected_target();
                 Task::none()
             }
             Message::SearchQueryChanged(q) => {
@@ -1042,6 +1053,7 @@ impl SpaceMeterApp {
             search_query: &self.search_query,
             sort_mode: TreeSortMode::Magnitude,
             selected_path,
+            hidden_series: &self.hidden_series,
             matcher: &self.matcher,
             lang: self.language,
         });
@@ -1061,6 +1073,7 @@ impl SpaceMeterApp {
                 is_loading: self.is_loading_interval || self.is_syncing,
                 loading_phase: self.loading_phase,
                 selected_path,
+                hidden_series: &self.hidden_series,
                 lang: self.language,
             })
         };

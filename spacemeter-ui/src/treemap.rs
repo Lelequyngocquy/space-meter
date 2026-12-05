@@ -6,13 +6,14 @@ use crate::theme::{
     panel_style, CANVAS_BG, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
     SURFACE,
 };
+use crate::timeline::is_series_hidden;
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
 use spacemeter_core::{is_deleted_level_entry, AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, LevelEntryKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Normalized leaf tile rendered inside `Delta Treemap (Space Change %)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +146,17 @@ pub struct DeltaTreemapCanvas {
     pub drive: String,
     pub items: Vec<TreemapItem>,
     pub selected_path: Option<String>,
+    pub hidden_series: HashSet<String>,
+}
+
+impl DeltaTreemapCanvas {
+    fn layout_tiles(&self, bounds_size: Size) -> Vec<TreemapRect> {
+        compute_treemap_layout(&self.items, Rectangle::new(Point::ORIGIN, bounds_size))
+    }
+
+    fn visible_tile_at<'a>(&self, tiles: &'a [TreemapRect], pos: Point) -> Option<&'a TreemapRect> {
+        tiles.iter().find(|t| !is_series_hidden(&self.hidden_series, &t.path) && t.rect.contains(pos))
+    }
 }
 
 impl canvas::Program<Message> for DeltaTreemapCanvas {
@@ -158,9 +170,9 @@ impl canvas::Program<Message> for DeltaTreemapCanvas {
             }
             mouse::Event::ButtonPressed(mouse::Button::Left) => {
                 let pos = cursor.position_in(bounds)?;
-                let tiles = compute_treemap_layout(&self.items, Rectangle::new(Point::ORIGIN, bounds.size()));
-                let hit = tiles.into_iter().find(|t| t.rect.contains(pos))?;
-                Some(canvas::Action::publish(Message::SelectInspectFolder { drive: self.drive.clone(), path: hit.path }).and_capture())
+                let tiles = self.layout_tiles(bounds.size());
+                let hit = self.visible_tile_at(&tiles, pos)?;
+                Some(canvas::Action::publish(Message::SelectInspectFolder { drive: self.drive.clone(), path: hit.path.clone() }).and_capture())
             }
             _ => None,
         }
@@ -170,9 +182,12 @@ impl canvas::Program<Message> for DeltaTreemapCanvas {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), SURFACE);
         let hover_pos = cursor.position_in(bounds);
-        let tiles = compute_treemap_layout(&self.items, Rectangle::new(Point::ORIGIN, bounds.size()));
+        let tiles = self.layout_tiles(bounds.size());
         let mut tooltip: Option<(String, i64)> = None;
         for tile in &tiles {
+            if is_series_hidden(&self.hidden_series, &tile.path) {
+                continue;
+            }
             let inset = Rectangle::new(Point::new(tile.rect.x + 2.0, tile.rect.y + 2.0), Size::new((tile.rect.width - 4.0).max(1.0), (tile.rect.height - 4.0).max(1.0)));
             let hovered = hover_pos.is_some_and(|p| inset.contains(p));
             let selected = self.selected_path.as_deref() == Some(tile.path.as_str());
@@ -207,7 +222,9 @@ impl canvas::Program<Message> for DeltaTreemapCanvas {
     }
 
     fn mouse_interaction(&self, _state: &Self::State, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
-        if cursor.is_over(bounds) { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
+        let Some(pos) = cursor.position_in(bounds) else { return mouse::Interaction::default(); };
+        let tiles = self.layout_tiles(bounds.size());
+        if self.visible_tile_at(&tiles, pos).is_some() { mouse::Interaction::Pointer } else { mouse::Interaction::default() }
     }
 }
 
@@ -230,6 +247,7 @@ pub struct DeltaTreemapProps<'a> {
     pub is_loading: bool,
     pub loading_phase: f32,
     pub selected_path: Option<&'a str>,
+    pub hidden_series: &'a HashSet<String>,
     pub lang: AppLanguage,
 }
 
@@ -253,6 +271,7 @@ pub fn view_delta_treemap_panel<'a>(props: DeltaTreemapProps<'a>) -> Element<'a,
             drive: props.drive.to_string(),
             items,
             selected_path: props.selected_path.map(ToString::to_string),
+            hidden_series: props.hidden_series.clone(),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -305,5 +324,18 @@ mod tests {
         let a1 = rects[1].rect.width * rects[1].rect.height;
         assert!((a0 + a1 - 150_000.0).abs() < 1.0);
         assert!(a0 > a1 * 3.5);
+        let canvas = DeltaTreemapCanvas {
+            drive: "C:".to_string(),
+            items: areas,
+            selected_path: None,
+            hidden_series: HashSet::from([r"C:\Docker\wsl".to_string()]),
+        };
+        let preserved = canvas.layout_tiles(Size::new(500.0, 300.0));
+        assert_eq!(preserved.len(), 2);
+        assert_eq!(preserved[1].rect, rects[1].rect);
+        let pt_in_hidden = Point::new(rects[0].rect.x + 5.0, rects[0].rect.y + 5.0);
+        let pt_in_visible = Point::new(rects[1].rect.x + 5.0, rects[1].rect.y + 5.0);
+        assert!(canvas.visible_tile_at(&preserved, pt_in_hidden).is_none());
+        assert_eq!(canvas.visible_tile_at(&preserved, pt_in_visible).unwrap().path, r"C:\Windows\SoftwareDistribution");
     }
 }

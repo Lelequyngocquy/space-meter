@@ -6,10 +6,12 @@ use crate::theme::{
     badge_style, delta_color, divider_style, nav_button, panel_style, slate_input, tag_pill_style, tree_row_button,
     BORDER, ESTIMATE_AMBER, FOLDER_GOLD, INK_MUTED, INK_PRIMARY, SELECTION_BLUE,
 };
+use crate::timeline::is_series_hidden;
 use iced::border::Radius;
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow};
 use spacemeter_core::{is_deleted_level_entry, AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, LevelEntryKind, RootCauseMatcher};
+use std::collections::HashSet;
 
 /// Ordering mode for siblings in Delta Level Breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,7 @@ pub struct LevelBuildConfig<'a> {
     pub current_path: &'a str,
     pub search_query: &'a str,
     pub sort_mode: TreeSortMode,
+    pub hidden_series: &'a HashSet<String>,
     pub matcher: &'a RootCauseMatcher,
     pub lang: AppLanguage,
 }
@@ -47,7 +50,7 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
     let query = cfg.search_query.trim().to_ascii_lowercase();
     let mut rows = Vec::new();
     for folder in folders {
-        if folder.delta_bytes == 0 && folder.moved_bytes == 0 {
+        if (folder.delta_bytes == 0 && folder.moved_bytes == 0) || is_series_hidden(cfg.hidden_series, &folder.path_hint) {
             continue;
         }
         let is_other_direct = folder.entry_kind == LevelEntryKind::OtherDirectFiles || (folder.entry_kind == LevelEntryKind::Directory && folder.path_hint.eq_ignore_ascii_case(cfg.current_path));
@@ -129,6 +132,7 @@ pub struct DeltaTreeProps<'a> {
     pub search_query: &'a str,
     pub sort_mode: TreeSortMode,
     pub selected_path: Option<&'a str>,
+    pub hidden_series: &'a HashSet<String>,
     pub matcher: &'a RootCauseMatcher,
     pub lang: AppLanguage,
 }
@@ -185,6 +189,7 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             current_path: props.current_path,
             search_query: props.search_query,
             sort_mode: props.sort_mode,
+            hidden_series: props.hidden_series,
             matcher: props.matcher,
             lang: props.lang,
         },
@@ -337,12 +342,14 @@ mod tests {
             AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"C:\Unchanged".to_string(), delta_bytes: 0, moved_bytes: 0, current_size_bytes: 1_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
         ];
         let matcher = RootCauseMatcher::builtin();
+        let empty_hidden = HashSet::new();
         let rows = build_level_rows(
             &folders,
             &LevelBuildConfig {
                 current_path: r"C:\",
                 search_query: "",
                 sort_mode: TreeSortMode::Magnitude,
+                hidden_series: &empty_hidden,
                 matcher: &matcher,
                 lang: AppLanguage::En,
             },
@@ -359,5 +366,20 @@ mod tests {
         assert_eq!(file_row.root_cause_tag.as_deref(), Some("User Deleted"));
         let other_direct = rows.iter().find(|r| r.entry_kind == LevelEntryKind::OtherDirectFiles).unwrap();
         assert_eq!(other_direct.total_size_bytes, 96_000_000);
+        let hidden = HashSet::from([r"c:\users".to_string(), r"C:\".to_string()]);
+        let filtered = build_level_rows(
+            &folders,
+            &LevelBuildConfig {
+                current_path: r"C:\",
+                search_query: "",
+                sort_mode: TreeSortMode::Magnitude,
+                hidden_series: &hidden,
+                matcher: &matcher,
+                lang: AppLanguage::En,
+            },
+        );
+        assert_eq!(filtered.len(), 2);
+        assert!(!filtered.iter().any(|r| r.path.eq_ignore_ascii_case(r"C:\Users")));
+        assert!(!filtered.iter().any(|r| r.entry_kind == LevelEntryKind::OtherDirectFiles));
     }
 }
