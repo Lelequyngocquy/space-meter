@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: i32 = 4;
+const LEVEL_SERIES_LIMIT: usize = 100;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS volumes (
@@ -249,6 +250,90 @@ impl SeriesDeltaPatch {
             && self.series_updates.is_empty()
             && self.series_l5_updates.is_empty()
             && self.leaf_updates.is_empty()
+            && self.new_files.is_empty()
+            && self.new_resync_gaps.is_empty()
+            && self.segment_tracked_deltas.iter().all(|&v| v == 0)
+            && self.segment_hidden_deltas.iter().all(|&v| v == 0)
+            && self.segment_event_counts.iter().all(|&v| v == 0)
+    }
+}
+
+/// Classification of a candidate path relative to a browsed parent directory level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LevelChildKind {
+    DirectSelf,
+    ImmediateChild(String),
+}
+
+/// Notable file-level event enriched with its resolved directory path for level-agnostic drawer matching.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedFileEvent {
+    pub folder_path: String,
+    pub event: FileEvent,
+}
+
+/// Single-level pre-bucketed window bundle for on-demand `L1 -> L2 -> Ln` drill-down.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderLevelReport {
+    pub volume_id: VolumeId,
+    pub parent_path: String,
+    pub depth: usize,
+    pub range: QueryRange,
+    pub point_timestamps: Vec<i64>,
+    pub series: Vec<FolderSeriesDto>,
+    pub direct_series: Option<FolderSeriesDto>,
+    pub window_files: Vec<ScopedFileEvent>,
+    pub segment_tracked_deltas: Vec<i64>,
+    pub segment_hidden_deltas: Vec<i64>,
+    pub segment_added_bytes: Vec<i64>,
+    pub segment_removed_bytes: Vec<i64>,
+    pub segment_event_counts: Vec<u64>,
+    pub tracked_delta_bytes: i64,
+    pub hidden_delta_bytes: i64,
+    pub resync_gaps: Vec<i64>,
+    pub has_estimated: bool,
+    pub cursor_delta_id: i64,
+    pub cursor_file_id: i64,
+    pub cursor_snapshot_id: i64,
+}
+
+/// Parameters for querying incremental single-level changes since a client cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelPatchQuery {
+    pub range: QueryRange,
+    pub parent_path: String,
+    pub bucket_count: usize,
+    pub since_delta_id: i64,
+    pub since_file_id: i64,
+    pub since_snapshot_id: i64,
+}
+
+/// Incremental diff patch carrying only newly recorded level updates since a client cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LevelDeltaPatch {
+    pub volume_id: VolumeId,
+    pub cursor_delta_id: i64,
+    pub cursor_file_id: i64,
+    pub cursor_snapshot_id: i64,
+    pub requires_full_reload: bool,
+    pub series_updates: Vec<FolderPatchItem>,
+    pub direct_updates: Vec<FolderPatchItem>,
+    pub new_files: Vec<ScopedFileEvent>,
+    pub segment_tracked_deltas: Vec<i64>,
+    pub segment_hidden_deltas: Vec<i64>,
+    pub segment_added_bytes: Vec<i64>,
+    pub segment_removed_bytes: Vec<i64>,
+    pub segment_event_counts: Vec<u64>,
+    pub new_resync_gaps: Vec<i64>,
+    pub has_estimated: bool,
+}
+
+impl LevelDeltaPatch {
+    /// Returns true when no level deltas, files, snapshots, or resync gaps changed since the cursor.
+    pub fn is_empty(&self) -> bool {
+        !self.requires_full_reload
+            && self.series_updates.is_empty()
+            && self.direct_updates.is_empty()
             && self.new_files.is_empty()
             && self.new_resync_gaps.is_empty()
             && self.segment_tracked_deltas.iter().all(|&v| v == 0)
@@ -827,12 +912,12 @@ impl Storage {
             }
             let req_key = truncate_path_to_depth(&path_hint, depth_limit);
             if !req_key.is_empty() {
-                accumulate_series_bucket(&mut grouped_req, req_key, seg_idx, segments, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
+                accumulate_series_bucket(&mut grouped_req, req_key.to_ascii_lowercase(), req_key, seg_idx, segments, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
             }
             if depth_limit != 5 {
                 let l5_key = truncate_path_to_depth(&path_hint, 5);
                 if !l5_key.is_empty() {
-                    accumulate_series_bucket(&mut grouped_l5, l5_key, seg_idx, segments, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
+                    accumulate_series_bucket(&mut grouped_l5, l5_key.to_ascii_lowercase(), l5_key, seg_idx, segments, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
                 }
             }
             let leaf_entry = grouped_leaf.entry(dir_frn.0).or_insert_with(|| FolderSeriesDto {
@@ -876,12 +961,12 @@ impl Storage {
                     *post_by_frn.entry(d_frn).or_insert(0) += d_bytes as i128;
                     let k_req = truncate_path_to_depth(&p_hint, depth_limit);
                     if !k_req.is_empty() {
-                        *post_by_req.entry(k_req).or_insert(0) += d_bytes as i128;
+                        *post_by_req.entry(k_req.to_ascii_lowercase()).or_insert(0) += d_bytes as i128;
                     }
                     if depth_limit != 5 {
                         let k_l5 = truncate_path_to_depth(&p_hint, 5);
                         if !k_l5.is_empty() {
-                            *post_by_l5.entry(k_l5).or_insert(0) += d_bytes as i128;
+                            *post_by_l5.entry(k_l5.to_ascii_lowercase()).or_insert(0) += d_bytes as i128;
                         }
                     }
                 }
@@ -937,28 +1022,7 @@ impl Storage {
             }
             window_files.push(item);
         }
-        let mut segment_tracked_deltas = vec![0i64; segments];
-        let mut segment_hidden_deltas = vec![0i64; segments];
-        let mut tracked_delta_bytes = 0i64;
-        let mut hidden_delta_bytes = 0i64;
-        let mut resync_gaps = Vec::new();
-        let mut snap_stmt = self.conn.prepare_cached(
-            "SELECT ts, tracked_delta_bytes, hidden_delta_bytes, sync_kind FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3 ORDER BY ts ASC",
-        )?;
-        let snap_rows = snap_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
-        })?;
-        for snap_row in snap_rows {
-            let (s_ts, trk, hid, kind) = snap_row?;
-            let seg = segment_index_for_ts(&point_timestamps, s_ts);
-            segment_tracked_deltas[seg] = segment_tracked_deltas[seg].saturating_add(trk);
-            segment_hidden_deltas[seg] = segment_hidden_deltas[seg].saturating_add(hid);
-            tracked_delta_bytes = tracked_delta_bytes.saturating_add(trk);
-            hidden_delta_bytes = hidden_delta_bytes.saturating_add(hid);
-            if kind == "resync_gap" {
-                resync_gaps.push(s_ts);
-            }
-        }
+        let snaps = self.collect_window_snapshots(volume_id, range, &point_timestamps, segments)?;
         let (cursor_delta_id, cursor_file_id, cursor_snapshot_id) = self.history_cursors(volume_id)?;
         Ok(FolderSeriesReport {
             volume_id,
@@ -968,20 +1032,261 @@ impl Storage {
             series,
             series_l5,
             all_folders,
-            segment_tracked_deltas,
-            segment_hidden_deltas,
+            segment_tracked_deltas: snaps.tracked_segments,
+            segment_hidden_deltas: snaps.hidden_segments,
             segment_added_bytes,
             segment_removed_bytes,
             segment_event_counts,
             window_files,
-            tracked_delta_bytes,
-            hidden_delta_bytes,
-            resync_gaps,
+            tracked_delta_bytes: snaps.tracked_total,
+            hidden_delta_bytes: snaps.hidden_total,
+            resync_gaps: snaps.resync_gaps,
             has_estimated,
             cursor_delta_id,
             cursor_file_id,
             cursor_snapshot_id,
         })
+    }
+
+    /// Queries immediate children and direct files of `parent_path` across `bucket_count` time segments.
+    pub fn query_folder_level(
+        &self,
+        volume_id: VolumeId,
+        parent_path: &str,
+        range: QueryRange,
+        bucket_count: usize,
+    ) -> Result<FolderLevelReport> {
+        let segments = bucket_count.clamp(1, 120);
+        let point_timestamps = build_grid_timestamps(range, segments);
+        let (drive_letter, cluster_size): (String, i64) = self
+            .conn
+            .query_row("SELECT drive_letter, cluster_size FROM volumes WHERE volume_id = ?1", params![volume_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_else(|| ("C:".to_string(), 4096));
+        let cluster_bytes = cluster_size.max(512) as u64;
+        let canonical_parent = normalize_level_path(&drive_letter, parent_path);
+        let depth = level_depth(&drive_letter, &canonical_parent);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT bucket_ts, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id \
+             FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3 ORDER BY bucket_ts ASC",
+        )?;
+        let rows = stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                Frn(row.get::<_, i64>(1)? as u64),
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i32>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })?;
+        let mut grouped_children: HashMap<String, FolderSeriesDto> = HashMap::new();
+        let mut grouped_direct: HashMap<String, FolderSeriesDto> = HashMap::new();
+        let mut in_scope_dirs: HashMap<u64, String> = HashMap::new();
+        let mut segment_added_bytes = vec![0i64; segments];
+        let mut segment_removed_bytes = vec![0i64; segments];
+        let mut segment_event_counts = vec![0u64; segments];
+        let mut has_estimated = false;
+        for row in rows {
+            let (ts, dir_frn, path_hint, delta, moved, est_flag, rc_id) = row?;
+            let seg_idx = segment_index_for_ts(&point_timestamps, ts);
+            segment_event_counts[seg_idx] = segment_event_counts[seg_idx].saturating_add(1);
+            if delta > 0 {
+                segment_added_bytes[seg_idx] = segment_added_bytes[seg_idx].saturating_add(delta);
+            } else if delta < 0 {
+                segment_removed_bytes[seg_idx] = segment_removed_bytes[seg_idx].saturating_add(delta);
+            }
+            let Some(kind) = classify_under_parent(&path_hint, &canonical_parent) else { continue; };
+            in_scope_dirs.entry(dir_frn.0).or_insert_with(|| path_hint.clone());
+            if delta == 0 && moved == 0 {
+                continue;
+            }
+            let est = EstimateStatus::from_flag(est_flag);
+            if est == EstimateStatus::Estimated {
+                has_estimated = true;
+            }
+            let sample = BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id };
+            match kind {
+                LevelChildKind::ImmediateChild(child_path) => {
+                    accumulate_series_bucket(&mut grouped_children, child_path.to_ascii_lowercase(), child_path, seg_idx, segments, sample);
+                }
+                LevelChildKind::DirectSelf => {
+                    accumulate_series_bucket(&mut grouped_direct, canonical_parent.to_ascii_lowercase(), canonical_parent.clone(), seg_idx, segments, sample);
+                }
+            }
+        }
+        let mut series = finalize_top_series(grouped_children, LEVEL_SERIES_LIMIT);
+        let mut direct_series = finalize_top_series(grouped_direct, 1).into_iter().next();
+        let mut post_by_child: HashMap<String, i128> = HashMap::new();
+        let mut post_direct = 0i128;
+        if !series.is_empty() || direct_series.is_some() {
+            let mut post_stmt = self.conn.prepare_cached("SELECT path_hint, delta_bytes FROM folder_deltas WHERE volume_id = ?1 AND bucket_ts > ?2")?;
+            let post_rows = post_stmt.query_map(params![volume_id, range.end_ts], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for post_row in post_rows {
+                let (p_hint, d_bytes) = post_row?;
+                if d_bytes == 0 {
+                    continue;
+                }
+                match classify_under_parent(&p_hint, &canonical_parent) {
+                    Some(LevelChildKind::ImmediateChild(cp)) => {
+                        *post_by_child.entry(cp.to_ascii_lowercase()).or_insert(0) += d_bytes as i128;
+                    }
+                    Some(LevelChildKind::DirectSelf) => {
+                        post_direct += d_bytes as i128;
+                    }
+                    None => {}
+                }
+            }
+        }
+        self.populate_series_point_sizes(volume_id, &drive_letter, cluster_bytes, segments, &mut series, &post_by_child)?;
+        let root_frn = self.find_root_frn(volume_id)?;
+        let norm_drive = normalize_drive_letter(&drive_letter);
+        let parent_frn_opt = match root_frn {
+            Some(rf) => self.find_dir_frn_by_path_with_root(volume_id, rf, &norm_drive, &canonical_parent)?,
+            None => None,
+        };
+        if let Some(pf) = parent_frn_opt {
+            in_scope_dirs.entry(pf.0).or_insert_with(|| canonical_parent.clone());
+        }
+        if let Some(ref mut ds) = direct_series {
+            let size_now_bytes = match parent_frn_opt {
+                Some(pf) => {
+                    ds.dir_frn = pf;
+                    self.direct_file_allocated_clusters(volume_id, pf)?.saturating_mul(cluster_bytes)
+                }
+                None => 0,
+            };
+            reconstruct_point_sizes_into(ds, segments, size_now_bytes, post_direct);
+        }
+        let mut ev_count_stmt = self.conn.prepare_cached("SELECT bucket_ts FROM file_events WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3")?;
+        let ev_ts_rows = ev_count_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| r.get::<_, i64>(0))?;
+        for ts_res in ev_ts_rows {
+            let seg = segment_index_for_ts(&point_timestamps, ts_res?);
+            segment_event_counts[seg] = segment_event_counts[seg].saturating_add(1);
+        }
+        let window_files = self.collect_scoped_file_events(volume_id, &drive_letter, &canonical_parent, range, &in_scope_dirs, 200)?;
+        if window_files.iter().any(|sf| sf.event.estimate_status == EstimateStatus::Estimated) {
+            has_estimated = true;
+        }
+        let snaps = self.collect_window_snapshots(volume_id, range, &point_timestamps, segments)?;
+        let (cursor_delta_id, cursor_file_id, cursor_snapshot_id) = self.history_cursors(volume_id)?;
+        Ok(FolderLevelReport {
+            volume_id,
+            parent_path: canonical_parent,
+            depth,
+            range,
+            point_timestamps,
+            series,
+            direct_series,
+            window_files,
+            segment_tracked_deltas: snaps.tracked_segments,
+            segment_hidden_deltas: snaps.hidden_segments,
+            segment_added_bytes,
+            segment_removed_bytes,
+            segment_event_counts,
+            tracked_delta_bytes: snaps.tracked_total,
+            hidden_delta_bytes: snaps.hidden_total,
+            resync_gaps: snaps.resync_gaps,
+            has_estimated,
+            cursor_delta_id,
+            cursor_file_id,
+            cursor_snapshot_id,
+        })
+    }
+
+    fn collect_window_snapshots(
+        &self,
+        volume_id: VolumeId,
+        range: QueryRange,
+        point_timestamps: &[i64],
+        segments: usize,
+    ) -> Result<WindowSnapshots> {
+        let mut tracked_segments = vec![0i64; segments];
+        let mut hidden_segments = vec![0i64; segments];
+        let mut tracked_total = 0i64;
+        let mut hidden_total = 0i64;
+        let mut resync_gaps = Vec::new();
+        let mut snap_stmt = self.conn.prepare_cached(
+            "SELECT ts, tracked_delta_bytes, hidden_delta_bytes, sync_kind FROM volume_snapshots WHERE volume_id = ?1 AND ts >= ?2 AND ts <= ?3 ORDER BY ts ASC",
+        )?;
+        let snap_rows = snap_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+        })?;
+        for snap_row in snap_rows {
+            let (s_ts, trk, hid, kind) = snap_row?;
+            let seg = segment_index_for_ts(point_timestamps, s_ts);
+            tracked_segments[seg] = tracked_segments[seg].saturating_add(trk);
+            hidden_segments[seg] = hidden_segments[seg].saturating_add(hid);
+            tracked_total = tracked_total.saturating_add(trk);
+            hidden_total = hidden_total.saturating_add(hid);
+            if kind == "resync_gap" {
+                resync_gaps.push(s_ts);
+            }
+        }
+        Ok(WindowSnapshots { tracked_segments, hidden_segments, tracked_total, hidden_total, resync_gaps })
+    }
+
+    fn collect_scoped_file_events(
+        &self,
+        volume_id: VolumeId,
+        drive_letter: &str,
+        canonical_parent: &str,
+        range: QueryRange,
+        in_scope_dirs: &HashMap<u64, String>,
+        limit: usize,
+    ) -> Result<Vec<ScopedFileEvent>> {
+        let mut file_stmt = self.conn.prepare_cached(
+            "SELECT bucket_ts, frn, parent_frn, file_name, delta_bytes, event_kind, is_estimated \
+             FROM file_events WHERE volume_id = ?1 AND bucket_ts >= ?2 AND bucket_ts <= ?3 ORDER BY ABS(delta_bytes) DESC",
+        )?;
+        let file_rows = file_stmt.query_map(params![volume_id, range.start_ts, range.end_ts], |row| {
+            let kind_str: String = row.get(5)?;
+            Ok(FileEvent {
+                volume_id,
+                bucket_ts: row.get(0)?,
+                frn: Frn(row.get::<_, i64>(1)? as u64),
+                parent_frn: Frn(row.get::<_, i64>(2)? as u64),
+                file_name: row.get(3)?,
+                delta_bytes: row.get(4)?,
+                event_kind: FileEventKind::from_db_str(&kind_str).unwrap_or(FileEventKind::Grow),
+                estimate_status: EstimateStatus::from_flag(row.get(6)?),
+            })
+        })?;
+        let mut resolved_cache: HashMap<u64, Option<String>> = HashMap::new();
+        let mut out = Vec::new();
+        for f_row in file_rows {
+            let item = f_row?;
+            let Some(folder_path) = self.resolve_scoped_parent(volume_id, drive_letter, canonical_parent, item.parent_frn, in_scope_dirs, &mut resolved_cache)? else {
+                continue;
+            };
+            out.push(ScopedFileEvent { folder_path, event: item });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve_scoped_parent(
+        &self,
+        volume_id: VolumeId,
+        drive_letter: &str,
+        canonical_parent: &str,
+        parent_frn: Frn,
+        in_scope_dirs: &HashMap<u64, String>,
+        cache: &mut HashMap<u64, Option<String>>,
+    ) -> Result<Option<String>> {
+        if let Some(known) = in_scope_dirs.get(&parent_frn.0) {
+            return Ok(Some(known.clone()));
+        }
+        if let Some(cached) = cache.get(&parent_frn.0) {
+            return Ok(cached.clone());
+        }
+        let resolved = self.resolve_path(volume_id, drive_letter, parent_frn)?;
+        let matched = if classify_under_parent(&resolved, canonical_parent).is_some() { Some(resolved) } else { None };
+        cache.insert(parent_frn.0, matched.clone());
+        Ok(matched)
     }
 
     /// Returns the latest monotonic row IDs `(folder_deltas, file_events, volume_snapshots)` for `volume_id`.
@@ -1065,12 +1370,12 @@ impl Storage {
                 }
                 let req_key = truncate_path_to_depth(&path_hint, depth_limit);
                 if !req_key.is_empty() {
-                    accumulate_patch_item(&mut req_map, (req_key.clone(), seg_idx), req_key, seg_idx, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
+                    accumulate_patch_item(&mut req_map, (req_key.to_ascii_lowercase(), seg_idx), req_key, seg_idx, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
                 }
                 if depth_limit != 5 {
                     let l5_key = truncate_path_to_depth(&path_hint, 5);
                     if !l5_key.is_empty() {
-                        accumulate_patch_item(&mut l5_map, (l5_key.clone(), seg_idx), l5_key, seg_idx, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
+                        accumulate_patch_item(&mut l5_map, (l5_key.to_ascii_lowercase(), seg_idx), l5_key, seg_idx, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
                     }
                 }
                 accumulate_patch_item(&mut leaf_map, (dir_frn.0, seg_idx), path_hint, seg_idx, BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id });
@@ -1117,6 +1422,174 @@ impl Storage {
                         patch.has_estimated = true;
                     }
                     patch.new_files.push(ev);
+                }
+            }
+        }
+        if max_s > query.since_snapshot_id {
+            let mut sstmt = self.conn.prepare_cached(
+                "SELECT ts, tracked_delta_bytes, hidden_delta_bytes, sync_kind FROM volume_snapshots WHERE volume_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )?;
+            let srows = sstmt.query_map(params![volume_id, query.since_snapshot_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
+            })?;
+            for srow in srows {
+                let (s_ts, trk, hid, kind) = srow?;
+                if s_ts > query.range.end_ts {
+                    patch.requires_full_reload = true;
+                    return Ok(patch);
+                }
+                if s_ts >= query.range.start_ts {
+                    let seg = segment_index_for_ts(&point_timestamps, s_ts);
+                    patch.segment_tracked_deltas[seg] = patch.segment_tracked_deltas[seg].saturating_add(trk);
+                    patch.segment_hidden_deltas[seg] = patch.segment_hidden_deltas[seg].saturating_add(hid);
+                    if kind == "resync_gap" {
+                        patch.new_resync_gaps.push(s_ts);
+                    }
+                }
+            }
+        }
+        Ok(patch)
+    }
+
+    /// Queries only newly recorded rows after `query.since_*_id` scoped to `query.parent_path`.
+    pub fn query_level_patch(&self, volume_id: VolumeId, query: LevelPatchQuery) -> Result<LevelDeltaPatch> {
+        let segments = query.bucket_count.clamp(1, 120);
+        let (max_d, max_f, max_s) = self.history_cursors(volume_id)?;
+        let mut patch = LevelDeltaPatch {
+            volume_id,
+            cursor_delta_id: max_d,
+            cursor_file_id: max_f,
+            cursor_snapshot_id: max_s,
+            requires_full_reload: false,
+            series_updates: Vec::new(),
+            direct_updates: Vec::new(),
+            new_files: Vec::new(),
+            segment_tracked_deltas: vec![0i64; segments],
+            segment_hidden_deltas: vec![0i64; segments],
+            segment_added_bytes: vec![0i64; segments],
+            segment_removed_bytes: vec![0i64; segments],
+            segment_event_counts: vec![0u64; segments],
+            new_resync_gaps: Vec::new(),
+            has_estimated: false,
+        };
+        if query.since_delta_id > max_d || query.since_file_id > max_f || query.since_snapshot_id > max_s {
+            patch.requires_full_reload = true;
+            return Ok(patch);
+        }
+        if max_d == query.since_delta_id && max_f == query.since_file_id && max_s == query.since_snapshot_id {
+            return Ok(patch);
+        }
+        let point_timestamps = build_grid_timestamps(query.range, segments);
+        let (drive_letter, cluster_size): (String, i64) = self
+            .conn
+            .query_row("SELECT drive_letter, cluster_size FROM volumes WHERE volume_id = ?1", params![volume_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .unwrap_or_else(|| ("C:".to_string(), 4096));
+        let cluster_bytes = cluster_size.max(512) as u64;
+        let canonical_parent = normalize_level_path(&drive_letter, &query.parent_path);
+        let mut child_map: HashMap<(String, usize), FolderPatchItem> = HashMap::new();
+        let mut direct_map: HashMap<(String, usize), FolderPatchItem> = HashMap::new();
+        let mut in_scope_dirs: HashMap<u64, String> = HashMap::new();
+        if max_d > query.since_delta_id {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT bucket_ts, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id \
+                 FROM folder_deltas WHERE volume_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![volume_id, query.since_delta_id], |r| {
+                Ok((r.get::<_, i64>(0)?, Frn(r.get::<_, i64>(1)? as u64), r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i32>(5)?, r.get::<_, Option<String>>(6)?))
+            })?;
+            for row in rows {
+                let (ts, dir_frn, path_hint, delta, moved, est_flag, rc_id) = row?;
+                if ts > query.range.end_ts {
+                    patch.requires_full_reload = true;
+                    return Ok(patch);
+                }
+                if ts < query.range.start_ts {
+                    continue;
+                }
+                let seg_idx = segment_index_for_ts(&point_timestamps, ts);
+                patch.segment_event_counts[seg_idx] = patch.segment_event_counts[seg_idx].saturating_add(1);
+                if delta > 0 {
+                    patch.segment_added_bytes[seg_idx] = patch.segment_added_bytes[seg_idx].saturating_add(delta);
+                } else if delta < 0 {
+                    patch.segment_removed_bytes[seg_idx] = patch.segment_removed_bytes[seg_idx].saturating_add(delta);
+                }
+                let Some(kind) = classify_under_parent(&path_hint, &canonical_parent) else { continue; };
+                in_scope_dirs.entry(dir_frn.0).or_insert_with(|| path_hint.clone());
+                if delta == 0 && moved == 0 {
+                    continue;
+                }
+                let est = EstimateStatus::from_flag(est_flag);
+                if est == EstimateStatus::Estimated {
+                    patch.has_estimated = true;
+                }
+                let sample = BucketSample { dir_frn, delta, moved, est, rc_id: &rc_id };
+                match kind {
+                    LevelChildKind::ImmediateChild(cp) => {
+                        accumulate_patch_item(&mut child_map, (cp.to_ascii_lowercase(), seg_idx), cp, seg_idx, sample);
+                    }
+                    LevelChildKind::DirectSelf => {
+                        accumulate_patch_item(&mut direct_map, (canonical_parent.to_ascii_lowercase(), seg_idx), canonical_parent.clone(), seg_idx, sample);
+                    }
+                }
+            }
+        }
+        patch.series_updates = child_map.into_values().collect();
+        self.fill_patch_current_sizes(volume_id, &drive_letter, cluster_bytes, &mut patch.series_updates, true)?;
+        let root_frn = self.find_root_frn(volume_id)?;
+        let norm_drive = normalize_drive_letter(&drive_letter);
+        let parent_frn_opt = match root_frn {
+            Some(rf) => self.find_dir_frn_by_path_with_root(volume_id, rf, &norm_drive, &canonical_parent)?,
+            None => None,
+        };
+        if let Some(pf) = parent_frn_opt {
+            in_scope_dirs.entry(pf.0).or_insert_with(|| canonical_parent.clone());
+        }
+        patch.direct_updates = direct_map.into_values().collect();
+        if !patch.direct_updates.is_empty() {
+            let direct_bytes = match parent_frn_opt {
+                Some(pf) => self.direct_file_allocated_clusters(volume_id, pf)?.saturating_mul(cluster_bytes),
+                None => 0,
+            };
+            for item in &mut patch.direct_updates {
+                item.dir_frn = parent_frn_opt.unwrap_or(Frn(0));
+                item.current_size_bytes = direct_bytes;
+            }
+        }
+        if max_f > query.since_file_id {
+            let mut resolved_cache: HashMap<u64, Option<String>> = HashMap::new();
+            let mut fstmt = self.conn.prepare_cached(
+                "SELECT bucket_ts, frn, parent_frn, file_name, delta_bytes, event_kind, is_estimated \
+                 FROM file_events WHERE volume_id = ?1 AND id > ?2 ORDER BY id ASC",
+            )?;
+            let frows = fstmt.query_map(params![volume_id, query.since_file_id], |row| {
+                let kind_str: String = row.get(5)?;
+                Ok(FileEvent {
+                    volume_id,
+                    bucket_ts: row.get(0)?,
+                    frn: Frn(row.get::<_, i64>(1)? as u64),
+                    parent_frn: Frn(row.get::<_, i64>(2)? as u64),
+                    file_name: row.get(3)?,
+                    delta_bytes: row.get(4)?,
+                    event_kind: FileEventKind::from_db_str(&kind_str).unwrap_or(FileEventKind::Grow),
+                    estimate_status: EstimateStatus::from_flag(row.get(6)?),
+                })
+            })?;
+            for frow in frows {
+                let ev = frow?;
+                if ev.bucket_ts > query.range.end_ts {
+                    patch.requires_full_reload = true;
+                    return Ok(patch);
+                }
+                if ev.bucket_ts >= query.range.start_ts {
+                    let seg = segment_index_for_ts(&point_timestamps, ev.bucket_ts);
+                    patch.segment_event_counts[seg] = patch.segment_event_counts[seg].saturating_add(1);
+                    if let Some(folder_path) = self.resolve_scoped_parent(volume_id, &drive_letter, &canonical_parent, ev.parent_frn, &in_scope_dirs, &mut resolved_cache)? {
+                        if ev.estimate_status == EstimateStatus::Estimated {
+                            patch.has_estimated = true;
+                        }
+                        patch.new_files.push(ScopedFileEvent { folder_path, event: ev });
+                    }
                 }
             }
         }
@@ -1195,7 +1668,7 @@ impl Storage {
                 }
                 None => 0,
             };
-            let post_adj = *post_deltas.get(&entry.path).unwrap_or(&0);
+            let post_adj = *post_deltas.get(&entry.path.to_ascii_lowercase()).unwrap_or(&0);
             reconstruct_point_sizes_into(entry, segments, size_now_bytes, post_adj);
         }
         Ok(())
@@ -1414,6 +1887,19 @@ impl Storage {
         Ok(clusters.unwrap_or(0).max(0) as u64)
     }
 
+    /// Computes clusters owned by files directly inside `dir_frn` via `dir_sizes` subtraction.
+    pub fn direct_file_allocated_clusters(&self, volume_id: VolumeId, dir_frn: Frn) -> Result<u64> {
+        let total = self.subtree_allocated_clusters(volume_id, dir_frn)?;
+        let child_dirs = self.list_child_dirs(volume_id, dir_frn)?;
+        let mut sub_sum = 0u64;
+        for child in child_dirs {
+            if child.frn != dir_frn {
+                sub_sum = sub_sum.saturating_add(self.subtree_allocated_clusters(volume_id, child.frn)?);
+            }
+        }
+        Ok(total.saturating_sub(sub_sum))
+    }
+
     /// Inserts or updates an alert ignore/mute rule with optional TTL seconds.
     pub fn add_ignore_rule(&mut self, pattern: &str, now_ts: i64, ttl_secs: Option<i64>) -> Result<()> {
         let expires_ts = ttl_secs.map(|ttl| now_ts.saturating_add(ttl));
@@ -1468,16 +1954,114 @@ impl Storage {
 
 /// Derives an exact `IntervalReport` for `(x1 -> x2)` in O(folders) RAM without any IPC or SQLite query (`None` when `x1 == x2`).
 pub fn derive_interval_report(series_report: &FolderSeriesReport, x1: usize, x2: usize) -> Option<IntervalReport> {
-    let sub_range = selection_index_range(&series_report.point_timestamps, x1, x2)?;
-    let segments = series_report.point_timestamps.len().saturating_sub(1);
+    let (sub_range, lo, hi) = validated_segment_bounds(&series_report.point_timestamps, x1, x2)?;
+    let (mut top_folders, mut has_estimated) = collect_folder_deltas_in_slice(&series_report.all_folders, lo, hi);
+    sort_aggregated_folders(&mut top_folders);
+    let mut top_files: Vec<FileEvent> = series_report
+        .window_files
+        .iter()
+        .filter(|ev| ev.bucket_ts >= sub_range.start_ts && ev.bucket_ts <= sub_range.end_ts)
+        .take(100)
+        .cloned()
+        .collect();
+    finalize_interval_files(&mut top_files, &mut has_estimated);
+    let totals = summarize_interval_segments(
+        SegmentWindowInput {
+            tracked: &series_report.segment_tracked_deltas,
+            hidden: &series_report.segment_hidden_deltas,
+            added: &series_report.segment_added_bytes,
+            removed: &series_report.segment_removed_bytes,
+            counts: &series_report.segment_event_counts,
+            gaps: &series_report.resync_gaps,
+        },
+        sub_range,
+        lo,
+        hi,
+    );
+    Some(IntervalReport {
+        volume_id: series_report.volume_id,
+        range: sub_range,
+        top_folders,
+        top_files,
+        tracked_delta_bytes: totals.tracked,
+        hidden_delta_bytes: totals.hidden,
+        total_added_bytes: totals.added,
+        total_removed_bytes: totals.removed,
+        monitored_events: totals.events,
+        resync_gaps: totals.resync_gaps,
+        has_estimated,
+    })
+}
+
+/// Derives a single-level `IntervalReport` for `(x1 -> x2)` in RAM (`None` when `x1 == x2`).
+pub fn derive_level_interval_report(level_report: &FolderLevelReport, x1: usize, x2: usize) -> Option<IntervalReport> {
+    let (sub_range, lo, hi) = validated_segment_bounds(&level_report.point_timestamps, x1, x2)?;
+    let (mut top_folders, mut has_estimated) = collect_folder_deltas_in_slice(&level_report.series, lo, hi);
+    if let Some(ds) = &level_report.direct_series {
+        let (direct_rows, direct_est) = collect_folder_deltas_in_slice(std::slice::from_ref(ds), lo, hi);
+        top_folders.extend(direct_rows);
+        has_estimated |= direct_est;
+    }
+    sort_aggregated_folders(&mut top_folders);
+    let mut top_files = files_in_branch_interval(&level_report.window_files, sub_range, &level_report.parent_path, 100);
+    finalize_interval_files(&mut top_files, &mut has_estimated);
+    let totals = summarize_interval_segments(
+        SegmentWindowInput {
+            tracked: &level_report.segment_tracked_deltas,
+            hidden: &level_report.segment_hidden_deltas,
+            added: &level_report.segment_added_bytes,
+            removed: &level_report.segment_removed_bytes,
+            counts: &level_report.segment_event_counts,
+            gaps: &level_report.resync_gaps,
+        },
+        sub_range,
+        lo,
+        hi,
+    );
+    Some(IntervalReport {
+        volume_id: level_report.volume_id,
+        range: sub_range,
+        top_folders,
+        top_files,
+        tracked_delta_bytes: totals.tracked,
+        hidden_delta_bytes: totals.hidden,
+        total_added_bytes: totals.added,
+        total_removed_bytes: totals.removed,
+        monitored_events: totals.events,
+        resync_gaps: totals.resync_gaps,
+        has_estimated,
+    })
+}
+
+/// Filters `ScopedFileEvent` entries belonging to `branch_path` (or any descendant) inside `range`.
+pub fn files_in_branch_interval(files: &[ScopedFileEvent], range: QueryRange, branch_path: &str, limit: usize) -> Vec<FileEvent> {
+    let canonical_branch = branch_path.trim().replace('/', "\\");
+    let mut matched: Vec<FileEvent> = files
+        .iter()
+        .filter(|sf| sf.event.bucket_ts >= range.start_ts && sf.event.bucket_ts <= range.end_ts)
+        .filter(|sf| classify_under_parent(&sf.folder_path, &canonical_branch).is_some())
+        .map(|sf| sf.event.clone())
+        .collect();
+    matched.sort_by_key(|ev| std::cmp::Reverse(ev.delta_bytes.unsigned_abs()));
+    matched.truncate(limit);
+    matched
+}
+
+fn validated_segment_bounds(point_timestamps: &[i64], x1: usize, x2: usize) -> Option<(QueryRange, usize, usize)> {
+    let sub_range = selection_index_range(point_timestamps, x1, x2)?;
+    let segments = point_timestamps.len().saturating_sub(1);
     if segments == 0 {
         return None;
     }
     let lo = x1.min(x2).min(segments - 1);
     let hi = x1.max(x2).min(segments);
-    let mut top_folders = Vec::new();
+    Some((sub_range, lo, hi))
+}
+
+fn collect_folder_deltas_in_slice(items: &[FolderSeriesDto], lo: usize, hi: usize) -> (Vec<AggregatedFolderDelta>, bool) {
+    let mut out = Vec::new();
     let mut has_estimated = false;
-    for f in &series_report.all_folders {
+    for f in items {
         if f.bucket_deltas.len() < hi || f.bucket_moved.len() < hi {
             continue;
         }
@@ -1490,7 +2074,7 @@ pub fn derive_interval_report(series_report: &FolderSeriesReport, x1: usize, x2:
             has_estimated = true;
         }
         let size_at_hi = f.point_sizes.get(hi).copied().unwrap_or(f.current_size_bytes);
-        top_folders.push(AggregatedFolderDelta {
+        out.push(AggregatedFolderDelta {
             dir_frn: f.dir_frn,
             path_hint: f.path.clone(),
             delta_bytes: delta,
@@ -1500,6 +2084,10 @@ pub fn derive_interval_report(series_report: &FolderSeriesReport, x1: usize, x2:
             root_cause_id: f.root_cause_id.clone(),
         });
     }
+    (out, has_estimated)
+}
+
+fn sort_aggregated_folders(top_folders: &mut [AggregatedFolderDelta]) {
     top_folders.sort_by(|a, b| {
         b.delta_bytes
             .unsigned_abs()
@@ -1507,36 +2095,62 @@ pub fn derive_interval_report(series_report: &FolderSeriesReport, x1: usize, x2:
             .then_with(|| b.moved_bytes.unsigned_abs().cmp(&a.moved_bytes.unsigned_abs()))
             .then_with(|| a.path_hint.cmp(&b.path_hint))
     });
-    let mut top_files: Vec<FileEvent> = series_report
-        .window_files
-        .iter()
-        .filter(|ev| ev.bucket_ts >= sub_range.start_ts && ev.bucket_ts <= sub_range.end_ts)
-        .take(100)
-        .cloned()
-        .collect();
+}
+
+fn finalize_interval_files(top_files: &mut [FileEvent], has_estimated: &mut bool) {
     top_files.sort_by_key(|ev| std::cmp::Reverse(ev.delta_bytes.unsigned_abs()));
     if top_files.iter().any(|ev| ev.estimate_status == EstimateStatus::Estimated) {
-        has_estimated = true;
+        *has_estimated = true;
     }
-    let tracked_delta_bytes = series_report.segment_tracked_deltas.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add);
-    let hidden_delta_bytes = series_report.segment_hidden_deltas.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add);
-    let total_added_bytes = series_report.segment_added_bytes.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add);
-    let total_removed_bytes = series_report.segment_removed_bytes.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add);
-    let monitored_events = series_report.segment_event_counts.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0u64, u64::saturating_add);
-    let resync_gaps: Vec<i64> = series_report.resync_gaps.iter().copied().filter(|&ts| ts >= sub_range.start_ts && ts <= sub_range.end_ts).collect();
-    Some(IntervalReport {
-        volume_id: series_report.volume_id,
-        range: sub_range,
-        top_folders,
-        top_files,
-        tracked_delta_bytes,
-        hidden_delta_bytes,
-        total_added_bytes,
-        total_removed_bytes,
-        monitored_events,
-        resync_gaps,
-        has_estimated,
-    })
+}
+
+struct WindowSnapshots {
+    tracked_segments: Vec<i64>,
+    hidden_segments: Vec<i64>,
+    tracked_total: i64,
+    hidden_total: i64,
+    resync_gaps: Vec<i64>,
+}
+
+struct SegmentWindowInput<'a> {
+    tracked: &'a [i64],
+    hidden: &'a [i64],
+    added: &'a [i64],
+    removed: &'a [i64],
+    counts: &'a [u64],
+    gaps: &'a [i64],
+}
+
+struct IntervalSegmentTotals {
+    tracked: i64,
+    hidden: i64,
+    added: i64,
+    removed: i64,
+    events: u64,
+    resync_gaps: Vec<i64>,
+}
+
+struct SegmentAccumulatorRef<'a> {
+    tracked: &'a mut [i64],
+    hidden: &'a mut [i64],
+    added: &'a mut [i64],
+    removed: &'a mut [i64],
+    counts: &'a mut [u64],
+    tracked_total: &'a mut i64,
+    hidden_total: &'a mut i64,
+    gaps: &'a mut Vec<i64>,
+    has_estimated: &'a mut bool,
+}
+
+fn summarize_interval_segments(input: SegmentWindowInput<'_>, sub_range: QueryRange, lo: usize, hi: usize) -> IntervalSegmentTotals {
+    IntervalSegmentTotals {
+        tracked: input.tracked.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add),
+        hidden: input.hidden.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add),
+        added: input.added.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add),
+        removed: input.removed.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0i64, i64::saturating_add),
+        events: input.counts.get(lo..hi).unwrap_or(&[]).iter().copied().fold(0u64, u64::saturating_add),
+        resync_gaps: input.gaps.iter().copied().filter(|&ts| ts >= sub_range.start_ts && ts <= sub_range.end_ts).collect(),
+    }
 }
 
 /// Applies an incremental `SeriesDeltaPatch` in-place (Cubit `copyWith` style); returns true if state changed.
@@ -1554,47 +2168,110 @@ pub fn apply_series_patch(base: &mut FolderSeriesReport, patch: &SeriesDeltaPatc
     merge_folder_patches(&mut base.series, &patch.series_updates, segments, 24, false);
     merge_folder_patches(&mut base.series_l5, &patch.series_l5_updates, segments, 24, false);
     merge_folder_patches(&mut base.all_folders, &patch.leaf_updates, segments, 250, true);
-    for (i, &v) in patch.segment_tracked_deltas.iter().enumerate() {
-        if i < base.segment_tracked_deltas.len() {
-            base.segment_tracked_deltas[i] = base.segment_tracked_deltas[i].saturating_add(v);
-            base.tracked_delta_bytes = base.tracked_delta_bytes.saturating_add(v);
-        }
-    }
-    for (i, &v) in patch.segment_hidden_deltas.iter().enumerate() {
-        if i < base.segment_hidden_deltas.len() {
-            base.segment_hidden_deltas[i] = base.segment_hidden_deltas[i].saturating_add(v);
-            base.hidden_delta_bytes = base.hidden_delta_bytes.saturating_add(v);
-        }
-    }
-    for (i, &v) in patch.segment_added_bytes.iter().enumerate() {
-        if i < base.segment_added_bytes.len() {
-            base.segment_added_bytes[i] = base.segment_added_bytes[i].saturating_add(v);
-        }
-    }
-    for (i, &v) in patch.segment_removed_bytes.iter().enumerate() {
-        if i < base.segment_removed_bytes.len() {
-            base.segment_removed_bytes[i] = base.segment_removed_bytes[i].saturating_add(v);
-        }
-    }
-    for (i, &v) in patch.segment_event_counts.iter().enumerate() {
-        if i < base.segment_event_counts.len() {
-            base.segment_event_counts[i] = base.segment_event_counts[i].saturating_add(v);
-        }
-    }
+    apply_patch_segment_stats(
+        SegmentAccumulatorRef {
+            tracked: &mut base.segment_tracked_deltas,
+            hidden: &mut base.segment_hidden_deltas,
+            added: &mut base.segment_added_bytes,
+            removed: &mut base.segment_removed_bytes,
+            counts: &mut base.segment_event_counts,
+            tracked_total: &mut base.tracked_delta_bytes,
+            hidden_total: &mut base.hidden_delta_bytes,
+            gaps: &mut base.resync_gaps,
+            has_estimated: &mut base.has_estimated,
+        },
+        SegmentWindowInput {
+            tracked: &patch.segment_tracked_deltas,
+            hidden: &patch.segment_hidden_deltas,
+            added: &patch.segment_added_bytes,
+            removed: &patch.segment_removed_bytes,
+            counts: &patch.segment_event_counts,
+            gaps: &patch.new_resync_gaps,
+        },
+        patch.has_estimated,
+    );
     if !patch.new_files.is_empty() {
         base.window_files.extend(patch.new_files.iter().cloned());
         base.window_files.sort_by_key(|ev| std::cmp::Reverse(ev.delta_bytes.unsigned_abs()));
         base.window_files.truncate(200);
     }
-    if !patch.new_resync_gaps.is_empty() {
-        base.resync_gaps.extend(patch.new_resync_gaps.iter().copied());
-        base.resync_gaps.sort_unstable();
-        base.resync_gaps.dedup();
+    true
+}
+
+/// Applies an incremental `LevelDeltaPatch` in-place for the active drill-down level; returns true if state changed.
+pub fn apply_level_patch(base: &mut FolderLevelReport, patch: &LevelDeltaPatch) -> bool {
+    base.cursor_delta_id = patch.cursor_delta_id;
+    base.cursor_file_id = patch.cursor_file_id;
+    base.cursor_snapshot_id = patch.cursor_snapshot_id;
+    if patch.is_empty() {
+        return false;
     }
-    if patch.has_estimated {
-        base.has_estimated = true;
+    let segments = base.point_timestamps.len().saturating_sub(1);
+    if segments == 0 {
+        return false;
+    }
+    merge_folder_patches(&mut base.series, &patch.series_updates, segments, LEVEL_SERIES_LIMIT, false);
+    if !patch.direct_updates.is_empty() {
+        let mut single: Vec<FolderSeriesDto> = base.direct_series.take().into_iter().collect();
+        merge_folder_patches(&mut single, &patch.direct_updates, segments, 1, false);
+        base.direct_series = single.into_iter().next();
+    }
+    apply_patch_segment_stats(
+        SegmentAccumulatorRef {
+            tracked: &mut base.segment_tracked_deltas,
+            hidden: &mut base.segment_hidden_deltas,
+            added: &mut base.segment_added_bytes,
+            removed: &mut base.segment_removed_bytes,
+            counts: &mut base.segment_event_counts,
+            tracked_total: &mut base.tracked_delta_bytes,
+            hidden_total: &mut base.hidden_delta_bytes,
+            gaps: &mut base.resync_gaps,
+            has_estimated: &mut base.has_estimated,
+        },
+        SegmentWindowInput {
+            tracked: &patch.segment_tracked_deltas,
+            hidden: &patch.segment_hidden_deltas,
+            added: &patch.segment_added_bytes,
+            removed: &patch.segment_removed_bytes,
+            counts: &patch.segment_event_counts,
+            gaps: &patch.new_resync_gaps,
+        },
+        patch.has_estimated,
+    );
+    if !patch.new_files.is_empty() {
+        base.window_files.extend(patch.new_files.iter().cloned());
+        base.window_files.sort_by_key(|sf| std::cmp::Reverse(sf.event.delta_bytes.unsigned_abs()));
+        base.window_files.truncate(200);
     }
     true
+}
+
+fn apply_patch_segment_stats(target: SegmentAccumulatorRef<'_>, delta: SegmentWindowInput<'_>, patch_est: bool) {
+    for (dst, &src) in target.tracked.iter_mut().zip(delta.tracked.iter()) {
+        *dst = dst.saturating_add(src);
+        *target.tracked_total = target.tracked_total.saturating_add(src);
+    }
+    for (dst, &src) in target.hidden.iter_mut().zip(delta.hidden.iter()) {
+        *dst = dst.saturating_add(src);
+        *target.hidden_total = target.hidden_total.saturating_add(src);
+    }
+    for (dst, &src) in target.added.iter_mut().zip(delta.added.iter()) {
+        *dst = dst.saturating_add(src);
+    }
+    for (dst, &src) in target.removed.iter_mut().zip(delta.removed.iter()) {
+        *dst = dst.saturating_add(src);
+    }
+    for (dst, &src) in target.counts.iter_mut().zip(delta.counts.iter()) {
+        *dst = dst.saturating_add(src);
+    }
+    if !delta.gaps.is_empty() {
+        target.gaps.extend(delta.gaps.iter().copied());
+        target.gaps.sort_unstable();
+        target.gaps.dedup();
+    }
+    if patch_est {
+        *target.has_estimated = true;
+    }
 }
 
 fn accumulate_patch_item<K: Eq + std::hash::Hash>(
@@ -1684,13 +2361,14 @@ struct BucketSample<'a> {
 
 fn accumulate_series_bucket(
     grouped: &mut HashMap<String, FolderSeriesDto>,
-    key: String,
+    key_lower: String,
+    display_path: String,
     seg_idx: usize,
     segments: usize,
     sample: BucketSample<'_>,
 ) {
-    let entry = grouped.entry(key.clone()).or_insert_with(|| FolderSeriesDto {
-        path: key,
+    let entry = grouped.entry(key_lower).or_insert_with(|| FolderSeriesDto {
+        path: display_path,
         dir_frn: sample.dir_frn,
         net_delta_bytes: 0,
         moved_bytes: 0,
@@ -2006,6 +2684,56 @@ pub fn truncate_path_to_depth(raw_path: &str, max_depth: usize) -> String {
         out.push_str(seg);
     }
     out
+}
+
+/// Normalizes a browsed folder path for `drive_letter` (`"C:\\"` for root, `"C:\\Users"` for subfolders).
+pub fn normalize_level_path(drive_letter: &str, raw_path: &str) -> String {
+    let drive = normalize_drive_letter(drive_letter);
+    let replaced = raw_path.trim().replace('/', "\\");
+    let mut parts: Vec<&str> = replaced.split('\\').filter(|s| !s.is_empty()).collect();
+    if !parts.is_empty() && parts[0].eq_ignore_ascii_case(&drive) {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        format!(r"{drive}\")
+    } else {
+        format!(r"{drive}\{}", parts.join(r"\"))
+    }
+}
+
+/// Returns the parent directory path for `raw_path`, or `None` when already at drive root.
+pub fn parent_level_path(drive_letter: &str, raw_path: &str) -> Option<String> {
+    let canonical = normalize_level_path(drive_letter, raw_path);
+    let drive = normalize_drive_letter(drive_letter);
+    let root = format!(r"{drive}\");
+    if canonical.eq_ignore_ascii_case(&root) {
+        return None;
+    }
+    let idx = canonical.rfind('\\')?;
+    if canonical[..idx].eq_ignore_ascii_case(&drive) { Some(root) } else { Some(canonical[..idx].to_string()) }
+}
+
+/// Returns the depth beneath drive root (`0` for `"C:\\"`, `1` for `"C:\\Users"`, ...).
+pub fn level_depth(drive_letter: &str, raw_path: &str) -> usize {
+    normalize_level_path(drive_letter, raw_path).split('\\').filter(|s| !s.is_empty()).count().saturating_sub(1)
+}
+
+/// Classifies `candidate_path` relative to `canonical_parent` (`DirectSelf`, `ImmediateChild`, or outside).
+pub fn classify_under_parent(candidate_path: &str, canonical_parent: &str) -> Option<LevelChildKind> {
+    let cand_rep = candidate_path.trim().replace('/', "\\");
+    let cand_parts: Vec<&str> = cand_rep.split('\\').filter(|s| !s.is_empty()).collect();
+    let parent_parts: Vec<&str> = canonical_parent.split('\\').filter(|s| !s.is_empty()).collect();
+    if cand_parts.is_empty() || parent_parts.is_empty() || cand_parts.len() < parent_parts.len() {
+        return None;
+    }
+    if !cand_parts.iter().take(parent_parts.len()).zip(parent_parts.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)) {
+        return None;
+    }
+    if cand_parts.len() == parent_parts.len() {
+        return Some(LevelChildKind::DirectSelf);
+    }
+    let base = canonical_parent.trim().trim_end_matches('\\');
+    Some(LevelChildKind::ImmediateChild(format!(r"{base}\{}", cand_parts[parent_parts.len()])))
 }
 
 fn stored_frn_name(entry: &FrnEntry) -> &str {

@@ -1,7 +1,7 @@
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse};
 use spacemeter_core::{
-    AppConfig, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder, QueryRange, RawUsnRecord, Result,
-    RootCauseMatcher, Storage, SystemSettings, UsnJournalState, UserSettings, VolumeBackend, VolumeSpaceInfo,
+    AppConfig, ClusterCount, EstimateStatus, Frn, FrnEntry, LevelPatchQuery, PathExcluder, QueryRange, RawUsnRecord,
+    Result, RootCauseMatcher, Storage, SystemSettings, UsnJournalState, UserSettings, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use std::collections::HashMap;
@@ -86,6 +86,13 @@ fn named_pipe_allows_user_queries_sync_confirm_and_blocks_non_admin_system_confi
     assert!(matches!(confirm, IpcResponse::ConfirmDone(_)));
     let query = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryInterval { drive: "C:".to_string(), range: QueryRange::new(0, 2_000_000_000).unwrap(), folder_limit: 10, file_limit: 10 }).unwrap();
     assert!(matches!(query, IpcResponse::Interval(_)));
+    let lvl = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryFolderLevel { drive: "C:".to_string(), parent_path: r"C:\".to_string(), range: QueryRange::new(0, 2_000_000_000).unwrap(), bucket_count: 4 }).unwrap();
+    assert!(matches!(lvl, IpcResponse::FolderLevel(ref r) if r.parent_path == r"C:\" && r.depth == 0));
+    let lvl_patch = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryLevelPatch {
+        drive: "C:".to_string(),
+        query: LevelPatchQuery { range: QueryRange::new(0, 2_000_000_000).unwrap(), parent_path: r"C:\".to_string(), bucket_count: 4, since_delta_id: 0, since_file_id: 0, since_snapshot_id: 0 },
+    }).unwrap();
+    assert!(matches!(lvl_patch, IpcResponse::LevelPatch(ref p) if !p.requires_full_reload));
     let add_ignore = IpcClient::send_oneshot(&pipe_name, &IpcRequest::AddIgnoreRule { pattern: r"C:\Steam".to_string(), ttl_secs: Some(3600) }).unwrap();
     assert_eq!(add_ignore, IpcResponse::Ok);
     let upd_user = IpcClient::send_oneshot(&pipe_name, &IpcRequest::UpdateUserConfig { settings: UserSettings { sync_interval_secs: 1800, ..UserSettings::default() } }).unwrap();

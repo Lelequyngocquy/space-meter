@@ -185,6 +185,20 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 let patch = sched.storage().query_series_patch(vol.volume_id, query)?;
                 Ok(IpcResponse::SeriesPatch(patch))
             }
+            IpcRequest::QueryFolderLevel { drive, parent_path, range, bucket_count } => {
+                let sched = self.scheduler.lock().unwrap();
+                let norm = normalize_drive_letter(&drive);
+                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
+                let report = sched.storage().query_folder_level(vol.volume_id, &parent_path, range, bucket_count)?;
+                Ok(IpcResponse::FolderLevel(report))
+            }
+            IpcRequest::QueryLevelPatch { drive, query } => {
+                let sched = self.scheduler.lock().unwrap();
+                let norm = normalize_drive_letter(&drive);
+                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
+                let patch = sched.storage().query_level_patch(vol.volume_id, query)?;
+                Ok(IpcResponse::LevelPatch(patch))
+            }
             IpcRequest::TriggerSync { drive, exact } => {
                 let mut sched = self.scheduler.lock().unwrap();
                 let (summary, alerts) = sched.trigger_live_sync(&drive, exact, now)?;
