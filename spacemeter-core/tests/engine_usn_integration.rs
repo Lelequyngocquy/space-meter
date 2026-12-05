@@ -172,3 +172,53 @@ fn real_windows_open_file_by_id_tracks_live_open_growth_and_hardlinks() {
     let (alloc2, _) = query_file_allocated_by_frn(&drive, frn).unwrap().expect("expected updated AllocationSize");
     assert!(alloc2 >= alloc1 + 128 * 1024);
 }
+
+#[test]
+fn same_batch_new_subdirs_resolve_full_paths_and_confirm_updates_volume_allocated_bytes() {
+    let dir = tempdir().unwrap();
+    let mut storage = Storage::open(dir.path().join("batch_overlay.db")).unwrap();
+    let baseline = vec![entry(5, 5, ".", 0, true)];
+    let backend = MockBackend::new(200 * 1_048_576, baseline);
+    let mut engine = SyncEngine::new(&backend, &mut storage, PathExcluder::from_prefixes([r"C:\ProgramData\SpaceMeter"]), SyncConfig::default());
+    let vol = engine.scan_baseline("C:", "guid-overlay".to_string(), Some(1000)).unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        st.live_sizes.insert(Frn(9003), (12 * 1_048_576, 1));
+        st.usn_records = vec![
+            RawUsnRecord { usn: 110, timestamp_unix: 1600, frn: Frn(9003), parent_frn: Frn(9002), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "crate.rlib".to_string() },
+            RawUsnRecord { usn: 120, timestamp_unix: 1600, frn: Frn(9001), parent_frn: Frn(5), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: reasons::ATTR_DIRECTORY, file_name: "Projects".to_string() },
+            RawUsnRecord { usn: 130, timestamp_unix: 1600, frn: Frn(9002), parent_frn: Frn(9001), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: reasons::ATTR_DIRECTORY, file_name: "deps".to_string() },
+        ];
+    }
+    engine.sync_volume("C:", SyncKind::Live, Some(1600)).unwrap();
+    let l1 = engine.storage().query_folder_level(vol.volume_id, r"C:\", QueryRange::new(1500, 1700).unwrap(), 4).unwrap();
+    assert!(l1.direct_series.is_none());
+    assert_eq!(l1.series.len(), 1);
+    assert_eq!(l1.series[0].path, r"C:\Projects");
+    assert_eq!(l1.series[0].current_size_bytes, 12 * 1_048_576);
+    {
+        let mut st = backend.state.lock().unwrap();
+        let mut recs = Vec::with_capacity(520);
+        for i in 0..520u64 {
+            let f = Frn(20_000 + i);
+            st.live_sizes.insert(f, (4096, 1));
+            recs.push(RawUsnRecord { usn: 300 + i as i64, timestamp_unix: 1800, frn: f, parent_frn: Frn(9002), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: format!("o_{i}.tmp") });
+        }
+        st.usn_records = recs;
+        st.live_sizes.insert(Frn(20_000), (8 * 1_048_576, 1));
+        st.space.free_bytes = 180 * 1_048_576;
+    }
+    engine.sync_volume("C:", SyncKind::Watchdog, Some(1800)).unwrap();
+    {
+        let mut st = backend.state.lock().unwrap();
+        for i in 1..520u64 {
+            st.live_sizes.insert(Frn(20_000 + i), (4096, 1));
+        }
+    }
+    engine.confirm_estimates("C:", None, Some(1850)).unwrap();
+    let (_, _, fast_alloc, fast_est) = storage.fast_volume_stats(vol.volume_id).unwrap();
+    let (_, _, exact_alloc, exact_est) = storage.volume_index_stats(vol.volume_id, 4096).unwrap();
+    assert_eq!(fast_est, 0);
+    assert_eq!(exact_est, 0);
+    assert_eq!(fast_alloc, exact_alloc);
+}

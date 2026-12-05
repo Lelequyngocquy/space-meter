@@ -64,24 +64,20 @@ pub fn format_relative_ts(ts: i64, now_ts: i64, lang: AppLanguage) -> String {
     }
 }
 
-/// Formats a Unix timestamp as 24-hour `HH:MM`.
+/// Formats a Unix timestamp as local 24-hour `HH:MM`.
 pub fn format_clock_hm(ts: i64) -> String {
-    let secs_in_day = ts.rem_euclid(86_400);
-    let hours = secs_in_day / 3600;
-    let mins = (secs_in_day % 3600) / 60;
+    let (_, _, _, hours, mins) = split_unix_local(ts);
     format!("{hours:02}:{mins:02}")
 }
 
-/// Formats a Unix timestamp as `"Nov 12, 14:00"`.
+/// Formats a Unix timestamp in local time as `"Nov 12, 14:00"`.
 pub fn format_short_datetime(ts: i64) -> String {
-    let (_, month, day, hour, min) = split_unix_utc(ts);
-    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
-    format!("{mon} {day:02}, {hour:02}:{min:02}")
+    format_short_parts(split_unix_local(ts))
 }
 
-/// Formats a Unix timestamp as `"Nov 12, 09:00 AM"`.
+/// Formats a Unix timestamp in local time as `"Nov 12, 09:00 AM"`.
 pub fn format_12h_datetime(ts: i64) -> String {
-    let (_, month, day, hour, min) = split_unix_utc(ts);
+    let (_, month, day, hour, min) = split_unix_local(ts);
     let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
     let (h12, ampm) = match hour {
         0 => (12, "AM"),
@@ -90,6 +86,11 @@ pub fn format_12h_datetime(ts: i64) -> String {
         _ => (hour - 12, "PM"),
     };
     format!("{mon} {day:02}, {h12:02}:{min:02} {ampm}")
+}
+
+fn format_short_parts((_year, month, day, hour, min): (i64, u32, u32, u32, u32)) -> String {
+    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+    format!("{mon} {day:02}, {hour:02}:{min:02}")
 }
 
 /// Formats a duration in seconds as concise `"7h 30m"`, `"24h"`, or `"15m"`.
@@ -111,6 +112,33 @@ pub fn format_duration_human(secs: i64) -> String {
 pub fn format_interval_header(start_ts: i64, end_ts: i64) -> String {
     let dur = format_duration_human((end_ts - start_ts).max(60));
     format!("{} -> {} ({dur})", format_12h_datetime(start_ts), format_12h_datetime(end_ts))
+}
+
+/// Converts Unix UTC seconds into local civil `(year, month, day, hour, min)` using OS timezone rules.
+fn split_unix_local(ts: i64) -> (i64, u32, u32, u32, u32) {
+    let (y, m, d, h, min) = split_unix_utc(ts);
+    #[cfg(windows)]
+    if let Some(local) = utc_parts_to_windows_local(y, m, d, h, min, ts.rem_euclid(60) as u16) {
+        return local;
+    }
+    (y, m, d, h, min)
+}
+
+#[cfg(windows)]
+fn utc_parts_to_windows_local(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u16) -> Option<(i64, u32, u32, u32, u32)> {
+    use windows::Win32::Foundation::SYSTEMTIME;
+    use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+    if !(1601..=30827).contains(&year) {
+        return None;
+    }
+    let utc = SYSTEMTIME { wYear: year as u16, wMonth: month as u16, wDayOfWeek: 0, wDay: day as u16, wHour: hour as u16, wMinute: min as u16, wSecond: sec, wMilliseconds: 0 };
+    let mut local = SYSTEMTIME::default();
+    let ok = unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() };
+    if ok {
+        Some((local.wYear as i64, local.wMonth as u32, local.wDay as u32, local.wHour as u32, local.wMinute as u32))
+    } else {
+        None
+    }
 }
 
 /// Pure civil date/time split from Unix seconds (Howard Hinnant algorithm, zero external crates).
@@ -146,7 +174,14 @@ mod tests {
         assert_eq!(format_count_commas(142_850), "142,850");
         assert_eq!(format_count_commas(999), "999");
         assert_eq!(format_duration_human(7 * 3600 + 30 * 60), "7h 30m");
-        assert_eq!(format_short_datetime(1_700_000_000), "Nov 14, 22:13");
+        assert_eq!(format_short_parts(split_unix_utc(1_700_000_000)), "Nov 14, 22:13");
+        assert_eq!(format_short_parts(split_unix_utc(1_700_000_000 + 7 * 3600)), "Nov 15, 05:13");
+        assert_eq!(format_short_datetime(1_700_000_000), format_short_parts(split_unix_local(1_700_000_000)));
+        assert_eq!(format_clock_hm(1_700_000_000), {
+            let (_, _, _, h, m) = split_unix_local(1_700_000_000);
+            format!("{h:02}:{m:02}")
+        });
+        assert!(format_12h_datetime(1_700_000_000).starts_with("Nov "));
         assert_eq!(format_relative_ts(0, 1000, AppLanguage::En), "never");
         assert_eq!(format_relative_ts(970, 1000, AppLanguage::Vi), "vừa xong");
     }

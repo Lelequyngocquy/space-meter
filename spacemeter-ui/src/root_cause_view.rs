@@ -8,7 +8,8 @@ use crate::theme::{
 use iced::widget::{button, column, container, row, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 use spacemeter_core::{
-    AppLanguage, EstimateStatus, FileEvent, FileEventKind, IntervalReport, RootCauseCategory, RootCauseMatcher,
+    files_in_branch_interval, AppLanguage, EstimateStatus, FileEvent, FileEventKind, IntervalReport,
+    LevelEntryKind, RootCauseCategory, RootCauseMatcher, ScopedFileEvent,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -32,6 +33,7 @@ pub struct RootCauseDetail {
     pub net_delta_bytes: i64,
     pub moved_bytes: i64,
     pub has_estimated: bool,
+    pub is_file: bool,
     pub top_subpaths: Vec<(String, i64)>,
     pub notable_files: Vec<FileEvent>,
 }
@@ -85,17 +87,21 @@ pub fn folder_ignore_pattern(path: &str) -> String {
     format!("{clean}\\**")
 }
 
-/// Resolves the bilingual root cause, sub-paths, and notable files for a clicked Line or Tree branch.
+/// Resolves the bilingual root cause, sub-paths, and notable files for a clicked Line or Delta row.
 pub fn resolve_root_cause_detail(
     target: &InspectedTarget,
     report: Option<&IntervalReport>,
+    scoped_files: Option<&[ScopedFileEvent]>,
     matcher: &RootCauseMatcher,
     lang: AppLanguage,
 ) -> RootCauseDetail {
     let s = strings(lang);
     let InspectedTarget::Folder { drive, path } = target;
-    let prefix_lower = path.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let prefix_lower = normalize_cmp_path(path);
     let prefix_slash = format!("{prefix_lower}\\");
+    let matched_kind = report.and_then(|rep| rep.top_folders.iter().find(|f| f.path_hint.eq_ignore_ascii_case(path)).map(|f| f.entry_kind));
+    let is_file = matched_kind == Some(LevelEntryKind::DirectFile);
+    let is_other_direct = matched_kind == Some(LevelEntryKind::OtherDirectFiles);
     let mut net_delta = 0i64;
     let mut moved = 0i64;
     let mut has_est = false;
@@ -105,15 +111,24 @@ pub fn resolve_root_cause_detail(
     let mut best_rule_mag = 0u64;
     if let Some(rep) = report {
         for f in &rep.top_folders {
-            let norm = f.path_hint.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
-            if norm == prefix_lower || norm.starts_with(&prefix_slash) {
+            let norm = normalize_cmp_path(&f.path_hint);
+            let matches = if is_file {
+                f.entry_kind == LevelEntryKind::DirectFile && norm == prefix_lower
+            } else if is_other_direct {
+                f.entry_kind == LevelEntryKind::OtherDirectFiles && norm == prefix_lower
+            } else {
+                norm == prefix_lower || norm.starts_with(&prefix_slash)
+            };
+            if matches {
                 net_delta = net_delta.saturating_add(f.delta_bytes);
                 moved = moved.saturating_add(f.moved_bytes);
                 if f.estimate_status == EstimateStatus::Estimated {
                     has_est = true;
                 }
                 matched_frns.insert(f.dir_frn.0);
-                subpaths.push((f.path_hint.clone(), f.delta_bytes));
+                if !is_file {
+                    subpaths.push((f.path_hint.clone(), f.delta_bytes));
+                }
                 let mag = f.delta_bytes.unsigned_abs();
                 let candidate_rule = f.root_cause_id.clone().or_else(|| matcher.match_path(&f.path_hint).map(|r| r.id.clone()));
                 if candidate_rule.is_some() && mag >= best_rule_mag {
@@ -125,9 +140,7 @@ pub fn resolve_root_cause_detail(
     }
     subpaths.sort_by_key(|a| std::cmp::Reverse(a.1.unsigned_abs()));
     subpaths.truncate(6);
-    let notable_files: Vec<FileEvent> = report
-        .map(|rep| rep.top_files.iter().filter(|ev| matched_frns.contains(&ev.parent_frn.0)).take(10).cloned().collect())
-        .unwrap_or_default();
+    let notable_files = resolve_notable_files(report, scoped_files, path, &prefix_lower, matched_kind, &matched_frns);
     let rule = best_rule_id.as_deref().and_then(|id| matcher.rule_by_id(id)).or_else(|| matcher.match_path(path));
     let (rule_id, accent, title, safe_hint) = if let Some(r) = rule {
         let t = if lang == AppLanguage::Vi { r.title_vi.clone() } else { r.title_en.clone() };
@@ -146,8 +159,69 @@ pub fn resolve_root_cause_detail(
         net_delta_bytes: net_delta,
         moved_bytes: moved,
         has_estimated: has_est,
+        is_file,
         top_subpaths: subpaths,
         notable_files,
+    }
+}
+
+fn normalize_cmp_path(path: &str) -> String {
+    path.trim().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn resolve_notable_files(
+    report: Option<&IntervalReport>,
+    scoped_files: Option<&[ScopedFileEvent]>,
+    path: &str,
+    prefix_lower: &str,
+    matched_kind: Option<LevelEntryKind>,
+    matched_frns: &HashSet<u64>,
+) -> Vec<FileEvent> {
+    let Some(rep) = report else {
+        return Vec::new();
+    };
+    match matched_kind {
+        Some(LevelEntryKind::DirectFile) => {
+            let trimmed = path.trim().replace('/', "\\");
+            let Some((parent_raw, file_name)) = trimmed.rsplit_once('\\') else {
+                return Vec::new();
+            };
+            let parent_lower = normalize_cmp_path(parent_raw);
+            if let Some(files) = scoped_files {
+                let mut out: Vec<FileEvent> = files
+                    .iter()
+                    .filter(|sf| sf.event.bucket_ts > rep.range.start_ts && sf.event.bucket_ts <= rep.range.end_ts)
+                    .filter(|sf| normalize_cmp_path(&sf.folder_path) == parent_lower && sf.event.file_name.eq_ignore_ascii_case(file_name))
+                    .map(|sf| sf.event.clone())
+                    .collect();
+                out.sort_by_key(|ev| std::cmp::Reverse(ev.delta_bytes.unsigned_abs()));
+                out.truncate(10);
+                return out;
+            }
+            rep.top_files.iter().filter(|ev| matched_frns.contains(&ev.frn.0) || ev.file_name.eq_ignore_ascii_case(file_name)).take(10).cloned().collect()
+        }
+        Some(LevelEntryKind::OtherDirectFiles) => {
+            let promoted_frns: HashSet<u64> = rep.top_folders.iter().filter(|f| f.entry_kind == LevelEntryKind::DirectFile).map(|f| f.dir_frn.0).collect();
+            if let Some(files) = scoped_files {
+                let mut out: Vec<FileEvent> = files
+                    .iter()
+                    .filter(|sf| sf.event.bucket_ts > rep.range.start_ts && sf.event.bucket_ts <= rep.range.end_ts)
+                    .filter(|sf| normalize_cmp_path(&sf.folder_path) == prefix_lower && !promoted_frns.contains(&sf.event.frn.0))
+                    .map(|sf| sf.event.clone())
+                    .collect();
+                out.sort_by_key(|ev| std::cmp::Reverse(ev.delta_bytes.unsigned_abs()));
+                out.truncate(10);
+                return out;
+            }
+            rep.top_files.iter().filter(|ev| matched_frns.contains(&ev.parent_frn.0) && !promoted_frns.contains(&ev.frn.0)).take(10).cloned().collect()
+        }
+        _ => {
+            if let Some(files) = scoped_files {
+                files_in_branch_interval(files, rep.range, path, 10)
+            } else {
+                rep.top_files.iter().filter(|ev| matched_frns.contains(&ev.parent_frn.0)).take(10).cloned().collect()
+            }
+        }
     }
 }
 
@@ -172,7 +246,7 @@ const fn category_accent(cat: RootCauseCategory) -> Color {
 }
 
 /// Renders the click-to-inspect Root-Cause Detail Drawer docked below the drive visualizers.
-pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
+pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
     let s = strings(lang);
     let mut header = row![
         text("●").size(13).color(detail.accent),
@@ -227,14 +301,18 @@ pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, is_confirming: bool, 
         body = body.push(file_col);
     }
     if let Some(p) = detail.path {
+        let ignore_pattern = if detail.is_file { p.clone() } else { folder_ignore_pattern(&p) };
         let mut actions = row![
             button(text(s.btn_open_explorer).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::OpenInExplorer(p.clone())),
             button(text(s.btn_copy_path).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::CopyPath(p.clone())),
-            button(text(s.btn_ignore).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::IgnorePath(folder_ignore_pattern(&p))),
+            button(text(s.btn_ignore).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::IgnorePath(ignore_pattern)),
             space::horizontal(),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
+        if can_drill_into {
+            actions = actions.push(button(text(format!("{} →", s.btn_drill_into)).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::DrillDownFolder(p.clone())));
+        }
         if detail.has_estimated {
             let mut confirm_btn = button(text(if is_confirming { s.btn_confirming } else { s.btn_confirm_exact }).size(12)).padding([5, 10]).style(amber_button);
             if !is_confirming {
@@ -259,10 +337,12 @@ mod tests {
             volume_id: 1,
             range: QueryRange { start_ts: 100, end_ts: 700 },
             top_folders: vec![
-                AggregatedFolderDelta { dir_frn: Frn(10), path_hint: r"C:\Users\dev\AppData\Local\Docker\wsl\data".to_string(), delta_bytes: 3_000_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()) },
-                AggregatedFolderDelta { dir_frn: Frn(11), path_hint: r"D:\App\target\debug".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 1_500_000_000, estimate_status: EstimateStatus::Estimated, root_cause_id: Some("rust_target".to_string()) },
-                AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"D:\App\target\release".to_string(), delta_bytes: 700_000_000, moved_bytes: 0, current_size_bytes: 2_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("rust_target".to_string()) },
-                AggregatedFolderDelta { dir_frn: Frn(13), path_hint: r"D:\Personal\Exports".to_string(), delta_bytes: -200_000_000, moved_bytes: 0, current_size_bytes: 1_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+                AggregatedFolderDelta { dir_frn: Frn(10), path_hint: r"C:\Users\dev\AppData\Local\Docker\wsl\data".to_string(), delta_bytes: 3_000_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()), entry_kind: LevelEntryKind::Directory },
+                AggregatedFolderDelta { dir_frn: Frn(11), path_hint: r"D:\App\target\debug".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 1_500_000_000, estimate_status: EstimateStatus::Estimated, root_cause_id: Some("rust_target".to_string()), entry_kind: LevelEntryKind::Directory },
+                AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"D:\App\target\release".to_string(), delta_bytes: 700_000_000, moved_bytes: 0, current_size_bytes: 2_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("rust_target".to_string()), entry_kind: LevelEntryKind::Directory },
+                AggregatedFolderDelta { dir_frn: Frn(13), path_hint: r"D:\Personal\Exports".to_string(), delta_bytes: -200_000_000, moved_bytes: 0, current_size_bytes: 1_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
+                AggregatedFolderDelta { dir_frn: Frn(90), path_hint: r"D:\dump.bin".to_string(), delta_bytes: 400_000_000, moved_bytes: 0, current_size_bytes: 400_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::DirectFile },
+                AggregatedFolderDelta { dir_frn: Frn(5), path_hint: r"D:\".to_string(), delta_bytes: 1_000_000, moved_bytes: 0, current_size_bytes: 2_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::OtherDirectFiles },
             ],
             top_files: Vec::new(),
             tracked_delta_bytes: 4_000_000_000,
@@ -279,12 +359,39 @@ mod tests {
         let detail = resolve_root_cause_detail(
             &InspectedTarget::Folder { drive: "D:".to_string(), path: r"D:\App\target".to_string() },
             Some(&report),
+            None,
             &matcher,
             AppLanguage::Vi,
         );
         assert_eq!(detail.rule_id, "rust_target");
         assert_eq!(detail.net_delta_bytes, 1_200_000_000);
         assert!(detail.has_estimated);
+        assert!(!detail.is_file);
         assert_eq!(detail.top_subpaths.len(), 2);
+        let scoped = vec![
+            ScopedFileEvent { folder_path: r"D:\".to_string(), event: FileEvent { volume_id: 1, bucket_ts: 400, frn: Frn(90), parent_frn: Frn(5), file_name: "dump.bin".to_string(), delta_bytes: 400_000_000, event_kind: FileEventKind::Create, estimate_status: EstimateStatus::Exact } },
+            ScopedFileEvent { folder_path: r"D:\Personal\Exports".to_string(), event: FileEvent { volume_id: 1, bucket_ts: 400, frn: Frn(91), parent_frn: Frn(13), file_name: "clip.mp4".to_string(), delta_bytes: -200_000_000, event_kind: FileEventKind::Delete, estimate_status: EstimateStatus::Exact } },
+        ];
+        let file_detail = resolve_root_cause_detail(
+            &InspectedTarget::Folder { drive: "D:".to_string(), path: r"D:\dump.bin".to_string() },
+            Some(&report),
+            Some(&scoped),
+            &matcher,
+            AppLanguage::En,
+        );
+        assert!(file_detail.is_file);
+        assert_eq!(file_detail.net_delta_bytes, 400_000_000);
+        assert_eq!(file_detail.notable_files.len(), 1);
+        assert_eq!(file_detail.notable_files[0].file_name, "dump.bin");
+        let other_detail = resolve_root_cause_detail(
+            &InspectedTarget::Folder { drive: "D:".to_string(), path: r"D:\".to_string() },
+            Some(&report),
+            Some(&scoped),
+            &matcher,
+            AppLanguage::En,
+        );
+        assert!(!other_detail.is_file);
+        assert_eq!(other_detail.net_delta_bytes, 1_000_000);
+        assert!(other_detail.notable_files.is_empty());
     }
 }

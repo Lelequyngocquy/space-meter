@@ -1,7 +1,7 @@
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse, ServiceStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    AppConfig, ConfirmSummary, FolderSeriesReport, IgnoreRule, IntervalReport, QueryRange, SeriesDeltaPatch,
-    SeriesPatchQuery, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
+    AppConfig, ConfirmSummary, FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery,
+    QueryRange, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -49,8 +49,8 @@ pub trait ServiceClient: Send + Sync {
     fn fetch_snapshot(&self) -> Result<ServiceSnapshot, IpcError>;
     fn query_interval(&self, drive: &str, range: QueryRange, folder_limit: usize, file_limit: usize) -> Result<IntervalReport, IpcError>;
     fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>, IpcError>;
-    fn query_folder_series(&self, drive: &str, range: QueryRange, max_depth: usize, bucket_count: usize) -> Result<FolderSeriesReport, IpcError>;
-    fn query_series_patch(&self, drive: &str, query: SeriesPatchQuery) -> Result<SeriesDeltaPatch, IpcError>;
+    fn query_folder_level(&self, drive: &str, parent_path: &str, range: QueryRange, bucket_count: usize) -> Result<FolderLevelReport, IpcError>;
+    fn query_level_patch(&self, drive: &str, query: LevelPatchQuery) -> Result<LevelDeltaPatch, IpcError>;
     fn trigger_sync(&self, drive: &str, exact: bool) -> Result<SyncSummary, IpcError>;
     fn trigger_confirm(&self, drive: &str, path: Option<String>) -> Result<ConfirmSummary, IpcError>;
     fn update_user_config(&self, settings: UserSettings) -> Result<(), IpcError>;
@@ -129,19 +129,19 @@ impl ServiceClient for NamedPipeClient {
         }
     }
 
-    fn query_folder_series(&self, drive: &str, range: QueryRange, max_depth: usize, bucket_count: usize) -> Result<FolderSeriesReport, IpcError> {
-        let req = IpcRequest::QueryFolderSeries { drive: drive.to_string(), range, max_depth, bucket_count };
+    fn query_folder_level(&self, drive: &str, parent_path: &str, range: QueryRange, bucket_count: usize) -> Result<FolderLevelReport, IpcError> {
+        let req = IpcRequest::QueryFolderLevel { drive: drive.to_string(), parent_path: parent_path.to_string(), range, bucket_count };
         match self.call(&req)? {
-            IpcResponse::FolderSeries(report) => Ok(report),
-            other => Err(IpcError::Protocol(format!("unexpected folder series response: {other:?}"))),
+            IpcResponse::FolderLevel(report) => Ok(*report),
+            other => Err(IpcError::Protocol(format!("unexpected folder level response: {other:?}"))),
         }
     }
 
-    fn query_series_patch(&self, drive: &str, query: SeriesPatchQuery) -> Result<SeriesDeltaPatch, IpcError> {
-        let req = IpcRequest::QuerySeriesPatch { drive: drive.to_string(), query };
+    fn query_level_patch(&self, drive: &str, query: LevelPatchQuery) -> Result<LevelDeltaPatch, IpcError> {
+        let req = IpcRequest::QueryLevelPatch { drive: drive.to_string(), query };
         match self.call(&req)? {
-            IpcResponse::SeriesPatch(patch) => Ok(patch),
-            other => Err(IpcError::Protocol(format!("unexpected series patch response: {other:?}"))),
+            IpcResponse::LevelPatch(patch) => Ok(patch),
+            other => Err(IpcError::Protocol(format!("unexpected level patch response: {other:?}"))),
         }
     }
 

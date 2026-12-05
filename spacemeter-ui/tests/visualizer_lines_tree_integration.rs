@@ -1,16 +1,16 @@
 use iced::{Point, Rectangle, Size};
 use spacemeter_core::ntfs::usn::reasons;
 use spacemeter_core::{
-    selection_index_range, AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn, FrnEntry, PathExcluder,
-    QueryRange, RawUsnRecord, Result, RootCauseMatcher, SeriesPatchQuery, Storage, UsnJournalState, VolumeBackend,
-    VolumeSpaceInfo,
+    derive_level_interval_report, selection_index_range, AppConfig, AppLanguage, ClusterCount, EstimateStatus, Frn,
+    FrnEntry, LevelPatchQuery, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage,
+    UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::theme::{delta_color, GROWTH_RED, REDUCTION_GREEN};
 use spacemeter_ui::{
-    build_changed_depth_tree, build_treemap_items, compute_positive_y_ceiling, compute_treemap_layout,
-    resolve_root_cause_detail, IndexSelection, InspectedTarget, LaunchOptions, Message, NamedPipeClient, ServiceClient,
-    SpaceMeterApp, TimelinePreset, TreeBuildConfig, TreeSortMode,
+    build_level_rows, build_treemap_items, compute_positive_y_ceiling, compute_treemap_layout,
+    resolve_root_cause_detail, IndexSelection, InspectedTarget, LaunchOptions, LevelBuildConfig, Message,
+    NamedPipeClient, ServiceClient, SpaceMeterApp, TimelinePreset, TreeSortMode,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -135,59 +135,61 @@ fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_o
     thread::sleep(Duration::from_millis(80));
     let client = NamedPipeClient::new(&pipe_name);
     let chart_range = QueryRange { start_ts: now - 24 * 3600, end_ts: now };
-    let series_rep = client.query_folder_series("C:", chart_range, 10, 24).unwrap();
-    assert_eq!(series_rep.point_timestamps.len(), 25);
-    let docker_line = series_rep.series.iter().find(|s| s.path.ends_with("wsl")).unwrap();
-    let win_line = series_rep.series.iter().find(|s| s.path.ends_with("SoftwareDistribution")).unwrap();
-    assert_eq!(docker_line.point_sizes[0], 320 * MIB);
-    assert_eq!(docker_line.point_sizes[13], 320 * MIB);
-    assert_eq!(docker_line.point_sizes[14], 440 * MIB);
-    assert_eq!(docker_line.point_sizes[24], 440 * MIB);
+    let l1_rep = client.query_folder_level("C:", r"C:\", chart_range, 24).unwrap();
+    assert_eq!(l1_rep.point_timestamps.len(), 25);
+    assert_eq!(l1_rep.series.len(), 2);
+    let users_line = l1_rep.series.iter().find(|s| s.path == r"C:\Users").unwrap();
+    let win_line = l1_rep.series.iter().find(|s| s.path == r"C:\Windows").unwrap();
+    assert_eq!(users_line.point_sizes[0], 320 * MIB);
+    assert_eq!(users_line.point_sizes[13], 320 * MIB);
+    assert_eq!(users_line.point_sizes[14], 440 * MIB);
+    assert_eq!(users_line.point_sizes[24], 440 * MIB);
     assert_eq!(win_line.point_sizes[0], 40 * MIB);
     assert_eq!(win_line.point_sizes[19], 40 * MIB);
     assert_eq!(win_line.point_sizes[20], 0);
     assert_eq!(win_line.point_sizes[24], 0);
-    assert_eq!(compute_positive_y_ceiling(&series_rep.series, &HashSet::new()), 500 * MIB);
-    let full_range = selection_index_range(&series_rep.point_timestamps, 0, 24).unwrap();
-    let full_interval = client.query_interval("C:", full_range, 200, 50).unwrap();
+    assert_eq!(compute_positive_y_ceiling(&l1_rep.series, &HashSet::new()), 500 * MIB);
+    let full_range = selection_index_range(&l1_rep.point_timestamps, 0, 24).unwrap();
+    let full_interval = derive_level_interval_report(&l1_rep, 0, 24).unwrap();
+    assert_eq!(full_interval.range, full_range);
     assert_eq!(full_interval.total_added_bytes, (120 * MIB) as i64);
     assert_eq!(full_interval.total_removed_bytes, -((40 * MIB) as i64));
     assert_eq!(full_interval.tracked_delta_bytes, (80 * MIB) as i64);
     let matcher = RootCauseMatcher::builtin();
-    let tree_rows = build_changed_depth_tree(
+    let level_rows = build_level_rows(
         &full_interval.top_folders,
-        &TreeBuildConfig {
-            max_depth: 10,
+        &LevelBuildConfig {
+            current_path: r"C:\",
             search_query: "",
-            expanded_paths: &HashSet::new(),
-            expand_all: true,
             sort_mode: TreeSortMode::Magnitude,
             matcher: &matcher,
             lang: AppLanguage::En,
         },
     );
-    let docker_row = tree_rows.iter().find(|r| r.path.ends_with("wsl")).unwrap();
-    assert_eq!(docker_row.delta_bytes, (120 * MIB) as i64);
-    assert!(docker_row.root_cause_tag.as_deref().unwrap().contains("WSL2"));
-    let treemap_items = build_treemap_items(&full_interval.top_folders, 10);
+    assert_eq!(level_rows.len(), 2);
+    let users_row = level_rows.iter().find(|r| r.display_name == "Users").unwrap();
+    assert_eq!(users_row.delta_bytes, (120 * MIB) as i64);
+    assert_eq!(users_row.total_size_bytes, 440 * MIB);
+    let treemap_items = build_treemap_items(&full_interval.top_folders, r"C:\", "[Direct]");
     assert_eq!(treemap_items.len(), 2);
     let rects = compute_treemap_layout(&treemap_items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 275.0)));
     assert_eq!(rects.len(), 2);
-    let detail = resolve_root_cause_detail(
-        &InspectedTarget::Folder { drive: "C:".to_string(), path: docker_row.path.clone() },
+    let l1_detail = resolve_root_cause_detail(
+        &InspectedTarget::Folder { drive: "C:".to_string(), path: r"C:\Users".to_string() },
         Some(&full_interval),
+        Some(&l1_rep.window_files),
         &matcher,
         AppLanguage::En,
     );
-    assert_eq!(detail.rule_id, "wsl_docker_vhdx");
-    assert_eq!(detail.notable_files[0].file_name, "ext4.vhdx");
+    assert_eq!(l1_detail.notable_files[0].file_name, "ext4.vhdx");
     let (mut app, _) = SpaceMeterApp::boot(LaunchOptions { pipe_name: pipe_name.clone(), ..LaunchOptions::default() });
     let snap = client.fetch_snapshot().unwrap();
     let _ = app.update(Message::SnapshotLoaded(Ok(snap.clone())));
     app.overview_range = chart_range;
     app.selected_range = chart_range;
-    let _ = app.update(Message::FolderSeriesLoaded(Ok(series_rep)));
+    let _ = app.update(Message::FolderLevelLoaded(Ok(Box::new(l1_rep.clone()))));
     assert!(!app.is_loading_any());
+    assert_eq!(app.current_path, r"C:\");
     assert_eq!(app.chart_selection, IndexSelection::full(25));
     assert_eq!(app.interval_report.as_ref().unwrap().tracked_delta_bytes, (80 * MIB) as i64);
     let _ = app.update(Message::SnapshotLoaded(Ok(snap.clone())));
@@ -196,31 +198,44 @@ fn multi_line_chart_reconstructs_sizes_isolates_x1_x2_intervals_and_falls_back_o
     let polled_status = client.fetch_status().unwrap();
     let _ = app.update(Message::StatusPolled(Ok(polled_status)));
     assert!(!app.is_loading_any(), "automatic status poll must never show loading indicator");
-    let no_change_patch = client.query_series_patch("C:", SeriesPatchQuery {
+    let no_change_patch = client.query_level_patch("C:", LevelPatchQuery {
         range: chart_range,
-        max_depth: 10,
+        parent_path: r"C:\".to_string(),
         bucket_count: 24,
-        since_delta_id: app.folder_series.as_ref().unwrap().cursor_delta_id,
-        since_file_id: app.folder_series.as_ref().unwrap().cursor_file_id,
-        since_snapshot_id: app.folder_series.as_ref().unwrap().cursor_snapshot_id,
+        since_delta_id: app.folder_level.as_ref().unwrap().cursor_delta_id,
+        since_file_id: app.folder_level.as_ref().unwrap().cursor_file_id,
+        since_snapshot_id: app.folder_level.as_ref().unwrap().cursor_snapshot_id,
     }).unwrap();
-    let _ = app.update(Message::SeriesPatchLoaded(Ok(no_change_patch)));
+    let _ = app.update(Message::LevelPatchLoaded(Ok(no_change_patch)));
     assert!(!app.is_loading_any(), "silent patch merge must keep loading flags false");
     let _ = app.update(Message::RefreshNow);
     assert!(app.is_loading_any(), "manual user reload must show explicit loading feedback");
     let _ = app.update(Message::SnapshotLoaded(Ok(snap)));
-    let fresh_series = client.query_folder_series("C:", chart_range, 10, 24).unwrap();
-    let _ = app.update(Message::FolderSeriesLoaded(Ok(fresh_series)));
+    app.overview_range = chart_range;
+    app.selected_range = chart_range;
+    let _ = app.update(Message::FolderLevelLoaded(Ok(Box::new(l1_rep))));
     assert!(!app.is_loading_any());
-    let _ = app.update(Message::SetMaxDepth(10));
-    assert_eq!(app.max_depth, 10);
-    assert!(!app.is_loading_any(), "switching L5 <-> L10 must happen instantly in RAM");
     let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(12, 16, 25)));
     assert_eq!(app.timeline_preset, TimelinePreset::Custom);
     assert!(!app.is_loading_interval, "dragging x1 -> x2 must slice instantly in RAM without loading");
     let grow_slice = app.interval_report.as_ref().unwrap();
     assert_eq!(grow_slice.top_folders.len(), 1);
-    assert_eq!(grow_slice.tracked_delta_bytes, (120 * MIB) as i64);
+    assert_eq!(grow_slice.top_folders[0].path_hint, r"C:\Users");
+    let _ = app.update(Message::DrillDownFolder(r"C:\Users".to_string()));
+    assert_eq!(app.current_path, r"C:\Users");
+    assert_eq!(app.timeline_preset, TimelinePreset::Custom);
+    assert_eq!(app.chart_selection, IndexSelection::new(12, 16, 25));
+    let l2_rep = client.query_folder_level("C:", r"C:\Users", chart_range, 24).unwrap();
+    let _ = app.update(Message::FolderLevelLoaded(Ok(Box::new(l2_rep))));
+    assert_eq!(app.interval_report.as_ref().unwrap().top_folders[0].path_hint, r"C:\Users\dev");
+    let wsl_rep = client.query_folder_level("C:", r"C:\Users\dev\AppData\Local\Docker", chart_range, 24).unwrap();
+    let _ = app.update(Message::DrillDownFolder(r"C:\Users\dev\AppData\Local\Docker".to_string()));
+    let _ = app.update(Message::FolderLevelLoaded(Ok(Box::new(wsl_rep))));
+    assert_eq!(app.folder_level.as_ref().unwrap().series[0].path, r"C:\Users\dev\AppData\Local\Docker\wsl");
+    let _ = app.update(Message::NavigateBreadcrumb(r"C:\".to_string()));
+    assert_eq!(app.current_path, r"C:\");
+    assert!(!app.is_loading_any(), "returning to cached parent level via breadcrumb must be instant");
+    assert_eq!(app.folder_level.as_ref().unwrap().parent_path, r"C:\");
     let _ = app.update(Message::ChartSelectionChanged(IndexSelection::new(18, 22, 25)));
     assert!(!app.is_loading_interval);
     let del_slice = app.interval_report.as_ref().unwrap();

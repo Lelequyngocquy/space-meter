@@ -225,7 +225,7 @@ pub fn finalize_mft_records(records: Vec<ParsedMftRecord>, cluster_size: u32) ->
     }
     let mut entries = Vec::with_capacity(base_map.len());
     for (_, rec) in base_map {
-        if rec.is_dir && rec.is_reparse_point {
+        if rec.is_dir && rec.is_reparse_point && rec.frn.mft_index() != 5 {
             continue;
         }
         if rec.name.is_empty() && rec.frn.mft_index() != 5 {
@@ -459,12 +459,12 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
             let rec = unsafe { &*(out_buf.as_ptr().add(offset) as *const USN_RECORD_V2) };
             let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             let is_reparse = (rec.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-            if !(is_dir && is_reparse) {
+            let frn = Frn(rec.FileReferenceNumber);
+            if !(is_dir && is_reparse && frn.mft_index() != 5) {
                 let name_start = offset + rec.FileNameOffset as usize;
                 let name_end = name_start + rec.FileNameLength as usize;
                 if name_end <= offset + rec_len {
                     let name = decode_utf16le_bytes(&out_buf[name_start..name_end]);
-                    let frn = Frn(rec.FileReferenceNumber);
                     let (alloc_bytes, links) = if is_dir {
                         (0, 1)
                     } else {
@@ -484,7 +484,23 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
             offset += rec_len;
         }
     }
+    if !ensure_root_directory_entry(&mut entries) && !entries.iter().any(|e| e.is_dir && e.frn.mft_index() == 5) {
+        let canonical_root = Frn((5u64 << 48) | 5u64);
+        entries.push(FrnEntry { frn: canonical_root, parent_frn: canonical_root, name: ".".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 });
+    }
     Ok(entries)
+}
+
+/// Inserts a canonical NTFS root directory entry when child entries reference FRN index 5 without a root row.
+pub fn ensure_root_directory_entry(entries: &mut Vec<FrnEntry>) -> bool {
+    if entries.iter().any(|e| e.is_dir && (e.frn == e.parent_frn || e.frn.mft_index() == 5)) {
+        return false;
+    }
+    let Some(inferred_root) = entries.iter().find(|e| e.parent_frn.mft_index() == 5 && e.parent_frn.0 != 0).map(|e| e.parent_frn) else {
+        return false;
+    };
+    entries.push(FrnEntry { frn: inferred_root, parent_frn: inferred_root, name: ".".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 });
+    true
 }
 
 #[cfg(test)]
