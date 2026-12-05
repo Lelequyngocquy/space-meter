@@ -112,8 +112,19 @@ pub fn parse_data_runs(runs: &[u8]) -> Vec<(u64, u64)> {
 
 /// Parses a single raw NTFS MFT record buffer into structured metadata.
 pub fn parse_mft_record(raw: &[u8], fallback_record_num: u64, decode_runs: bool) -> Option<ParsedMftRecord> {
+    if raw.len() < 48 || &raw[0..4] != b"FILE" {
+        return None;
+    }
+    let flags = u16::from_le_bytes([raw[22], raw[23]]);
+    if (flags & MFT_FLAG_IN_USE) == 0 {
+        return None;
+    }
     let mut buf = raw.to_vec();
-    if !apply_usa_fixup(&mut buf) {
+    parse_mft_record_in_place(&mut buf, fallback_record_num, decode_runs)
+}
+
+fn parse_mft_record_in_place(buf: &mut [u8], fallback_record_num: u64, decode_runs: bool) -> Option<ParsedMftRecord> {
+    if !apply_usa_fixup(buf) {
         return None;
     }
     let flags = u16::from_le_bytes([buf[22], buf[23]]);
@@ -282,15 +293,26 @@ pub fn scan_ntfs_mft_baseline(drive_letter: &str) -> Result<Vec<FrnEntry>> {
     let cluster_size = vol_data.BytesPerCluster;
     let rec_size = (vol_data.BytesPerFileRecordSegment as usize).max(1024);
     let mft_valid_len = vol_data.MftValidDataLength.max(0) as u64;
+    let mut fallback_reason = "MFT record 0 unavailable";
     if let Ok(mft_zero) = read_single_mft_record(vol_handle.0, 0, rec_size) {
-        if let Some(parsed_zero) = parse_mft_record(&mft_zero, 0, true) {
-            if !parsed_zero.has_attribute_list && !parsed_zero.data_runs.is_empty() {
-                if let Ok(records) = stream_mft_extents(vol_handle.0, &parsed_zero.data_runs, cluster_size, rec_size, mft_valid_len) {
-                    return finalize_mft_records(records, cluster_size);
+        match collect_mft_data_runs(vol_handle.0, &mft_zero, cluster_size, rec_size) {
+            Ok(runs) if !runs.is_empty() => {
+                match stream_mft_extents(vol_handle.0, &runs, cluster_size, rec_size, mft_valid_len) {
+                    Ok(records) => return finalize_mft_records(records, cluster_size),
+                    Err(e) => {
+                        eprintln!("spacemeter-core: $MFT stream failed on {drive_letter} ({e}), falling back to USN enum");
+                        fallback_reason = "stream_mft_extents error";
+                    }
                 }
+            }
+            Ok(_) => fallback_reason = "empty $MFT data runs",
+            Err(e) => {
+                eprintln!("spacemeter-core: $MFT run collection failed on {drive_letter} ({e}), falling back to USN enum");
+                fallback_reason = "collect_mft_data_runs error";
             }
         }
     }
+    eprintln!("spacemeter-core: using fallback USN baseline on {drive_letter} ({fallback_reason})");
     fallback_enum_usn_baseline(drive_letter, vol_handle.0, cluster_size)
 }
 
@@ -381,6 +403,149 @@ fn read_single_mft_record(handle: HANDLE, record_num: u64, rec_size: usize) -> R
     Ok(out_buf[header_offset..header_offset + rec_size].to_vec())
 }
 
+fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<(u64, Vec<(u64, u64)>)> {
+    if fixed_record.len() < 48 || &fixed_record[0..4] != b"FILE" {
+        return Vec::new();
+    }
+    let first_attr = u16::from_le_bytes([fixed_record[20], fixed_record[21]]) as usize;
+    let mut out = Vec::new();
+    let mut offset = first_attr;
+    while offset + 8 <= fixed_record.len() {
+        let attr_type = u32::from_le_bytes(fixed_record[offset..offset + 4].try_into().unwrap_or([0; 4]));
+        if attr_type == ATTR_END {
+            break;
+        }
+        let attr_len = u32::from_le_bytes(fixed_record[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+        if attr_len < 16 || offset + attr_len > fixed_record.len() {
+            break;
+        }
+        let attr = &fixed_record[offset..offset + attr_len];
+        if attr_type == ATTR_DATA && attr[8] != 0 && attr[9] == 0 && attr.len() >= 64 {
+            let starting_vcn = u64::from_le_bytes(attr[16..24].try_into().unwrap_or([0; 8]));
+            let run_off = u16::from_le_bytes([attr[32], attr[33]]) as usize;
+            if run_off < attr.len() {
+                let runs = parse_data_runs(&attr[run_off..]);
+                if !runs.is_empty() {
+                    out.push((starting_vcn, runs));
+                }
+            }
+        }
+        offset += attr_len;
+    }
+    out
+}
+
+fn parse_attribute_list_data_ext_records(bytes: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 24 <= bytes.len() {
+        let entry_type = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap_or([0; 4]));
+        let entry_len = u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]) as usize;
+        let name_len = bytes[off + 6];
+        if entry_len < 24 || off + entry_len > bytes.len() {
+            break;
+        }
+        if entry_type == ATTR_DATA && name_len == 0 {
+            let file_ref = u64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap_or([0; 8]));
+            let rec_num = file_ref & 0x0000_FFFF_FFFF_FFFF;
+            if rec_num != 0 && !out.contains(&rec_num) {
+                out.push(rec_num);
+            }
+        }
+        off += entry_len;
+    }
+    out
+}
+
+fn read_raw_extents(handle: HANDLE, extents: &[(u64, u64)], cluster_size: u32, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(max_bytes);
+    let align = (cluster_size as usize).max(512);
+    let mut chunk_buf = vec![0u8; STREAM_CHUNK_BYTES.max(align)];
+    for &(start_lcn, clusters) in extents {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let mut disk_offset = start_lcn.saturating_mul(cluster_size as u64);
+        let mut remaining = clusters.saturating_mul(cluster_size as u64);
+        while remaining > 0 && out.len() < max_bytes {
+            let mut new_pos = 0i64;
+            unsafe {
+                SetFilePointerEx(handle, disk_offset as i64, Some(&mut new_pos), FILE_BEGIN)
+                    .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
+            }
+            let aligned_max = (chunk_buf.len() / align) * align;
+            let want = (remaining as usize).min(aligned_max);
+            let mut read_bytes = 0u32;
+            unsafe {
+                ReadFile(handle, Some(&mut chunk_buf[..want]), Some(&mut read_bytes), None)
+                    .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
+            }
+            if read_bytes == 0 {
+                break;
+            }
+            let take = (read_bytes as usize).min(max_bytes - out.len());
+            out.extend_from_slice(&chunk_buf[..take]);
+            disk_offset += read_bytes as u64;
+            remaining = remaining.saturating_sub(read_bytes as u64);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_mft_data_runs(handle: HANDLE, mft_zero_raw: &[u8], cluster_size: u32, rec_size: usize) -> Result<Vec<(u64, u64)>> {
+    let mut buf = mft_zero_raw.to_vec();
+    if !apply_usa_fixup(&mut buf) {
+        return Err(CoreError::Storage("corrupt $MFT record 0 USA fixup".to_string()));
+    }
+    let mut chunks = extract_attr_data_vcn_runs(&buf);
+    let first_attr = u16::from_le_bytes([buf[20], buf[21]]) as usize;
+    let mut offset = first_attr;
+    let mut ext_recs = Vec::new();
+    while offset + 8 <= buf.len() {
+        let attr_type = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap_or([0; 4]));
+        if attr_type == ATTR_END {
+            break;
+        }
+        let attr_len = u32::from_le_bytes(buf[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+        if attr_len < 16 || offset + attr_len > buf.len() {
+            break;
+        }
+        let attr = &buf[offset..offset + attr_len];
+        if attr_type == ATTR_ATTRIBUTE_LIST {
+            let al_bytes = if attr[8] == 0 && attr.len() >= 24 {
+                let clen = u32::from_le_bytes(attr[16..20].try_into().unwrap_or([0; 4])) as usize;
+                let coff = u16::from_le_bytes([attr[20], attr[21]]) as usize;
+                if coff + clen <= attr.len() { attr[coff..coff + clen].to_vec() } else { Vec::new() }
+            } else if attr[8] != 0 && attr.len() >= 64 {
+                let dlen = u64::from_le_bytes(attr[48..56].try_into().unwrap_or([0; 8])) as usize;
+                let roff = u16::from_le_bytes([attr[32], attr[33]]) as usize;
+                if roff < attr.len() && dlen > 0 {
+                    let runs = parse_data_runs(&attr[roff..]);
+                    read_raw_extents(handle, &runs, cluster_size, dlen.min(1024 * 1024))?
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            for rec_num in parse_attribute_list_data_ext_records(&al_bytes) {
+                if !ext_recs.contains(&rec_num) {
+                    ext_recs.push(rec_num);
+                }
+            }
+        }
+        offset += attr_len;
+    }
+    for ext_rec in ext_recs {
+        let mut raw_ext = read_single_mft_record(handle, ext_rec, rec_size)?;
+        if apply_usa_fixup(&mut raw_ext) {
+            chunks.extend(extract_attr_data_vcn_runs(&raw_ext));
+        }
+    }
+    chunks.sort_by_key(|(vcn, _)| *vcn);
+    Ok(chunks.into_iter().flat_map(|(_, r)| r).collect())
+}
+
 fn stream_mft_extents(
     handle: HANDLE,
     extents: &[(u64, u64)],
@@ -389,42 +554,54 @@ fn stream_mft_extents(
     mft_valid_len: u64,
 ) -> Result<Vec<ParsedMftRecord>> {
     let mut records = Vec::new();
-    let chunk_aligned = (STREAM_CHUNK_BYTES / rec_size).max(1) * rec_size;
+    let align = (cluster_size as usize).max(rec_size).max(512);
+    let chunk_aligned = (STREAM_CHUNK_BYTES / align).max(1) * align;
     let mut buf = vec![0u8; chunk_aligned];
-    let mut bytes_processed = 0u64;
+    let mut scratch = vec![0u8; rec_size];
+    let valid_records_cap = if mft_valid_len > 0 { mft_valid_len / rec_size as u64 } else { u64::MAX };
     let mut record_index = 0u64;
     for &(start_lcn, clusters) in extents {
-        if mft_valid_len > 0 && bytes_processed >= mft_valid_len {
+        if record_index >= valid_records_cap {
             break;
         }
         let mut disk_offset = start_lcn.saturating_mul(cluster_size as u64);
-        let extent_bytes = clusters.saturating_mul(cluster_size as u64);
-        let mut remaining = if mft_valid_len > 0 { extent_bytes.min(mft_valid_len - bytes_processed) } else { extent_bytes };
-        while remaining >= rec_size as u64 {
+        let mut extent_remaining = clusters.saturating_mul(cluster_size as u64);
+        while extent_remaining >= rec_size as u64 && record_index < valid_records_cap {
             let mut new_pos = 0i64;
             unsafe {
                 SetFilePointerEx(handle, disk_offset as i64, Some(&mut new_pos), FILE_BEGIN)
                     .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
             }
-            let want = (remaining as usize).min(buf.len()) / rec_size * rec_size;
+            let recs_left = valid_records_cap - record_index;
+            let needed_aligned = if valid_records_cap == u64::MAX {
+                extent_remaining
+            } else {
+                recs_left.saturating_mul(rec_size as u64).div_ceil(align as u64).saturating_mul(align as u64).min(extent_remaining)
+            };
+            let want = ((needed_aligned as usize).min(buf.len()) / align) * align;
+            if want == 0 {
+                break;
+            }
             let mut read_bytes = 0u32;
             unsafe {
                 ReadFile(handle, Some(&mut buf[..want]), Some(&mut read_bytes), None)
                     .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
             }
-            let valid = (read_bytes as usize) / rec_size * rec_size;
-            if valid == 0 {
+            let recs_read = ((read_bytes as usize) / rec_size).min((valid_records_cap - record_index) as usize);
+            if recs_read == 0 {
                 break;
             }
-            for chunk in buf[..valid].chunks_exact(rec_size) {
-                if let Some(parsed) = parse_mft_record(chunk, record_index, false) {
-                    records.push(parsed);
+            for chunk in buf[..recs_read * rec_size].chunks_exact(rec_size) {
+                if &chunk[0..4] == b"FILE" && (u16::from_le_bytes([chunk[22], chunk[23]]) & MFT_FLAG_IN_USE) != 0 {
+                    scratch.copy_from_slice(chunk);
+                    if let Some(parsed) = parse_mft_record_in_place(&mut scratch, record_index, false) {
+                        records.push(parsed);
+                    }
                 }
                 record_index += 1;
             }
-            disk_offset += valid as u64;
-            bytes_processed += valid as u64;
-            remaining -= valid as u64;
+            disk_offset += read_bytes as u64;
+            extent_remaining = extent_remaining.saturating_sub(read_bytes as u64);
         }
     }
     Ok(records)
@@ -629,5 +806,25 @@ mod tests {
         let mut raw = build_synthetic_mft_record(10, 1, 1, false, 0, 5, Some(("bad.bin", 1)), None, false);
         raw[510] ^= 0xFF;
         assert!(parse_mft_record(&raw, 10, false).is_none());
+    }
+
+    #[test]
+    fn parses_attribute_list_entries_and_sorts_vcn_data_runs() {
+        let mut al = Vec::new();
+        for (attr_type, name_len, ref_idx) in [(0x30u32, 0u8, 12u64), (0x80u32, 0u8, 88u64), (0x80u32, 4u8, 99u64), (0x80u32, 0u8, 42u64)] {
+            let start = al.len();
+            al.resize(start + 24, 0);
+            al[start..start + 4].copy_from_slice(&attr_type.to_le_bytes());
+            al[start + 4..start + 6].copy_from_slice(&24u16.to_le_bytes());
+            al[start + 6] = name_len;
+            al[start + 16..start + 24].copy_from_slice(&((1u64 << 48) | ref_idx).to_le_bytes());
+        }
+        assert_eq!(parse_attribute_list_data_ext_records(&al), vec![88, 42]);
+        let mut ext = build_synthetic_mft_record(42, 1, 1, false, 0, 5, None, Some((4096, false, None)), false);
+        assert!(apply_usa_fixup(&mut ext));
+        let mut chunks = extract_attr_data_vcn_runs(&ext);
+        chunks.push((100, vec![(500, 10)]));
+        chunks.sort_by_key(|(vcn, _)| *vcn);
+        assert_eq!(chunks.last().unwrap().0, 100);
     }
 }
