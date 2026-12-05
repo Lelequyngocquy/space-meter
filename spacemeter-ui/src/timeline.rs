@@ -8,7 +8,7 @@ use crate::theme::{
 };
 use iced::border::Radius;
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineJoin, Path, Stroke, Text};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text};
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use spacemeter_core::{
@@ -37,6 +37,8 @@ pub const HERO_CANVAS_HEIGHT: f32 = 290.0;
 /// Maximum pixel distance from a polyline segment to treat hover or click as hitting that line.
 pub const LINE_CLICK_HIT_RADIUS_PX: f32 = 12.0;
 const DRAG_CLICK_THRESHOLD_PX: f32 = 6.0;
+const FLAT_SEGMENT_ALPHA: f32 = 0.28;
+const FLAT_SEGMENT_HOVER_ALPHA: f32 = 0.55;
 
 /// Predefined quick-select intervals defining the Hero chart span and discrete X-axis grid density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,16 +425,25 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             let col = series_color(idx);
             let is_hovered = hovered_line.as_ref().is_some_and(|(_, _, h, _)| h.path == item.path);
             let count = item.point_sizes.len().min(n);
-            let line_path = Path::new(|b| {
-                for (k, &sz) in item.point_sizes.iter().take(count).enumerate() {
-                    let pt = Point::new(PAD_LEFT + index_to_x(k, n, plot_w), y_to_px(sz));
-                    if k == 0 { b.move_to(pt); } else { b.line_to(pt); }
-                }
-            });
-            frame.stroke(&line_path, Stroke::default().with_color(col).with_width(if is_hovered { 3.3 } else { 2.1 }).with_line_join(LineJoin::Round));
-            for k in 1..count {
+            let points: Vec<Point> = item
+                .point_sizes
+                .iter()
+                .take(count)
+                .enumerate()
+                .map(|(k, &sz)| Point::new(PAD_LEFT + index_to_x(k, n, plot_w), y_to_px(sz)))
+                .collect();
+            if let Some(flat_path) = build_filtered_line_path(&points, |k| is_flat_segment(item, k)) {
+                let flat_col = segment_stroke_color(col, true, is_hovered);
+                let flat_w = if is_hovered { 2.6 } else { 1.7 };
+                frame.stroke(&flat_path, Stroke::default().with_color(flat_col).with_width(flat_w).with_line_join(LineJoin::Round).with_line_cap(LineCap::Round));
+            }
+            if let Some(active_path) = build_filtered_line_path(&points, |k| !is_flat_segment(item, k)) {
+                let active_col = segment_stroke_color(col, false, is_hovered);
+                let active_w = if is_hovered { 3.3 } else { 2.3 };
+                frame.stroke(&active_path, Stroke::default().with_color(active_col).with_width(active_w).with_line_join(LineJoin::Round).with_line_cap(LineCap::Round));
+            }
+            for (k, &pt) in points.iter().enumerate().skip(1) {
                 if item.bucket_deltas.get(k - 1).copied().unwrap_or(0) != 0 {
-                    let pt = Point::new(PAD_LEFT + index_to_x(k, n, plot_w), y_to_px(item.point_sizes[k]));
                     frame.fill(&Path::circle(pt, if is_hovered { 3.8 } else { 3.0 }), col);
                     frame.stroke(&Path::circle(pt, if is_hovered { 3.8 } else { 3.0 }), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
                 }
@@ -763,6 +774,43 @@ pub fn view_estimated_banner<'a>(drive: String, is_confirming: bool, lang: AppLa
     .into()
 }
 
+/// Returns true when segment `(idx - 1 -> idx)` is flat (no size or delta change).
+pub fn is_flat_segment(item: &FolderSeriesDto, idx: usize) -> bool {
+    if idx == 0 || idx >= item.point_sizes.len() {
+        return false;
+    }
+    item.point_sizes[idx] == item.point_sizes[idx - 1] && item.bucket_deltas.get(idx - 1).copied().unwrap_or(0) == 0
+}
+
+/// Computes stroke color by dimming flat horizontal runs while preserving vivid sloped transitions.
+pub fn segment_stroke_color(base: Color, is_flat: bool, is_hovered: bool) -> Color {
+    if is_flat {
+        Color { a: if is_hovered { FLAT_SEGMENT_HOVER_ALPHA } else { FLAT_SEGMENT_ALPHA }, ..base }
+    } else {
+        base
+    }
+}
+
+fn build_filtered_line_path<F: Fn(usize) -> bool>(points: &[Point], include_seg: F) -> Option<Path> {
+    let mut has_any = false;
+    let path = Path::new(|b| {
+        let mut active_run = false;
+        for seg_idx in 1..points.len() {
+            if include_seg(seg_idx) {
+                if !active_run {
+                    b.move_to(points[seg_idx - 1]);
+                    active_run = true;
+                }
+                b.line_to(points[seg_idx]);
+                has_any = true;
+            } else {
+                active_run = false;
+            }
+        }
+    });
+    has_any.then_some(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -847,5 +895,14 @@ mod tests {
         assert!(is_drillable_series(hit, r"C:\"));
         assert!(!is_drillable_series(hit, r"C:\Docker"));
         assert!(hit_test_series_line(&series, &HashSet::new(), 4, Size::new(500.0, HERO_CANVAS_HEIGHT), Point::new(docker_mid_x, PAD_TOP + 2.0), YScaleMode::Linear).is_none());
+        assert!(is_flat_segment(&series[0], 1));
+        assert!(!is_flat_segment(&series[0], 2));
+        assert!(is_flat_segment(&series[0], 3));
+        let base_col = series_color(0);
+        let flat_col = segment_stroke_color(base_col, true, false);
+        let flat_hover = segment_stroke_color(base_col, true, true);
+        let sloped_col = segment_stroke_color(base_col, false, false);
+        assert!(flat_col.a < flat_hover.a && flat_hover.a < sloped_col.a);
+        assert!((sloped_col.a - 1.0).abs() < 1e-5);
     }
 }
