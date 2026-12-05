@@ -20,8 +20,9 @@ use std::fmt;
 
 const PAD_LEFT: f32 = 68.0;
 const PAD_RIGHT: f32 = 18.0;
-const PAD_TOP: f32 = 28.0;
-const PAD_BOTTOM: f32 = 26.0;
+const PAD_TOP: f32 = 36.0;
+const PAD_BOTTOM: f32 = 46.0;
+const SEL_OUTSET_Y: f32 = 12.0;
 const KIB_F64: f64 = 1024.0;
 const MIB_F64: f64 = 1_048_576.0;
 const GIB_F64: f64 = 1_073_741_824.0;
@@ -379,9 +380,10 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), SURFACE);
         let n = self.point_timestamps.len().max(2);
-        let plot_w = (bounds.width - PAD_LEFT - PAD_RIGHT).max(40.0);
-        let plot_h = (bounds.height - PAD_TOP - PAD_BOTTOM).max(40.0);
-        let plot_bottom = PAD_TOP + plot_h;
+        let (plot_w, plot_h, plot_bottom) = plot_bounds(bounds.size());
+        let sel_top = PAD_TOP - SEL_OUTSET_Y;
+        let sel_bottom = plot_bottom + SEL_OUTSET_Y;
+        let sel_h = plot_h + SEL_OUTSET_Y * 2.0;
         let ceiling_bytes = compute_positive_y_ceiling(&self.series, &self.hidden_series);
         let y_to_px = |bytes: u64| -> f32 {
             let norm = y_value_to_norm(bytes, ceiling_bytes, self.scale_mode);
@@ -409,7 +411,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 let tick_str = if span_secs > 90_000 { format_short_datetime(ts) } else { format_clock_hm(ts) };
                 let approx_half = tick_str.len() as f32 * 3.1;
                 let tx = (gx - approx_half).clamp(PAD_LEFT, (PAD_LEFT + plot_w - approx_half * 2.0).max(PAD_LEFT));
-                frame.fill_text(Text { content: tick_str, position: Point::new(tx, plot_bottom + 7.0), color: INK_MUTED, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
+                frame.fill_text(Text { content: tick_str, position: Point::new(tx, plot_bottom + 27.0), color: INK_MUTED, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
             }
         }
         let hovered_line = cursor
@@ -460,18 +462,18 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         let t1 = self.point_timestamps.get(active_sel.x1).copied().unwrap_or(0);
         let t2 = self.point_timestamps.get(active_sel.x2).copied().unwrap_or(t1);
         if active_sel.is_single_point() {
-            frame.stroke(&Path::line(Point::new(sel_x0, PAD_TOP + 2.0), Point::new(sel_x0, plot_bottom - 2.0)), Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
+            frame.stroke(&Path::line(Point::new(sel_x0, sel_top), Point::new(sel_x0, sel_bottom)), Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
             let handle_y = PAD_TOP + plot_h * 0.5 - 14.0;
             let pill = Path::rounded_rectangle(Point::new(sel_x0 - 4.0, handle_y), Size::new(8.0, 28.0), Radius::from(4.0));
             frame.fill(&pill, SELECTION_BLUE);
             let badge = format!("x1 = x2 @ {} | Δ = 0 GB", format_short_datetime(t1));
             let bw = (badge.chars().count() as f32 * 6.5 + 16.0).min(plot_w - 8.0);
             let bx = (sel_x0 - bw * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - bw - 4.0).max(PAD_LEFT + 4.0));
-            frame.fill(&Path::rounded_rectangle(Point::new(bx, PAD_TOP - 11.0), Size::new(bw, 20.0), Radius::from(5.0)), SELECTION_BLUE);
-            frame.fill_text(Text { content: badge, position: Point::new(bx + 8.0, PAD_TOP - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
+            frame.fill(&Path::rounded_rectangle(Point::new(bx, sel_top - 10.0), Size::new(bw, 18.0), Radius::from(5.0)), SELECTION_BLUE);
+            frame.fill_text(Text { content: badge, position: Point::new(bx + 8.0, sel_top - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
         } else {
             let sel_w = (sel_x1 - sel_x0).max(8.0);
-            let frame_rect = Path::rounded_rectangle(Point::new(sel_x0, PAD_TOP + 2.0), Size::new(sel_w, plot_h - 4.0), Radius::from(7.0));
+            let frame_rect = Path::rounded_rectangle(Point::new(sel_x0, sel_top), Size::new(sel_w, sel_h), Radius::from(7.0));
             frame.stroke(&frame_rect, Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
             for hx in [sel_x0, sel_x1] {
                 let handle_y = PAD_TOP + plot_h * 0.5 - 14.0;
@@ -485,13 +487,13 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             let top_badge_text = format!("{}: {} | {}: {}", s.chart_selected_period, sel_dur, s.chart_net_delta, format_signed_bytes(sel_net));
             let top_w = (top_badge_text.chars().count() as f32 * 6.5 + 18.0).min(plot_w - 8.0);
             let top_x = (sel_x0 + (sel_w - top_w) * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - top_w - 4.0).max(PAD_LEFT + 4.0));
-            frame.fill(&Path::rounded_rectangle(Point::new(top_x, PAD_TOP - 11.0), Size::new(top_w, 20.0), Radius::from(5.0)), SELECTION_BLUE);
-            frame.fill_text(Text { content: top_badge_text, position: Point::new(top_x + 9.0, PAD_TOP - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
+            frame.fill(&Path::rounded_rectangle(Point::new(top_x, sel_top - 10.0), Size::new(top_w, 18.0), Radius::from(5.0)), SELECTION_BLUE);
+            frame.fill_text(Text { content: top_badge_text, position: Point::new(top_x + 9.0, sel_top - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
             let bot_text = format!("[T1 === {} === T2 === {}]", format_short_datetime(t1), format_short_datetime(t2));
             let bot_w = (bot_text.chars().count() as f32 * 6.3 + 16.0).min(plot_w - 8.0);
             let bot_x = (sel_x0 + (sel_w - bot_w) * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - bot_w - 4.0).max(PAD_LEFT + 4.0));
-            frame.fill(&Path::rounded_rectangle(Point::new(bot_x, plot_bottom - 12.0), Size::new(bot_w, 20.0), Radius::from(5.0)), SELECTION_BLUE);
-            frame.fill_text(Text { content: bot_text, position: Point::new(bot_x + 8.0, plot_bottom - 8.0), color: CANVAS_BG, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
+            frame.fill(&Path::rounded_rectangle(Point::new(bot_x, sel_bottom - 7.0), Size::new(bot_w, 18.0), Radius::from(5.0)), SELECTION_BLUE);
+            frame.fill_text(Text { content: bot_text, position: Point::new(bot_x + 8.0, sel_bottom - 4.0), color: CANVAS_BG, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
         }
         if let Some((pos, best_col, best_series, sz)) = hovered_line {
             let hover_idx = x_to_nearest_index(pos.x - PAD_LEFT, n, plot_w);
@@ -581,6 +583,12 @@ pub fn build_chart_series(level_report: Option<&FolderLevelReport>) -> Vec<Folde
     items
 }
 
+fn plot_bounds(bounds_size: Size) -> (f32, f32, f32) {
+    let plot_w = (bounds_size.width - PAD_LEFT - PAD_RIGHT).max(40.0);
+    let plot_h = (bounds_size.height - PAD_TOP - PAD_BOTTOM).max(40.0);
+    (plot_w, plot_h, PAD_TOP + plot_h)
+}
+
 /// Hit-tests drawn series polylines within `LINE_CLICK_HIT_RADIUS_PX`; returns `(color, series, nearest_point_bytes)`.
 pub fn hit_test_series_line<'a>(
     series: &'a [FolderSeriesDto],
@@ -590,10 +598,8 @@ pub fn hit_test_series_line<'a>(
     cursor_pos: Point,
     scale_mode: YScaleMode,
 ) -> Option<(Color, &'a FolderSeriesDto, u64)> {
-    let plot_w = (bounds_size.width - PAD_LEFT - PAD_RIGHT).max(40.0);
-    let plot_h = (bounds_size.height - PAD_TOP - PAD_BOTTOM).max(40.0);
-    let plot_bottom = PAD_TOP + plot_h;
-    if cursor_pos.x < PAD_LEFT || cursor_pos.x > PAD_LEFT + plot_w || cursor_pos.y < PAD_TOP || cursor_pos.y > plot_bottom {
+    let (plot_w, plot_h, plot_bottom) = plot_bounds(bounds_size);
+    if cursor_pos.x < PAD_LEFT || cursor_pos.x > PAD_LEFT + plot_w || cursor_pos.y < PAD_TOP - 4.0 || cursor_pos.y > plot_bottom + 4.0 {
         return None;
     }
     let n = point_len.max(2);
@@ -936,8 +942,9 @@ mod tests {
         let crumbs = build_breadcrumb_segments("c:", r"C:\Users\dev");
         assert_eq!(crumbs, vec![(r"C:\".to_string(), r"C:\".to_string()), ("Users".to_string(), r"C:\Users".to_string()), ("dev".to_string(), r"C:\Users\dev".to_string())]);
         let ceiling = compute_positive_y_ceiling(&series, &HashSet::new());
-        let plot_w = 500.0 - PAD_LEFT - PAD_RIGHT;
-        let plot_h = HERO_CANVAS_HEIGHT - PAD_TOP - PAD_BOTTOM;
+        let (plot_w, plot_h, plot_bottom) = plot_bounds(Size::new(500.0, HERO_CANVAS_HEIGHT));
+        const { assert!(PAD_TOP - SEL_OUTSET_Y > 10.0); }
+        assert!(plot_bottom + SEL_OUTSET_Y + 12.0 <= HERO_CANVAS_HEIGHT);
         let docker_mid_x = PAD_LEFT + index_to_x(1, 4, plot_w);
         let docker_y = PAD_TOP + plot_h * (1.0 - y_value_to_norm(32 * gib, ceiling, YScaleMode::Linear));
         let (_, hit, _) = hit_test_series_line(&series, &HashSet::new(), 4, Size::new(500.0, HERO_CANVAS_HEIGHT), Point::new(docker_mid_x, docker_y), YScaleMode::Linear).unwrap();
