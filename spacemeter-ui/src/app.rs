@@ -18,8 +18,8 @@ use crate::theme::{
     INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
 use crate::timeline::{
-    build_chart_series, toggle_isolate_series, toggle_series_visibility, view_timeline_panel, IndexSelection,
-    TimelinePanelProps, TimelinePreset, YScaleMode,
+    build_chart_series, hide_all_series, toggle_isolate_series, toggle_series_visibility, view_timeline_panel,
+    IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode,
 };
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
@@ -98,6 +98,7 @@ pub enum Message {
     ToggleSeriesVisibility(String),
     IsolateSeriesVisibility(String),
     ShowAllSeries,
+    HideAllSeries,
     SearchQueryChanged(String),
     SelectInspectFolder { drive: String, path: String },
     CloseInspectDrawer,
@@ -759,6 +760,11 @@ impl SpaceMeterApp {
             }
             Message::ShowAllSeries => {
                 self.hidden_series.clear();
+                Task::none()
+            }
+            Message::HideAllSeries => {
+                let all_paths: Vec<String> = build_chart_series(self.folder_level.as_ref()).into_iter().map(|s| s.path).collect();
+                hide_all_series(&mut self.hidden_series, &all_paths);
                 Task::none()
             }
             Message::SearchQueryChanged(q) => {

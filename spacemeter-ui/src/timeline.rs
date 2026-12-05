@@ -677,14 +677,14 @@ pub fn is_series_isolated(hidden_series: &HashSet<String>, all_paths: &[String],
     all_paths.iter().all(|p| p == target_path || hidden_series.contains(p))
 }
 
-/// Toggles visibility of a single chart series on legend right-click.
+/// Toggles visibility of a single chart series on legend left-click.
 pub fn toggle_series_visibility(hidden_series: &mut HashSet<String>, target_path: &str) {
     if !hidden_series.remove(target_path) {
         hidden_series.insert(target_path.to_string());
     }
 }
 
-/// Isolates `target_path` (hiding all other lines) on left-click, or restores all lines when already isolated.
+/// Isolates `target_path` (hiding all other lines) on right-click, or restores all lines when already isolated.
 pub fn toggle_isolate_series(hidden_series: &mut HashSet<String>, all_paths: &[String], target_path: &str) {
     if all_paths.len() <= 1 || is_series_isolated(hidden_series, all_paths, target_path) {
         hidden_series.clear();
@@ -696,6 +696,11 @@ pub fn toggle_isolate_series(hidden_series: &mut HashSet<String>, all_paths: &[S
             hidden_series.insert(p.clone());
         }
     }
+}
+
+/// Hides every chart series listed in `all_paths` so the user can selectively re-enable specific lines.
+pub fn hide_all_series(hidden_series: &mut HashSet<String>, all_paths: &[String]) {
+    hidden_series.extend(all_paths.iter().cloned());
 }
 
 /// Props passed into `view_timeline_panel` for the Hero Multi-Line Storage Chart card.
@@ -717,9 +722,15 @@ pub struct TimelinePanelProps<'a> {
 /// Renders the Hero Multi-Line Storage Chart with Breadcrumb/Back navigation, `Linear/Log`, and line toggles.
 pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
+    let series_vec = build_chart_series(props.level_report);
+    let all_paths: Vec<String> = series_vec.iter().map(|it| it.path.clone()).collect();
+    let any_visible = all_paths.iter().any(|p| !props.hidden_series.contains(p));
     let mut header = row![text(s.chart_timeline_title).size(13).color(INK_PRIMARY), space::horizontal()].spacing(6).align_y(Alignment::Center);
     if props.has_resync_gap {
         header = header.push(container(text(s.label_resync_gap).size(11).color(ESTIMATE_AMBER)).padding([2, 8]).style(badge_style(ESTIMATE_AMBER)));
+    }
+    if any_visible {
+        header = header.push(button(text(s.chart_hide_all_lines).size(10)).padding([2, 7]).style(nav_button(false)).on_press(Message::HideAllSeries));
     }
     if !props.hidden_series.is_empty() {
         header = header.push(button(text(s.chart_show_all_lines).size(10)).padding([2, 7]).style(nav_button(false)).on_press(Message::ShowAllSeries));
@@ -756,8 +767,6 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         .map(|r| r.point_timestamps.clone())
         .filter(|v| v.len() >= 2)
         .unwrap_or_else(|| build_grid_timestamps(props.fallback_range, props.fallback_segments));
-    let series_vec = build_chart_series(props.level_report);
-    let all_paths: Vec<String> = series_vec.iter().map(|it| it.path.clone()).collect();
     let mut legend_row = row![].spacing(6).align_y(Alignment::Center);
     for (idx, item) in series_vec.iter().enumerate() {
         let visible = !props.hidden_series.contains(&item.path);
@@ -774,8 +783,8 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         let chip_btn = button(text(label).size(10.5).font(Font::MONOSPACE))
             .padding([2, 7])
             .style(legend_chip_button(col, visible, isolated))
-            .on_press(Message::IsolateSeriesVisibility(item.path.clone()));
-        let interactive_chip = mouse_area(chip_btn).on_right_press(Message::ToggleSeriesVisibility(item.path.clone()));
+            .on_press(Message::ToggleSeriesVisibility(item.path.clone()));
+        let interactive_chip = mouse_area(chip_btn).on_right_press(Message::IsolateSeriesVisibility(item.path.clone()));
         let tip_msg = if isolated { s.chart_legend_hint_isolated } else { s.chart_legend_hint };
         let chip_with_tip = tooltip(interactive_chip, text(tip_msg).size(11).color(INK_PRIMARY), tooltip::Position::Top)
             .padding(6.0)
@@ -1022,5 +1031,10 @@ mod tests {
         assert!(hidden.contains(&single_path[0]));
         toggle_isolate_series(&mut hidden, &single_path, &single_path[0]);
         assert!(hidden.is_empty());
+        hide_all_series(&mut hidden, &paths);
+        assert_eq!(hidden.len(), 3);
+        toggle_series_visibility(&mut hidden, &paths[0]);
+        toggle_series_visibility(&mut hidden, &paths[2]);
+        assert_eq!(hidden, HashSet::from([r"C:\Cargo".to_string()]));
     }
 }
