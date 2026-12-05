@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tempfile::tempdir;
 use windows::Win32::Foundation::HANDLE;
@@ -23,6 +24,7 @@ struct MockState {
 
 struct MockBackend {
     state: Mutex<MockState>,
+    batch_calls: AtomicUsize,
 }
 
 impl MockBackend {
@@ -41,6 +43,7 @@ impl MockBackend {
                 usn_records: Vec::new(),
                 live_sizes,
             }),
+            batch_calls: AtomicUsize::new(0),
         }
     }
 }
@@ -66,6 +69,12 @@ impl VolumeBackend for MockBackend {
 
     fn query_allocated_size(&self, _drive_letter: &str, frn: Frn) -> Result<Option<(u64, u16)>> {
         Ok(self.state.lock().unwrap().live_sizes.get(&frn).copied())
+    }
+
+    fn query_allocated_sizes_batch(&self, _drive_letter: &str, frns: &[Frn]) -> Result<Vec<Option<(u64, u16)>>> {
+        self.batch_calls.fetch_add(1, Ordering::Relaxed);
+        let st = self.state.lock().unwrap();
+        Ok(frns.iter().map(|frn| st.live_sizes.get(frn).copied()).collect())
     }
 }
 
@@ -221,4 +230,5 @@ fn same_batch_new_subdirs_resolve_full_paths_and_confirm_updates_volume_allocate
     assert_eq!(fast_est, 0);
     assert_eq!(exact_est, 0);
     assert_eq!(fast_alloc, exact_alloc);
+    assert!(backend.batch_calls.load(Ordering::Relaxed) >= 2);
 }

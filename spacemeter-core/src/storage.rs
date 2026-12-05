@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 const LEVEL_SERIES_LIMIT: usize = 100;
 
 const SCHEMA_V1_SQL: &str = r#"
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS frn_index (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_frn_estimated ON frn_index(volume_id, frn) WHERE is_estimated = 1;
+CREATE INDEX IF NOT EXISTS idx_frn_parent ON frn_index(volume_id, parent_frn);
 
 CREATE TABLE IF NOT EXISTS volume_snapshots (
     id                  INTEGER PRIMARY KEY,
@@ -122,6 +123,11 @@ pub enum LevelEntryKind {
     Directory,
     DirectFile,
     OtherDirectFiles,
+}
+
+/// Returns true when a level entry was removed completely and currently occupies zero bytes on disk.
+pub const fn is_deleted_level_entry(current_size_bytes: u64, net_delta_bytes: i64, entry_kind: LevelEntryKind) -> bool {
+    current_size_bytes == 0 && net_delta_bytes < 0 && !matches!(entry_kind, LevelEntryKind::OtherDirectFiles)
 }
 
 /// Aggregated folder or direct-file delta summed across a queried [T1 -> T2] interval.
@@ -358,8 +364,7 @@ impl Storage {
             }
             if current_version < 4 {
                 tx.execute_batch(
-                    "DROP INDEX IF EXISTS idx_frn_parent; \
-                     UPDATE frn_index SET name = '' \
+                    "UPDATE frn_index SET name = '' \
                      WHERE is_dir = 0 AND name != '' \
                        AND lower(name) NOT LIKE '%.vhdx' \
                        AND lower(name) NOT LIKE '%.vmdk' \
@@ -372,6 +377,9 @@ impl Storage {
             }
             if current_version < 6 && current_version > 0 {
                 tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_file_events_parent ON file_events(volume_id, parent_frn, bucket_ts);")?;
+            }
+            if current_version < 7 && current_version > 0 {
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_frn_parent ON frn_index(volume_id, parent_frn);")?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -897,17 +905,15 @@ impl Storage {
         }
         let root_frn = self.find_root_frn(volume_id)?;
         let norm_drive = normalize_drive_letter(&drive_letter);
-        let parent_frn_opt = match root_frn {
-            Some(rf) => self.find_dir_frn_by_path_with_root(volume_id, rf, &norm_drive, &canonical_parent)?,
-            None => None,
-        };
+        let parent_frns = self.resolve_level_parent_frns(volume_id, root_frn, &norm_drive, &canonical_parent, &in_scope_dirs)?;
+        let parent_frn_opt = parent_frns.first().copied();
         if let Some(pf) = parent_frn_opt {
             in_scope_dirs.entry(pf.0).or_insert_with(|| canonical_parent.clone());
         }
         let mut post_by_child: HashMap<String, i128> = HashMap::new();
         let mut post_direct = 0i128;
-        let direct_file_acc = if let Some(pf) = parent_frn_opt {
-            self.collect_direct_file_series(volume_id, pf, &canonical_parent, range, &point_timestamps, segments, &mut grouped_children, &mut post_by_child, &mut has_estimated)?
+        let direct_file_acc = if !parent_frns.is_empty() {
+            self.collect_direct_file_series(volume_id, &parent_frns, &canonical_parent, range, &point_timestamps, segments, &mut grouped_children, &mut post_by_child, &mut has_estimated)?
         } else {
             DirectFileSeriesStats::empty(segments)
         };
@@ -1174,10 +1180,8 @@ impl Storage {
         }
         let root_frn = self.find_root_frn(volume_id)?;
         let norm_drive = normalize_drive_letter(&drive_letter);
-        let parent_frn_opt = match root_frn {
-            Some(rf) => self.find_dir_frn_by_path_with_root(volume_id, rf, &norm_drive, &canonical_parent)?,
-            None => None,
-        };
+        let parent_frns = self.resolve_level_parent_frns(volume_id, root_frn, &norm_drive, &canonical_parent, &in_scope_dirs)?;
+        let parent_frn_opt = parent_frns.first().copied();
         if let Some(pf) = parent_frn_opt {
             in_scope_dirs.entry(pf.0).or_insert_with(|| canonical_parent.clone());
         }
@@ -1209,7 +1213,7 @@ impl Storage {
                 if ev.bucket_ts >= query.range.start_ts {
                     let seg = segment_index_for_ts(&point_timestamps, ev.bucket_ts);
                     patch.segment_event_counts[seg] = patch.segment_event_counts[seg].saturating_add(1);
-                    if parent_frn_opt == Some(ev.parent_frn) && !ev.file_name.is_empty() {
+                    if parent_frns.contains(&ev.parent_frn) && !ev.file_name.is_empty() {
                         let file_path = join_level_child_path(&canonical_parent, &ev.file_name);
                         let (d_val, m_val) = if ev.event_kind == FileEventKind::Move { (0, ev.delta_bytes) } else { (ev.delta_bytes, 0) };
                         let rc = builtin_matcher().match_path(&file_path).map(|r| r.id.clone());
@@ -1236,7 +1240,7 @@ impl Storage {
             let direct_bytes = match parent_frn_opt {
                 Some(pf) => {
                     let total = self.direct_file_allocated_clusters(volume_id, pf)?;
-                    let notable = self.notable_direct_file_clusters(volume_id, pf, query.range)?;
+                    let notable = self.notable_direct_file_clusters(volume_id, &parent_frns, query.range)?;
                     total.saturating_sub(notable).saturating_mul(cluster_bytes)
                 }
                 None => 0,
@@ -1335,11 +1339,48 @@ impl Storage {
         Ok(direct_file_now_sum)
     }
 
+    fn resolve_level_parent_frns(
+        &self,
+        volume_id: VolumeId,
+        root_frn: Option<Frn>,
+        norm_drive: &str,
+        canonical_parent: &str,
+        in_scope_dirs: &HashMap<u64, String>,
+    ) -> Result<Vec<Frn>> {
+        let mut out = Vec::new();
+        if let Some(rf) = root_frn {
+            if let Some(live) = self.find_dir_frn_by_path_with_root(volume_id, rf, norm_drive, canonical_parent)? {
+                out.push(live);
+            }
+        }
+        for (&frn_raw, path_hint) in in_scope_dirs {
+            if path_hint.eq_ignore_ascii_case(canonical_parent) {
+                let f = Frn(frn_raw);
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        if out.is_empty() {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT DISTINCT dir_frn FROM folder_deltas WHERE volume_id = ?1 AND path_hint = ?2 COLLATE NOCASE LIMIT 16",
+            )?;
+            let rows = stmt.query_map(params![volume_id, canonical_parent], |r| Ok(Frn(r.get::<_, i64>(0)? as u64)))?;
+            for row in rows {
+                let f = row?;
+                if !out.contains(&f) {
+                    out.push(f);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_direct_file_series(
         &self,
         volume_id: VolumeId,
-        parent_frn: Frn,
+        parent_frns: &[Frn],
         canonical_parent: &str,
         range: QueryRange,
         point_timestamps: &[i64],
@@ -1350,25 +1391,34 @@ impl Storage {
     ) -> Result<DirectFileSeriesStats> {
         let mut stats = DirectFileSeriesStats::empty(segments);
         let mut stmt = self.conn.prepare_cached(
-            "SELECT bucket_ts, frn, file_name, delta_bytes, event_kind, is_estimated \
+            "SELECT bucket_ts, id, frn, file_name, delta_bytes, event_kind, is_estimated \
              FROM file_events WHERE volume_id = ?1 AND parent_frn = ?2 AND bucket_ts >= ?3 ORDER BY bucket_ts ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![volume_id, parent_frn.0 as i64, range.start_ts], |row| {
-            let kind_str: String = row.get(4)?;
-            Ok((
-                row.get::<_, i64>(0)?,
-                Frn(row.get::<_, i64>(1)? as u64),
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)?,
-                FileEventKind::from_db_str(&kind_str).unwrap_or(FileEventKind::Grow),
-                EstimateStatus::from_flag(row.get(5)?),
-            ))
-        })?;
+        let mut collected = Vec::new();
+        for &pf in parent_frns {
+            let rows = stmt.query_map(params![volume_id, pf.0 as i64, range.start_ts], |row| {
+                let kind_str: String = row.get(5)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    Frn(row.get::<_, i64>(2)? as u64),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    FileEventKind::from_db_str(&kind_str).unwrap_or(FileEventKind::Grow),
+                    EstimateStatus::from_flag(row.get(6)?),
+                ))
+            })?;
+            for row in rows {
+                collected.push(row?);
+            }
+        }
+        if parent_frns.len() > 1 {
+            collected.sort_by_key(|r| (r.0, r.1));
+        }
         let mut in_window_keys: HashSet<String> = HashSet::new();
         let mut latest_frns: HashMap<String, Frn> = HashMap::new();
         let mut post_raw: HashMap<String, i128> = HashMap::new();
-        for row in rows {
-            let (ts, frn, file_name, delta_bytes, kind, est) = row?;
+        for (ts, _id, frn, file_name, delta_bytes, kind, est) in collected {
             if file_name.is_empty() {
                 continue;
             }
@@ -1407,15 +1457,25 @@ impl Storage {
         Ok(stats)
     }
 
-    fn notable_direct_file_clusters(&self, volume_id: VolumeId, parent_frn: Frn, range: QueryRange) -> Result<u64> {
+    fn notable_direct_file_clusters(&self, volume_id: VolumeId, parent_frns: &[Frn], range: QueryRange) -> Result<u64> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT frn, file_name FROM file_events \
+            "SELECT bucket_ts, id, frn, file_name FROM file_events \
              WHERE volume_id = ?1 AND parent_frn = ?2 AND bucket_ts >= ?3 AND bucket_ts <= ?4 ORDER BY bucket_ts ASC, id ASC",
         )?;
-        let rows = stmt.query_map(params![volume_id, parent_frn.0 as i64, range.start_ts, range.end_ts], |r| Ok((Frn(r.get::<_, i64>(0)? as u64), r.get::<_, String>(1)?)))?;
+        let mut collected = Vec::new();
+        for &pf in parent_frns {
+            let rows = stmt.query_map(params![volume_id, pf.0 as i64, range.start_ts, range.end_ts], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, Frn(r.get::<_, i64>(2)? as u64), r.get::<_, String>(3)?))
+            })?;
+            for row in rows {
+                collected.push(row?);
+            }
+        }
+        if parent_frns.len() > 1 {
+            collected.sort_by_key(|r| (r.0, r.1));
+        }
         let mut latest_frns: HashMap<String, Frn> = HashMap::new();
-        for row in rows {
-            let (frn, name) = row?;
+        for (_ts, _id, frn, name) in collected {
             if !name.is_empty() {
                 latest_frns.insert(name.to_ascii_lowercase(), frn);
             }
@@ -2827,9 +2887,14 @@ mod tests {
             conn.execute("INSERT INTO folder_deltas (volume_id, bucket_ts, tier, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id) VALUES (1, 1300, 0, ?1, 'C:\\Users\\Docker\\wsl', ?2, 0, 0, 'wsl_docker_disk')", params![dead_wsl_frn as i64, -(20 * mib as i64)]).unwrap();
             conn.execute("INSERT INTO folder_deltas (volume_id, bucket_ts, tier, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id) VALUES (1, 1600, 0, ?1, 'C:\\', ?2, 0, 0, NULL)", params![dead_wsl_frn as i64, 30 * mib as i64]).unwrap();
             conn.execute("INSERT INTO folder_deltas (volume_id, bucket_ts, tier, dir_frn, path_hint, delta_bytes, moved_bytes, is_estimated, root_cause_id) VALUES (1, 1500, 0, ?1, 'C:\\', ?2, 0, 0, NULL)", params![dead_anon_frn as i64, 40 * mib as i64]).unwrap();
+            conn.execute("DROP INDEX IF EXISTS idx_frn_parent", []).unwrap();
             conn.pragma_update(None, "user_version", 4).unwrap();
         }
         let storage = Storage::open(&db_path).unwrap();
+        let idx_count: i64 = storage.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_frn_parent'", [], |r| r.get(0)).unwrap();
+        assert_eq!(idx_count, 1);
+        let ver: i32 = storage.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
         assert_eq!(storage.find_root_frn(1).unwrap(), Some(Frn(ntfs_root)));
         let (files, dirs, alloc_bytes, _) = storage.fast_volume_stats(1).unwrap();
         assert_eq!((files, dirs, alloc_bytes), (1, 3, 150 * mib));

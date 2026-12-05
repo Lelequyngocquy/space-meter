@@ -9,7 +9,7 @@ use crate::theme::{
 use iced::border::Radius;
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow};
-use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, LevelEntryKind, RootCauseMatcher};
+use spacemeter_core::{is_deleted_level_entry, AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, LevelEntryKind, RootCauseMatcher};
 
 /// Ordering mode for siblings in Delta Level Breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +27,7 @@ pub struct ChangedLevelRow {
     pub moved_bytes: i64,
     pub total_size_bytes: u64,
     pub is_estimated: bool,
+    pub is_deleted: bool,
     pub entry_kind: LevelEntryKind,
     pub root_cause_tag: Option<String>,
 }
@@ -63,6 +64,7 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
             continue;
         }
         let is_estimated = folder.estimate_status == EstimateStatus::Estimated;
+        let is_deleted = is_deleted_level_entry(folder.current_size_bytes, folder.delta_bytes, entry_kind);
         let root_cause_tag = resolve_tag(folder, entry_kind, cfg.matcher, cfg.lang);
         rows.push(ChangedLevelRow {
             path: folder.path_hint.clone(),
@@ -71,6 +73,7 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
             moved_bytes: folder.moved_bytes,
             total_size_bytes: folder.current_size_bytes,
             is_estimated,
+            is_deleted,
             entry_kind,
             root_cause_tag,
         });
@@ -197,13 +200,14 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             let delta_frac = (r.delta_bytes.unsigned_abs() as f32 / max_delta).clamp(0.08, 1.0);
             let total_frac = (r.total_size_bytes as f32 / max_total).clamp(0.08, 1.0);
             let is_file = r.entry_kind != LevelEntryKind::Directory;
-            let item_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0)))
-                .style(if is_file { file_chip_style } else { folder_chip_style });
-            let path_cell = row![item_glyph, text(r.display_name).size(12).color(INK_PRIMARY)]
+            let chip_style = if r.is_deleted { deleted_chip_style } else if is_file { file_chip_style } else { folder_chip_style };
+            let item_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0))).style(chip_style);
+            let name_col = if r.is_deleted { INK_MUTED } else { INK_PRIMARY };
+            let path_cell = row![item_glyph, text(r.display_name).size(12).color(name_col)]
                 .spacing(6)
                 .align_y(Alignment::Center)
                 .width(Length::FillPortion(5));
-            let d_col = delta_color(r.delta_bytes);
+            let d_col = if r.is_deleted { INK_MUTED } else { delta_color(r.delta_bytes) };
             let delta_cell = row![
                 text(format_signed_bytes(r.delta_bytes)).size(12).font(Font::MONOSPACE).color(d_col).width(Length::Fixed(78.0)),
                 mini_pill_bar(delta_frac, d_col, 52.0),
@@ -211,14 +215,21 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             .spacing(6)
             .align_y(Alignment::Center)
             .width(Length::Fixed(148.0));
-            let total_label = if r.total_size_bytes > 0 { format_bytes(r.total_size_bytes) } else { "-".to_string() };
-            let size_cell = row![
-                text(total_label).size(12).font(Font::MONOSPACE).color(INK_PRIMARY).width(Length::Fixed(64.0)),
-                mini_pill_bar(total_frac, Color::from_rgb(0.498, 0.545, 0.600), 34.0),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .width(Length::Fixed(112.0));
+            let size_cell = if r.is_deleted {
+                row![text(s.label_deleted_status).size(12).color(INK_MUTED).width(Length::Fill)]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fixed(112.0))
+            } else {
+                let total_label = if r.total_size_bytes > 0 { format_bytes(r.total_size_bytes) } else { "-".to_string() };
+                row![
+                    text(total_label).size(12).font(Font::MONOSPACE).color(INK_PRIMARY).width(Length::Fixed(64.0)),
+                    mini_pill_bar(total_frac, Color::from_rgb(0.498, 0.545, 0.600), 34.0),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .width(Length::Fixed(112.0))
+            };
             let tag_cell: Element<'a, Message> = if r.is_estimated {
                 container(text(s.label_est_badge).size(10).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 7]).style(badge_style(ESTIMATE_AMBER)).into()
             } else if r.moved_bytes != 0 && r.delta_bytes == 0 {
@@ -301,6 +312,16 @@ fn file_chip_style(_theme: &iced::Theme) -> container::Style {
     }
 }
 
+fn deleted_chip_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        text_color: None,
+        background: Some(Background::Color(INK_MUTED)),
+        border: Border { color: BORDER, width: 0.5, radius: Radius::from(2.0) },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +355,7 @@ mod tests {
         assert!(rows[0].root_cause_tag.as_deref().unwrap().contains("WSL2"));
         let file_row = rows.iter().find(|r| r.entry_kind == LevelEntryKind::DirectFile).unwrap();
         assert_eq!(file_row.display_name, "old_dump.bin");
+        assert!(file_row.is_deleted);
         assert_eq!(file_row.root_cause_tag.as_deref(), Some("User Deleted"));
         let other_direct = rows.iter().find(|r| r.entry_kind == LevelEntryKind::OtherDirectFiles).unwrap();
         assert_eq!(other_direct.total_size_bytes, 96_000_000);

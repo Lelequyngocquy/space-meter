@@ -1,8 +1,9 @@
 use crate::idle::IdleDetector;
 use spacemeter_core::{
-    apply_retention, default_data_dir, evaluate_alerts, normalize_drive_letter, AlertEvent, AppConfig, ConfirmSummary,
-    Frn, PathExcluder, Result, RootCauseMatcher, SemVer, Storage, SyncConfig, SyncEngine, SyncKind, SyncSummary,
-    SystemCurlTransport, UpdateManager, UpdateOutcome, VolumeBackend, DEFAULT_MANIFEST_URL,
+    apply_retention, default_data_dir, evaluate_alerts, normalize_drive_letter, AlertEvent, AppConfig,
+    BackgroundPriorityGuard, ConfirmSummary, Frn, PathExcluder, Result, RootCauseMatcher, SemVer, Storage,
+    SyncConfig, SyncEngine, SyncKind, SyncSummary, SystemCurlTransport, UpdateManager, UpdateOutcome, VolumeBackend,
+    DEFAULT_MANIFEST_URL,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -174,6 +175,7 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
                 if let Some(vol) = self.storage.get_volume_by_drive(&drive)? {
                     let est_count = self.storage.count_estimated_frns(vol.volume_id)?;
                     if est_count > 0 {
+                        let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
                         let confirmed = {
                             let mut engine = SyncEngine::new(&self.backend, &mut self.storage, self.excluder.clone(), SyncConfig::default())
                                 .with_root_cause_matcher(self.root_cause.clone());
@@ -185,6 +187,7 @@ impl<B: VolumeBackend, I: IdleDetector> MultiVolumeScheduler<B, I> {
             }
         }
         if now_ts.saturating_sub(self.last_retention_ts) >= RETENTION_INTERVAL_SECS {
+            let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
             let policy = self.config.retention_policy();
             let _ = apply_retention(&mut self.storage, now_ts, &policy)?;
             self.last_retention_ts = now_ts;

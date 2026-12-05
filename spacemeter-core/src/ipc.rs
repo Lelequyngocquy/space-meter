@@ -7,11 +7,13 @@ use crate::ntfs::volume::{to_wide_null, OwnedHandle};
 use crate::storage::{FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery, TimelineBucket};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, ERROR_PIPE_BUSY, HANDLE};
+use windows::Win32::Foundation::{
+    GetLastError, ERROR_BROKEN_PIPE, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING};
-use windows::Win32::System::Pipes::WaitNamedPipeW;
+use windows::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
 
 /// Canonical Windows Named Pipe endpoint served by `spacemeter-service`.
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\SpaceMeterService";
@@ -169,6 +171,29 @@ fn read_exact_handle(handle: HANDLE, mut buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+fn wait_pipe_readable(handle: HANDLE, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut avail = 0u32;
+        let ok = unsafe { PeekNamedPipe(handle, None, 0, None, Some(&mut avail), None) };
+        match ok {
+            Ok(()) if avail > 0 => return Ok(()),
+            Ok(()) => {}
+            Err(_) => {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED {
+                    return Err(CoreError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "pipe eof")));
+                }
+                return Err(CoreError::Io(std::io::Error::from_raw_os_error(err.0 as i32)));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(CoreError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "named pipe response timeout")));
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
 /// Lightweight synchronous Windows Named Pipe client shared by Tray, CLI, and GUI.
 pub struct IpcClient {
     handle: OwnedHandle,
@@ -198,9 +223,14 @@ impl IpcClient {
         Err(CoreError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "named pipe busy timeout")))
     }
 
-    /// Sends one request over the connected pipe and reads the matching response.
+    /// Sends one request over the connected pipe and reads the matching response with bounded wait.
     pub fn send(&self, req: &IpcRequest) -> Result<IpcResponse> {
         write_frame_handle(self.handle.0, req)?;
+        let timeout_ms = match req {
+            IpcRequest::TriggerSync { .. } | IpcRequest::TriggerConfirm { .. } => 120_000,
+            _ => 30_000,
+        };
+        wait_pipe_readable(self.handle.0, Duration::from_millis(timeout_ms))?;
         read_frame_handle(self.handle.0)
     }
 

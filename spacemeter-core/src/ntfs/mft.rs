@@ -300,6 +300,19 @@ pub fn query_file_allocated_by_frn(drive_letter: &str, frn: Frn) -> Result<Optio
     query_file_allocated_with_root(root_handle.0, frn)
 }
 
+/// Queries allocated bytes and hardlink counts across `frns` while holding one root handle.
+pub fn query_files_allocated_batch(drive_letter: &str, frns: &[Frn]) -> Result<Vec<Option<(u64, u16)>>> {
+    if frns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root_handle = open_volume_root_handle(drive_letter)?;
+    let mut out = Vec::with_capacity(frns.len());
+    for &frn in frns {
+        out.push(query_file_allocated_with_root(root_handle.0, frn)?);
+    }
+    Ok(out)
+}
+
 /// Queries allocated bytes and hardlink count using an already-opened volume root handle.
 pub fn query_file_allocated_with_root(root_handle: HANDLE, frn: Frn) -> Result<Option<(u64, u16)>> {
     let desc = FILE_ID_DESCRIPTOR {

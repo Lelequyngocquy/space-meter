@@ -260,6 +260,14 @@ pub trait VolumeBackend: Send + Sync {
     fn read_usn_since(&self, drive_letter: &str, journal_id: u64, start_usn: i64) -> Result<(Vec<RawUsnRecord>, i64)>;
     /// Queries current allocated bytes and hardlink count for an existing FRN.
     fn query_allocated_size(&self, drive_letter: &str, frn: Frn) -> Result<Option<(u64, u16)>>;
+    /// Batch-queries allocated bytes and hardlink counts across multiple FRNs using one volume handle.
+    fn query_allocated_sizes_batch(&self, drive_letter: &str, frns: &[Frn]) -> Result<Vec<Option<(u64, u16)>>> {
+        let mut out = Vec::with_capacity(frns.len());
+        for &frn in frns {
+            out.push(self.query_allocated_size(drive_letter, frn)?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

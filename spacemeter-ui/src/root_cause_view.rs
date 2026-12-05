@@ -34,6 +34,7 @@ pub struct RootCauseDetail {
     pub moved_bytes: i64,
     pub has_estimated: bool,
     pub is_file: bool,
+    pub is_deleted: bool,
     pub top_subpaths: Vec<(String, i64)>,
     pub notable_files: Vec<FileEvent>,
 }
@@ -105,6 +106,8 @@ pub fn resolve_root_cause_detail(
     let mut net_delta = 0i64;
     let mut moved = 0i64;
     let mut has_est = false;
+    let mut matched_count = 0usize;
+    let mut matched_all_zero = true;
     let mut matched_frns = HashSet::new();
     let mut subpaths: Vec<(String, i64)> = Vec::new();
     let mut best_rule_id: Option<String> = None;
@@ -120,6 +123,10 @@ pub fn resolve_root_cause_detail(
                 norm == prefix_lower || norm.starts_with(&prefix_slash)
             };
             if matches {
+                matched_count += 1;
+                if f.current_size_bytes > 0 {
+                    matched_all_zero = false;
+                }
                 net_delta = net_delta.saturating_add(f.delta_bytes);
                 moved = moved.saturating_add(f.moved_bytes);
                 if f.estimate_status == EstimateStatus::Estimated {
@@ -138,6 +145,7 @@ pub fn resolve_root_cause_detail(
             }
         }
     }
+    let is_deleted = matched_count > 0 && !is_other_direct && matched_all_zero && net_delta < 0;
     subpaths.sort_by_key(|a| std::cmp::Reverse(a.1.unsigned_abs()));
     subpaths.truncate(6);
     let notable_files = resolve_notable_files(report, scoped_files, path, &prefix_lower, matched_kind, &matched_frns);
@@ -160,6 +168,7 @@ pub fn resolve_root_cause_detail(
         moved_bytes: moved,
         has_estimated: has_est,
         is_file,
+        is_deleted,
         top_subpaths: subpaths,
         notable_files,
     }
@@ -257,11 +266,15 @@ pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool,
     if detail.has_estimated {
         header = header.push(container(text(s.label_est_badge).size(10).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 6]).style(badge_style(ESTIMATE_AMBER)));
     }
+    if detail.is_deleted {
+        header = header.push(container(text(s.label_deleted_status).size(10).font(Font::MONOSPACE).color(INK_MUTED)).padding([2, 6]).style(badge_style(INK_MUTED)));
+    }
     if detail.moved_bytes != 0 && detail.net_delta_bytes == 0 {
         header = header.push(container(text(s.label_moved_badge).size(10).font(Font::MONOSPACE).color(SELECTION_BLUE)).padding([2, 6]).style(badge_style(SELECTION_BLUE)));
     }
+    let delta_col = if detail.is_deleted { INK_MUTED } else { delta_color(detail.net_delta_bytes) };
     header = header
-        .push(text(format_signed_bytes(detail.net_delta_bytes)).size(13.5).font(Font::MONOSPACE).color(delta_color(detail.net_delta_bytes)))
+        .push(text(format_signed_bytes(detail.net_delta_bytes)).size(13.5).font(Font::MONOSPACE).color(delta_col))
         .push(button(text(s.viz_close).size(11)).padding([3, 9]).style(nav_button(false)).on_press(Message::CloseInspectDrawer));
     let mut details = column![].spacing(6).width(Length::Fill);
     if let Some(p) = &detail.path {
@@ -343,6 +356,7 @@ mod tests {
                 AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"D:\App\target\release".to_string(), delta_bytes: 700_000_000, moved_bytes: 0, current_size_bytes: 2_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("rust_target".to_string()), entry_kind: LevelEntryKind::Directory },
                 AggregatedFolderDelta { dir_frn: Frn(13), path_hint: r"D:\Personal\Exports".to_string(), delta_bytes: -200_000_000, moved_bytes: 0, current_size_bytes: 1_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
                 AggregatedFolderDelta { dir_frn: Frn(90), path_hint: r"D:\dump.bin".to_string(), delta_bytes: 400_000_000, moved_bytes: 0, current_size_bytes: 400_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::DirectFile },
+                AggregatedFolderDelta { dir_frn: Frn(92), path_hint: r"D:\old_dump.bin".to_string(), delta_bytes: -300_000_000, moved_bytes: 0, current_size_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::DirectFile },
                 AggregatedFolderDelta { dir_frn: Frn(5), path_hint: r"D:\".to_string(), delta_bytes: 1_000_000, moved_bytes: 0, current_size_bytes: 2_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::OtherDirectFiles },
             ],
             top_files: Vec::new(),
@@ -381,9 +395,20 @@ mod tests {
             AppLanguage::En,
         );
         assert!(file_detail.is_file);
+        assert!(!file_detail.is_deleted);
         assert_eq!(file_detail.net_delta_bytes, 400_000_000);
         assert_eq!(file_detail.notable_files.len(), 1);
         assert_eq!(file_detail.notable_files[0].file_name, "dump.bin");
+        let deleted_detail = resolve_root_cause_detail(
+            &InspectedTarget::Folder { drive: "D:".to_string(), path: r"D:\old_dump.bin".to_string() },
+            Some(&report),
+            Some(&scoped),
+            &matcher,
+            AppLanguage::En,
+        );
+        assert!(deleted_detail.is_file);
+        assert!(deleted_detail.is_deleted);
+        assert_eq!(deleted_detail.net_delta_bytes, -300_000_000);
         let other_detail = resolve_root_cause_detail(
             &InspectedTarget::Folder { drive: "D:".to_string(), path: r"D:\".to_string() },
             Some(&report),

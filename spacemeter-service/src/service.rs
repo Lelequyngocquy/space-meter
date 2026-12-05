@@ -89,8 +89,8 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
     let pipe_thread = thread::spawn(move || {
         let _ = pipe_server_ref.serve(runtime_pipe);
     });
-    let _bg_guard = BackgroundPriorityGuard::enter_process_background();
     {
+        let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
         let mut sched = runtime.scheduler.lock().unwrap();
         let _ = sched.ensure_baselines(unix_now());
     }

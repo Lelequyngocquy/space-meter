@@ -12,8 +12,8 @@ use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Pat
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use spacemeter_core::{
-    build_grid_timestamps, level_depth, normalize_level_path, AppLanguage, FolderLevelReport, FolderSeriesDto,
-    LevelEntryKind, QueryRange,
+    build_grid_timestamps, is_deleted_level_entry, level_depth, normalize_level_path, AppLanguage,
+    FolderLevelReport, FolderSeriesDto, LevelEntryKind, QueryRange,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -499,10 +499,15 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             frame.stroke(&Path::line(Point::new(hx, PAD_TOP), Point::new(hx, plot_bottom)), Stroke::default().with_color(Color::from_rgba(0.90, 0.93, 0.95, 0.28)).with_width(1.0));
             let h_ts = self.point_timestamps.get(hover_idx).copied().unwrap_or(0);
             let name = series_display_label(best_series, &self.current_path, s.label_direct_files);
-            let tip = if is_drillable_series(best_series, &self.current_path) {
-                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_line_hint)
+            let sz_text = if is_deleted_level_entry(best_series.current_size_bytes, best_series.net_delta_bytes, best_series.entry_kind) && sz == 0 {
+                format!("0 MB ({})", s.label_deleted_status)
             } else {
-                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_file_hint)
+                format_bytes(sz)
+            };
+            let tip = if is_drillable_series(best_series, &self.current_path) {
+                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, sz_text, s.chart_click_line_hint)
+            } else {
+                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, sz_text, s.chart_click_file_hint)
             };
             let tw = (tip.chars().count() as f32 * 6.3 + 18.0).min(plot_w - 12.0);
             let tx = (hx + 10.0).min((PAD_LEFT + plot_w - tw - 4.0).max(PAD_LEFT + 4.0));
@@ -718,7 +723,12 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         let col = series_color(idx);
         let name = series_display_label(item, props.current_path, s.label_direct_files);
         let glyph = if item.entry_kind == LevelEntryKind::Directory { "●" } else { "◆" };
-        let label = format!("{glyph} {} ({})", name, format_bytes(item.current_size_bytes));
+        let size_label = if is_deleted_level_entry(item.current_size_bytes, item.net_delta_bytes, item.entry_kind) {
+            s.label_deleted_status.to_string()
+        } else {
+            format_bytes(item.current_size_bytes)
+        };
+        let label = format!("{glyph} {} ({})", name, size_label);
         legend_row = legend_row.push(
             button(text(label).size(10.5).font(Font::MONOSPACE))
                 .padding([2, 7])
