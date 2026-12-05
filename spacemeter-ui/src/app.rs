@@ -17,7 +17,10 @@ use crate::theme::{
     divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme, GROWTH_RED,
     INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
-use crate::timeline::{view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode};
+use crate::timeline::{
+    build_chart_series, toggle_isolate_series, toggle_series_visibility, view_timeline_panel, IndexSelection,
+    TimelinePanelProps, TimelinePreset, YScaleMode,
+};
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
 use iced::clipboard;
@@ -93,6 +96,7 @@ pub enum Message {
     NavigateUp,
     SetChartScale(YScaleMode),
     ToggleSeriesVisibility(String),
+    IsolateSeriesVisibility(String),
     ShowAllSeries,
     SearchQueryChanged(String),
     SelectInspectFolder { drive: String, path: String },
@@ -745,9 +749,12 @@ impl SpaceMeterApp {
                 Task::none()
             }
             Message::ToggleSeriesVisibility(path) => {
-                if !self.hidden_series.remove(&path) {
-                    self.hidden_series.insert(path);
-                }
+                toggle_series_visibility(&mut self.hidden_series, &path);
+                Task::none()
+            }
+            Message::IsolateSeriesVisibility(path) => {
+                let all_paths: Vec<String> = build_chart_series(self.folder_level.as_ref()).into_iter().map(|s| s.path).collect();
+                toggle_isolate_series(&mut self.hidden_series, &all_paths, &path);
                 Task::none()
             }
             Message::ShowAllSeries => {

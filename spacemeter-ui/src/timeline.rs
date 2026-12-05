@@ -9,7 +9,7 @@ use crate::theme::{
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text};
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use spacemeter_core::{
     build_grid_timestamps, is_deleted_level_entry, level_depth, normalize_level_path, AppLanguage,
@@ -641,19 +641,59 @@ fn series_display_label(item: &FolderSeriesDto, current_path: &str, direct_label
     item.path.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(&item.path).to_string()
 }
 
-fn legend_chip_button(col: Color, visible: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn legend_chip_button(col: Color, visible: bool, isolated: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
+        let base_alpha = if isolated { 0.22 } else if visible { 0.13 } else { 0.0 };
         let bg = match status {
-            button::Status::Hovered => Color { a: if visible { 0.22 } else { 0.10 }, ..col },
-            _ => if visible { Color { a: 0.13, ..col } } else { SURFACE_ELEVATED },
+            button::Status::Hovered => Color { a: if visible { 0.28 } else { 0.10 }, ..col },
+            _ => if visible { Color { a: base_alpha, ..col } } else { SURFACE_ELEVATED },
         };
-        let border_col = if visible { Color { a: 0.55, ..col } } else { BORDER };
+        let border_col = if isolated { Color { a: 0.92, ..col } } else if visible { Color { a: 0.55, ..col } } else { BORDER };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: if visible { INK_PRIMARY } else { INK_MUTED },
-            border: Border { color: border_col, width: 1.0, radius: Radius::from(5.0) },
+            border: Border { color: border_col, width: if isolated { 1.4 } else { 1.0 }, radius: Radius::from(5.0) },
             shadow: Shadow::default(),
             snap: true,
+        }
+    }
+}
+
+fn legend_tooltip_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        text_color: Some(INK_PRIMARY),
+        background: Some(Background::Color(Color::from_rgba(0.051, 0.067, 0.090, 0.96))),
+        border: Border { color: accent, width: 1.0, radius: Radius::from(6.0) },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Returns true when `target_path` is visible while every other path in `all_paths` is hidden.
+pub fn is_series_isolated(hidden_series: &HashSet<String>, all_paths: &[String], target_path: &str) -> bool {
+    if all_paths.len() <= 1 || hidden_series.contains(target_path) {
+        return false;
+    }
+    all_paths.iter().all(|p| p == target_path || hidden_series.contains(p))
+}
+
+/// Toggles visibility of a single chart series on legend right-click.
+pub fn toggle_series_visibility(hidden_series: &mut HashSet<String>, target_path: &str) {
+    if !hidden_series.remove(target_path) {
+        hidden_series.insert(target_path.to_string());
+    }
+}
+
+/// Isolates `target_path` (hiding all other lines) on left-click, or restores all lines when already isolated.
+pub fn toggle_isolate_series(hidden_series: &mut HashSet<String>, all_paths: &[String], target_path: &str) {
+    if all_paths.len() <= 1 || is_series_isolated(hidden_series, all_paths, target_path) {
+        hidden_series.clear();
+        return;
+    }
+    hidden_series.clear();
+    for p in all_paths {
+        if p != target_path {
+            hidden_series.insert(p.clone());
         }
     }
 }
@@ -717,9 +757,11 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         .filter(|v| v.len() >= 2)
         .unwrap_or_else(|| build_grid_timestamps(props.fallback_range, props.fallback_segments));
     let series_vec = build_chart_series(props.level_report);
+    let all_paths: Vec<String> = series_vec.iter().map(|it| it.path.clone()).collect();
     let mut legend_row = row![].spacing(6).align_y(Alignment::Center);
     for (idx, item) in series_vec.iter().enumerate() {
         let visible = !props.hidden_series.contains(&item.path);
+        let isolated = is_series_isolated(props.hidden_series, &all_paths, &item.path);
         let col = series_color(idx);
         let name = series_display_label(item, props.current_path, s.label_direct_files);
         let glyph = if item.entry_kind == LevelEntryKind::Directory { "●" } else { "◆" };
@@ -729,12 +771,17 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
             format_bytes(item.current_size_bytes)
         };
         let label = format!("{glyph} {} ({})", name, size_label);
-        legend_row = legend_row.push(
-            button(text(label).size(10.5).font(Font::MONOSPACE))
-                .padding([2, 7])
-                .style(legend_chip_button(col, visible))
-                .on_press(Message::ToggleSeriesVisibility(item.path.clone())),
-        );
+        let chip_btn = button(text(label).size(10.5).font(Font::MONOSPACE))
+            .padding([2, 7])
+            .style(legend_chip_button(col, visible, isolated))
+            .on_press(Message::IsolateSeriesVisibility(item.path.clone()));
+        let interactive_chip = mouse_area(chip_btn).on_right_press(Message::ToggleSeriesVisibility(item.path.clone()));
+        let tip_msg = if isolated { s.chart_legend_hint_isolated } else { s.chart_legend_hint };
+        let chip_with_tip = tooltip(interactive_chip, text(tip_msg).size(11).color(INK_PRIMARY), tooltip::Position::Top)
+            .padding(6.0)
+            .gap(6.0)
+            .style(legend_tooltip_style(col));
+        legend_row = legend_row.push(chip_with_tip);
     }
     let body: Element<'a, Message> = if props.is_loading && props.level_report.is_none() {
         container(view_panel_loading(s.loading_timeline, props.loading_phase))
@@ -956,5 +1003,24 @@ mod tests {
         assert_eq!(ranked[1].path, r"C:\pagefile.sys");
         assert_eq!(ranked[2].path, r"C:\Cargo");
         assert_eq!(ranked[3].entry_kind, LevelEntryKind::OtherDirectFiles);
+        let paths: Vec<String> = vec![r"C:\Docker".to_string(), r"C:\Cargo".to_string(), r"C:\pagefile.sys".to_string()];
+        let mut hidden = HashSet::new();
+        toggle_series_visibility(&mut hidden, &paths[1]);
+        assert_eq!(hidden, HashSet::from([r"C:\Cargo".to_string()]));
+        toggle_series_visibility(&mut hidden, &paths[1]);
+        assert!(hidden.is_empty());
+        toggle_isolate_series(&mut hidden, &paths, &paths[0]);
+        assert!(is_series_isolated(&hidden, &paths, &paths[0]));
+        assert_eq!(hidden, HashSet::from([r"C:\Cargo".to_string(), r"C:\pagefile.sys".to_string()]));
+        toggle_isolate_series(&mut hidden, &paths, &paths[1]);
+        assert!(is_series_isolated(&hidden, &paths, &paths[1]));
+        assert_eq!(hidden, HashSet::from([r"C:\Docker".to_string(), r"C:\pagefile.sys".to_string()]));
+        toggle_isolate_series(&mut hidden, &paths, &paths[1]);
+        assert!(hidden.is_empty());
+        let single_path = vec![r"C:\Only".to_string()];
+        toggle_series_visibility(&mut hidden, &single_path[0]);
+        assert!(hidden.contains(&single_path[0]));
+        toggle_isolate_series(&mut hidden, &single_path, &single_path[0]);
+        assert!(hidden.is_empty());
     }
 }

@@ -23,6 +23,8 @@ pub struct Strings {
     pub chart_no_changed_series: &'static str,
     pub chart_click_line_hint: &'static str,
     pub chart_click_file_hint: &'static str,
+    pub chart_legend_hint: &'static str,
+    pub chart_legend_hint_isolated: &'static str,
     pub btn_back_parent: &'static str,
     pub btn_drill_into: &'static str,
     pub label_direct_files: &'static str,
@@ -128,6 +130,8 @@ const EN_STRINGS: Strings = Strings {
     chart_no_changed_series: "No changed items in this level.",
     chart_click_line_hint: "Click line to drill down",
     chart_click_file_hint: "Click line to inspect file",
+    chart_legend_hint: "Left-click: isolate this line · Right-click: hide/show",
+    chart_legend_hint_isolated: "Left-click: show all lines · Right-click: hide/show",
     btn_back_parent: "Back",
     btn_drill_into: "Open inside",
     label_direct_files: "[Other direct files]",
@@ -233,6 +237,8 @@ const VI_STRINGS: Strings = Strings {
     chart_no_changed_series: "Không có mục biến động ở cấp thư mục này.",
     chart_click_line_hint: "Nhấn vào nhánh để xem cấp con",
     chart_click_file_hint: "Nhấn vào đường để xem chi tiết tệp",
+    chart_legend_hint: "Chuột trái: chỉ hiển thị đường này · Chuột phải: ẩn/hiện đường này",
+    chart_legend_hint_isolated: "Chuột trái: mở lại tất cả các đường · Chuột phải: ẩn/hiện đường này",
     btn_back_parent: "Quay lại",
     btn_drill_into: "Vào thư mục",
     label_direct_files: "[Các tệp khác trực tiếp]",
@@ -351,6 +357,8 @@ mod tests {
         assert_eq!(en.chart_scale_log, "Log");
         assert_ne!(en.chart_scale_linear, vi.chart_scale_linear);
         assert_ne!(en.chart_show_all_lines, vi.chart_show_all_lines);
+        assert_ne!(en.chart_legend_hint, vi.chart_legend_hint);
+        assert_ne!(en.chart_legend_hint_isolated, vi.chart_legend_hint_isolated);
         assert!(vi.btn_confirm_exact.contains("chính xác"));
         assert!(vi.status_offline_title.contains("Dịch vụ"));
         assert!(!en.status_auto_polling.is_empty());
