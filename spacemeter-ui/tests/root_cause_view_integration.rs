@@ -1,7 +1,7 @@
 use spacemeter_core::{
     AggregatedFolderDelta, AppConfig, AppLanguage, ClusterCount, EstimateStatus, FileEventKind, Frn, FrnEntry,
-    IntervalReport, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage, UsnJournalState,
-    VolumeBackend, VolumeSpaceInfo,
+    IntervalReport, LevelEntryKind, PathExcluder, QueryRange, RawUsnRecord, Result, RootCauseMatcher, Storage,
+    UsnJournalState, VolumeBackend, VolumeSpaceInfo,
 };
 use spacemeter_service::{IdleDetector, MultiVolumeScheduler, PipeServer, ServiceRuntime};
 use spacemeter_ui::theme::{GROWTH_RED, REDUCTION_GREEN};
@@ -70,8 +70,8 @@ fn root_cause_view_groups_bilingual_cards_and_executes_safe_readonly_actions() {
         volume_id: 1,
         range: QueryRange { start_ts: 1000, end_ts: 4600 },
         top_folders: vec![
-            AggregatedFolderDelta { dir_frn: Frn(20), path_hint: r"C:\Users\dev\AppData\Local\NVIDIA\DXCache".to_string(), delta_bytes: 900_000_000, moved_bytes: 0, current_size_bytes: 2_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("gpu_shader_cache".to_string()) },
-            AggregatedFolderDelta { dir_frn: Frn(21), path_hint: r"C:\Windows\SoftwareDistribution\Download".to_string(), delta_bytes: 1_800_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            AggregatedFolderDelta { dir_frn: Frn(20), path_hint: r"C:\Users\dev\AppData\Local\NVIDIA\DXCache".to_string(), delta_bytes: 900_000_000, moved_bytes: 0, current_size_bytes: 2_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("gpu_shader_cache".to_string()), entry_kind: LevelEntryKind::Directory },
+            AggregatedFolderDelta { dir_frn: Frn(21), path_hint: r"C:\Windows\SoftwareDistribution\Download".to_string(), delta_bytes: 1_800_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
         ],
         top_files: Vec::new(),
         tracked_delta_bytes: 2_700_000_000,

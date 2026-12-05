@@ -28,8 +28,8 @@ pub use storage::{
     apply_level_patch, build_grid_timestamps, classify_under_parent, derive_level_interval_report,
     files_in_branch_interval, level_depth, normalize_drive_letter, normalize_level_path, parent_level_path,
     selection_index_range, AggregatedFolderDelta, FolderLevelReport, FolderPatchItem, FolderSeriesDto, IgnoreRule,
-    IntervalReport, LevelChildKind, LevelDeltaPatch, LevelPatchQuery, ScopedFileEvent, Storage, SyncCommitBatch,
-    TimelineBucket,
+    IntervalReport, LevelChildKind, LevelDeltaPatch, LevelEntryKind, LevelPatchQuery, ScopedFileEvent, Storage,
+    SyncCommitBatch, TimelineBucket,
 };
 pub use updater::{
     build_silent_installer_command, sha256_file_hex, sha256_hex, verify_authenticode_signature, PendingUpdate,

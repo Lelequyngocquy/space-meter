@@ -9,7 +9,7 @@ use crate::theme::{
 use iced::border::Radius;
 use iced::widget::{button, column, container, row, scrollable, space, text, text_input};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Shadow};
-use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, RootCauseMatcher};
+use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, LevelEntryKind, RootCauseMatcher};
 
 /// Ordering mode for siblings in Delta Level Breakdown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub struct ChangedLevelRow {
     pub moved_bytes: i64,
     pub total_size_bytes: u64,
     pub is_estimated: bool,
-    pub is_direct_files: bool,
+    pub entry_kind: LevelEntryKind,
     pub root_cause_tag: Option<String>,
 }
 
@@ -49,8 +49,9 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
         if folder.delta_bytes == 0 && folder.moved_bytes == 0 {
             continue;
         }
-        let is_direct_files = folder.path_hint.eq_ignore_ascii_case(cfg.current_path);
-        let display_name = if is_direct_files {
+        let is_other_direct = folder.entry_kind == LevelEntryKind::OtherDirectFiles || (folder.entry_kind == LevelEntryKind::Directory && folder.path_hint.eq_ignore_ascii_case(cfg.current_path));
+        let entry_kind = if is_other_direct { LevelEntryKind::OtherDirectFiles } else { folder.entry_kind };
+        let display_name = if entry_kind == LevelEntryKind::OtherDirectFiles {
             s.label_direct_files.to_string()
         } else {
             folder.path_hint.rsplit('\\').find(|seg| !seg.is_empty()).unwrap_or(&folder.path_hint).to_string()
@@ -62,7 +63,7 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
             continue;
         }
         let is_estimated = folder.estimate_status == EstimateStatus::Estimated;
-        let root_cause_tag = resolve_tag(folder, is_direct_files, cfg.matcher, cfg.lang);
+        let root_cause_tag = resolve_tag(folder, entry_kind, cfg.matcher, cfg.lang);
         rows.push(ChangedLevelRow {
             path: folder.path_hint.clone(),
             display_name,
@@ -70,7 +71,7 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
             moved_bytes: folder.moved_bytes,
             total_size_bytes: folder.current_size_bytes,
             is_estimated,
-            is_direct_files,
+            entry_kind,
             root_cause_tag,
         });
     }
@@ -87,7 +88,7 @@ pub fn build_level_rows(folders: &[AggregatedFolderDelta], cfg: &LevelBuildConfi
     rows
 }
 
-fn resolve_tag(folder: &AggregatedFolderDelta, is_direct_files: bool, matcher: &RootCauseMatcher, lang: AppLanguage) -> Option<String> {
+fn resolve_tag(folder: &AggregatedFolderDelta, entry_kind: LevelEntryKind, matcher: &RootCauseMatcher, lang: AppLanguage) -> Option<String> {
     let rule = folder
         .root_cause_id
         .as_deref()
@@ -97,7 +98,7 @@ fn resolve_tag(folder: &AggregatedFolderDelta, is_direct_files: bool, matcher: &
         let raw = if lang == AppLanguage::Vi { &r.title_vi } else { &r.title_en };
         return Some(short_tag(raw));
     }
-    if folder.delta_bytes < 0 && !is_direct_files {
+    if folder.delta_bytes < 0 && entry_kind != LevelEntryKind::OtherDirectFiles {
         return Some(if lang == AppLanguage::Vi { "Đã xóa".to_string() } else { "User Deleted".to_string() });
     }
     None
@@ -195,8 +196,9 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             let is_selected = props.selected_path == Some(r.path.as_str());
             let delta_frac = (r.delta_bytes.unsigned_abs() as f32 / max_delta).clamp(0.08, 1.0);
             let total_frac = (r.total_size_bytes as f32 / max_total).clamp(0.08, 1.0);
+            let is_file = r.entry_kind != LevelEntryKind::Directory;
             let item_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0)))
-                .style(if r.is_direct_files { file_chip_style } else { folder_chip_style });
+                .style(if is_file { file_chip_style } else { folder_chip_style });
             let path_cell = row![item_glyph, text(r.display_name).size(12).color(INK_PRIMARY)]
                 .spacing(6)
                 .align_y(Alignment::Center)
@@ -226,7 +228,7 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             } else {
                 space::horizontal().into()
             };
-            let drill_btn: Element<'a, Message> = if !r.is_direct_files {
+            let drill_btn: Element<'a, Message> = if r.entry_kind == LevelEntryKind::Directory {
                 button(text("→").size(11).font(Font::MONOSPACE))
                     .padding([1, 6])
                     .style(nav_button(false))
@@ -304,10 +306,11 @@ mod tests {
     #[test]
     fn builds_single_level_rows_with_exact_sizes_tags_and_direct_files() {
         let folders = vec![
-            AggregatedFolderDelta { dir_frn: Frn(5), path_hint: r"C:\".to_string(), delta_bytes: 32_000_000, moved_bytes: 0, current_size_bytes: 96_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
-            AggregatedFolderDelta { dir_frn: Frn(10), path_hint: r"C:\Users".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()) },
-            AggregatedFolderDelta { dir_frn: Frn(11), path_hint: r"C:\Windows".to_string(), delta_bytes: -120_000_000, moved_bytes: 0, current_size_bytes: 18_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("windows_update".to_string()) },
-            AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"C:\Unchanged".to_string(), delta_bytes: 0, moved_bytes: 0, current_size_bytes: 1_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            AggregatedFolderDelta { dir_frn: Frn(5), path_hint: r"C:\".to_string(), delta_bytes: 32_000_000, moved_bytes: 0, current_size_bytes: 96_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::OtherDirectFiles },
+            AggregatedFolderDelta { dir_frn: Frn(100), path_hint: r"C:\old_dump.bin".to_string(), delta_bytes: -200_000_000, moved_bytes: 0, current_size_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::DirectFile },
+            AggregatedFolderDelta { dir_frn: Frn(10), path_hint: r"C:\Users".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("wsl_docker_vhdx".to_string()), entry_kind: LevelEntryKind::Directory },
+            AggregatedFolderDelta { dir_frn: Frn(11), path_hint: r"C:\Windows".to_string(), delta_bytes: -120_000_000, moved_bytes: 0, current_size_bytes: 18_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: Some("windows_update".to_string()), entry_kind: LevelEntryKind::Directory },
+            AggregatedFolderDelta { dir_frn: Frn(12), path_hint: r"C:\Unchanged".to_string(), delta_bytes: 0, moved_bytes: 0, current_size_bytes: 1_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
         ];
         let matcher = RootCauseMatcher::builtin();
         let rows = build_level_rows(
@@ -320,13 +323,16 @@ mod tests {
                 lang: AppLanguage::En,
             },
         );
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(!rows.iter().any(|r| r.display_name == "Unchanged"));
         assert_eq!(rows[0].display_name, "Users");
         assert_eq!(rows[0].total_size_bytes, 32_000_000_000);
-        assert!(!rows[0].is_direct_files);
+        assert_eq!(rows[0].entry_kind, LevelEntryKind::Directory);
         assert!(rows[0].root_cause_tag.as_deref().unwrap().contains("WSL2"));
-        let direct = rows.iter().find(|r| r.is_direct_files).unwrap();
-        assert_eq!(direct.total_size_bytes, 96_000_000);
+        let file_row = rows.iter().find(|r| r.entry_kind == LevelEntryKind::DirectFile).unwrap();
+        assert_eq!(file_row.display_name, "old_dump.bin");
+        assert_eq!(file_row.root_cause_tag.as_deref(), Some("User Deleted"));
+        let other_direct = rows.iter().find(|r| r.entry_kind == LevelEntryKind::OtherDirectFiles).unwrap();
+        assert_eq!(other_direct.total_size_bytes, 96_000_000);
     }
 }

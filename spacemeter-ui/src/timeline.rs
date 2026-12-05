@@ -13,7 +13,7 @@ use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use spacemeter_core::{
     build_grid_timestamps, level_depth, normalize_level_path, AppLanguage, FolderLevelReport, FolderSeriesDto,
-    QueryRange,
+    LevelEntryKind, QueryRange,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -502,7 +502,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             let tip = if is_drillable_series(best_series, &self.current_path) {
                 format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_line_hint)
             } else {
-                format!("{} | {}: {}", format_short_datetime(h_ts), name, format_bytes(sz))
+                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_file_hint)
             };
             let tw = (tip.chars().count() as f32 * 6.3 + 18.0).min(plot_w - 12.0);
             let tx = (hx + 10.0).min((PAD_LEFT + plot_w - tw - 4.0).max(PAD_LEFT + 4.0));
@@ -557,18 +557,22 @@ pub fn build_breadcrumb_segments(drive_letter: &str, current_path: &str) -> Vec<
 
 /// Returns true when `item` represents a child directory beneath `current_path` (eligible for drill-down).
 pub fn is_drillable_series(item: &FolderSeriesDto, current_path: &str) -> bool {
-    !item.path.eq_ignore_ascii_case(current_path)
+    item.entry_kind == LevelEntryKind::Directory && !item.path.eq_ignore_ascii_case(current_path)
 }
 
-/// Builds visible chart lines (up to 12 direct child branches, plus direct-files series when present).
+/// Builds Top 12 visible chart lines ranked equally across child folders, direct files, and residual direct activity.
 pub fn build_chart_series(level_report: Option<&FolderLevelReport>) -> Vec<FolderSeriesDto> {
     let Some(rep) = level_report else { return Vec::new(); };
-    let mut items: Vec<FolderSeriesDto> = rep.series.iter().take(12).cloned().collect();
+    let mut items: Vec<FolderSeriesDto> = rep.series.clone();
     if let Some(ds) = &rep.direct_series {
-        if items.len() < 12 {
-            items.push(ds.clone());
-        }
+        items.push(ds.clone());
     }
+    items.sort_by(|a, b| {
+        let act_a: u64 = a.bucket_deltas.iter().map(|d| d.unsigned_abs()).sum::<u64>().saturating_add(a.moved_bytes.unsigned_abs());
+        let act_b: u64 = b.bucket_deltas.iter().map(|d| d.unsigned_abs()).sum::<u64>().saturating_add(b.moved_bytes.unsigned_abs());
+        act_b.cmp(&act_a).then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()))
+    });
+    items.truncate(12);
     items
 }
 
@@ -626,7 +630,7 @@ fn point_to_segment_distance(p: Point, a: Point, b: Point) -> f32 {
 }
 
 fn series_display_label(item: &FolderSeriesDto, current_path: &str, direct_label: &str) -> String {
-    if !is_drillable_series(item, current_path) {
+    if item.entry_kind == LevelEntryKind::OtherDirectFiles || item.path.eq_ignore_ascii_case(current_path) {
         return direct_label.to_string();
     }
     item.path.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(&item.path).to_string()
@@ -713,7 +717,8 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         let visible = !props.hidden_series.contains(&item.path);
         let col = series_color(idx);
         let name = series_display_label(item, props.current_path, s.label_direct_files);
-        let label = format!("● {} ({})", name, format_bytes(item.current_size_bytes));
+        let glyph = if item.entry_kind == LevelEntryKind::Directory { "●" } else { "◆" };
+        let label = format!("{glyph} {} ({})", name, format_bytes(item.current_size_bytes));
         legend_row = legend_row.push(
             button(text(label).size(10.5).font(Font::MONOSPACE))
                 .padding([2, 7])
@@ -845,6 +850,7 @@ mod tests {
             bucket_deltas: vec![50 * mib as i64],
             bucket_moved: vec![0],
             point_sizes: vec![0, 50 * mib],
+            entry_kind: LevelEntryKind::Directory,
         };
         assert_eq!(compute_positive_y_ceiling(&[s_small], &HashSet::new()), 55 * mib);
         let s1 = FolderSeriesDto {
@@ -858,6 +864,7 @@ mod tests {
             bucket_deltas: vec![0, 8 * gib as i64, 0],
             bucket_moved: vec![0, 0, 0],
             point_sizes: vec![32 * gib, 32 * gib, 40 * gib, 40 * gib],
+            entry_kind: LevelEntryKind::Directory,
         };
         let s2 = FolderSeriesDto {
             path: r"C:\Cargo".to_string(),
@@ -870,6 +877,7 @@ mod tests {
             bucket_deltas: vec![0, 0, -(gib as i64)],
             bucket_moved: vec![0, 0, 0],
             point_sizes: vec![3 * gib, 3 * gib, 3 * gib, 2 * gib],
+            entry_kind: LevelEntryKind::Directory,
         };
         let series = vec![s1, s2];
         let mut hidden = HashSet::new();
@@ -904,5 +912,63 @@ mod tests {
         let sloped_col = segment_stroke_color(base_col, false, false);
         assert!(flat_col.a < flat_hover.a && flat_hover.a < sloped_col.a);
         assert!((sloped_col.a - 1.0).abs() < 1e-5);
+        let file_series = FolderSeriesDto {
+            path: r"C:\pagefile.sys".to_string(),
+            dir_frn: Frn(99),
+            net_delta_bytes: 4 * gib as i64,
+            moved_bytes: 0,
+            current_size_bytes: 8 * gib,
+            estimate_status: EstimateStatus::Exact,
+            root_cause_id: None,
+            bucket_deltas: vec![0, 4 * gib as i64, 0],
+            bucket_moved: vec![0, 0, 0],
+            point_sizes: vec![4 * gib, 4 * gib, 8 * gib, 8 * gib],
+            entry_kind: LevelEntryKind::DirectFile,
+        };
+        let other_direct = FolderSeriesDto {
+            path: r"C:\".to_string(),
+            dir_frn: Frn(5),
+            net_delta_bytes: 2 * mib as i64,
+            moved_bytes: 0,
+            current_size_bytes: 2 * mib,
+            estimate_status: EstimateStatus::Exact,
+            root_cause_id: None,
+            bucket_deltas: vec![0, 2 * mib as i64, 0],
+            bucket_moved: vec![0, 0, 0],
+            point_sizes: vec![0, 0, 2 * mib, 2 * mib],
+            entry_kind: LevelEntryKind::OtherDirectFiles,
+        };
+        assert!(!is_drillable_series(&file_series, r"C:\"));
+        assert!(!is_drillable_series(&other_direct, r"C:\"));
+        assert_eq!(series_display_label(&file_series, r"C:\", "[Other direct files]"), "pagefile.sys");
+        assert_eq!(series_display_label(&other_direct, r"C:\", "[Other direct files]"), "[Other direct files]");
+        let level_report = FolderLevelReport {
+            volume_id: 1,
+            parent_path: r"C:\".to_string(),
+            depth: 0,
+            range: QueryRange { start_ts: 0, end_ts: 300 },
+            point_timestamps: vec![0, 100, 200, 300],
+            series: vec![series[1].clone(), file_series.clone(), series[0].clone()],
+            direct_series: Some(other_direct),
+            window_files: Vec::new(),
+            segment_tracked_deltas: vec![0, 0, 0],
+            segment_hidden_deltas: vec![0, 0, 0],
+            segment_added_bytes: vec![0, 0, 0],
+            segment_removed_bytes: vec![0, 0, 0],
+            segment_event_counts: vec![0, 0, 0],
+            tracked_delta_bytes: 0,
+            hidden_delta_bytes: 0,
+            resync_gaps: Vec::new(),
+            has_estimated: false,
+            cursor_delta_id: 0,
+            cursor_file_id: 0,
+            cursor_snapshot_id: 0,
+        };
+        let ranked = build_chart_series(Some(&level_report));
+        assert_eq!(ranked.len(), 4);
+        assert_eq!(ranked[0].path, r"C:\Docker");
+        assert_eq!(ranked[1].path, r"C:\pagefile.sys");
+        assert_eq!(ranked[2].path, r"C:\Cargo");
+        assert_eq!(ranked[3].entry_kind, LevelEntryKind::OtherDirectFiles);
     }
 }

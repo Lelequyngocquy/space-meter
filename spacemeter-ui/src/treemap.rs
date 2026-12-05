@@ -12,7 +12,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme};
-use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport};
+use spacemeter_core::{AggregatedFolderDelta, AppLanguage, EstimateStatus, IntervalReport, LevelEntryKind};
 use std::collections::HashMap;
 
 /// Normalized leaf tile rendered inside `Delta Treemap (Space Change %)`.
@@ -43,9 +43,9 @@ pub fn build_treemap_items(folders: &[AggregatedFolderDelta], current_path: &str
             continue;
         }
         let lower_key = f.path_hint.to_ascii_lowercase();
-        let is_direct = f.path_hint.eq_ignore_ascii_case(current_path);
+        let is_other_direct = f.entry_kind == LevelEntryKind::OtherDirectFiles || (f.entry_kind == LevelEntryKind::Directory && f.path_hint.eq_ignore_ascii_case(current_path));
         let entry = grouped.entry(lower_key).or_insert_with(|| {
-            let label = if is_direct { direct_label.to_string() } else { short_treemap_label(&f.path_hint) };
+            let label = if is_other_direct { direct_label.to_string() } else { short_treemap_label(&f.path_hint) };
             (f.path_hint.clone(), label, 0, false)
         });
         entry.2 = entry.2.saturating_add(f.delta_bytes);
@@ -273,13 +273,16 @@ mod tests {
     #[test]
     fn computes_treemap_area_proportional_to_absolute_delta() {
         let folders = vec![
-            AggregatedFolderDelta { dir_frn: Frn(1), path_hint: r"C:\Docker\wsl".to_string(), delta_bytes: 8_100_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
-            AggregatedFolderDelta { dir_frn: Frn(2), path_hint: r"C:\Windows\SoftwareDistribution".to_string(), delta_bytes: -1_900_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            AggregatedFolderDelta { dir_frn: Frn(1), path_hint: r"C:\Docker\wsl".to_string(), delta_bytes: 8_100_000_000, moved_bytes: 0, current_size_bytes: 32_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
+            AggregatedFolderDelta { dir_frn: Frn(2), path_hint: r"C:\Windows\SoftwareDistribution".to_string(), delta_bytes: -1_900_000_000, moved_bytes: 0, current_size_bytes: 3_200_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::Directory },
+            AggregatedFolderDelta { dir_frn: Frn(9), path_hint: r"C:\pagefile.sys".to_string(), delta_bytes: 500_000_000, moved_bytes: 0, current_size_bytes: 4_000_000_000, estimate_status: EstimateStatus::Exact, root_cause_id: None, entry_kind: LevelEntryKind::DirectFile },
         ];
-        let items = build_treemap_items(&folders, r"C:\", "[Files]");
-        assert_eq!(items.len(), 2);
+        let items = build_treemap_items(&folders, r"C:\", "[Other direct files]");
+        assert_eq!(items.len(), 3);
         assert_eq!(items[0].label, "wsl");
-        let rects = compute_treemap_layout(&items, Rectangle::new(Point::ORIGIN, Size::new(500.0, 300.0)));
+        assert!(items.iter().any(|it| it.label == "pagefile.sys" && it.path == r"C:\pagefile.sys"));
+        let areas = items.iter().take(2).cloned().collect::<Vec<_>>();
+        let rects = compute_treemap_layout(&areas, Rectangle::new(Point::ORIGIN, Size::new(500.0, 300.0)));
         assert_eq!(rects.len(), 2);
         let a0 = rects[0].rect.width * rects[0].rect.height;
         let a1 = rects[1].rect.width * rects[1].rect.height;

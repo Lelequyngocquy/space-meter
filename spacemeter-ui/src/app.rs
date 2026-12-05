@@ -1065,7 +1065,7 @@ impl SpaceMeterApp {
             let scoped = self.folder_level.as_ref().map(|r| r.window_files.as_slice());
             let detail = resolve_root_cause_detail(target, self.interval_report.as_ref(), scoped, &self.matcher, self.language);
             let can_drill = match target {
-                InspectedTarget::Folder { path, .. } => !path.eq_ignore_ascii_case(&self.current_path),
+                InspectedTarget::Folder { path, .. } => !detail.is_file && !path.eq_ignore_ascii_case(&self.current_path),
             };
             body = body.push(view_root_cause_drawer(detail, can_drill, self.is_confirming, self.language));
         }

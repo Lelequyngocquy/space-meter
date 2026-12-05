@@ -1,8 +1,8 @@
 use spacemeter_core::{
     apply_level_patch, classify_under_parent, derive_level_interval_report, files_in_branch_interval, level_depth,
     normalize_level_path, parent_level_path, selection_index_range, ClusterCount, EstimateStatus, FileEvent,
-    FileEventKind, FolderDelta, Frn, FrnEntry, LevelChildKind, LevelPatchQuery, QueryRange, Storage, SyncCommitBatch,
-    SyncKind, VolumeInfo, VolumeSnapshot,
+    FileEventKind, FolderDelta, Frn, FrnEntry, LevelChildKind, LevelEntryKind, LevelPatchQuery, QueryRange, Storage,
+    SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
 };
 use std::time::Instant;
 use tempfile::tempdir;
@@ -319,24 +319,26 @@ fn query_folder_level_isolates_levels_direct_files_and_scoped_branch_files() {
         upserted_frns: vec![FrnEntry { frn: Frn(101), parent_frn: Frn(12), name: "ubuntu.iso".to_string(), allocated_clusters: ClusterCount(660 * mib_clusters), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 }],
         deleted_frns: vec![],
         folder_deltas: vec![FolderDelta { volume_id: vol_id, bucket_ts: 5500, tier: 0, dir_frn: Frn(12), path_hint: r"C:\Users\dev\Downloads".to_string(), delta_bytes: -(40 * mib as i64), moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None }],
-        file_events: vec![],
+        file_events: vec![FileEvent { volume_id: vol_id, bucket_ts: 5500, frn: Frn(101), parent_frn: Frn(12), file_name: "ubuntu.iso".to_string(), delta_bytes: -(40 * mib as i64), event_kind: FileEventKind::Shrink, estimate_status: EstimateStatus::Exact }],
         snapshot: sample_snapshot(vol_id, 5500, -(40 * mib as i64), 0, SyncKind::Live),
     }).unwrap();
     let range = QueryRange::new(1000, 5000).unwrap();
     let l1 = storage.query_folder_level(vol_id, r"C:\", range, 4).unwrap();
     assert_eq!(l1.depth, 0);
     assert_eq!(l1.parent_path, r"C:\");
-    assert_eq!(l1.series.len(), 2);
+    assert_eq!(l1.series.len(), 3);
     let users_l1 = l1.series.iter().find(|s| s.path == r"C:\Users").unwrap();
+    let page_l1 = l1.series.iter().find(|s| s.path == r"C:\pagefile.sys").unwrap();
     let win_l1 = l1.series.iter().find(|s| s.path == r"C:\Windows").unwrap();
     assert_eq!(users_l1.point_sizes, vec![620 * mib, 620 * mib, 820 * mib, 870 * mib, 870 * mib]);
+    assert_eq!(page_l1.entry_kind, LevelEntryKind::DirectFile);
+    assert_eq!(page_l1.point_sizes, vec![64 * mib, 64 * mib, 96 * mib, 96 * mib, 96 * mib]);
     assert_eq!(win_l1.point_sizes, vec![30 * mib, 30 * mib, 30 * mib, 30 * mib, 20 * mib]);
-    let root_direct = l1.direct_series.as_ref().unwrap();
-    assert_eq!(root_direct.path, r"C:\");
-    assert_eq!(root_direct.point_sizes, vec![64 * mib, 64 * mib, 96 * mib, 96 * mib, 96 * mib]);
+    assert!(l1.direct_series.is_none());
     let l1_interval = derive_level_interval_report(&l1, 0, 4).unwrap();
     assert_eq!(l1_interval.top_folders.len(), 3);
     assert_eq!(l1_interval.top_folders.iter().find(|f| f.path_hint == r"C:\Users").unwrap().current_size_bytes, 870 * mib);
+    assert_eq!(l1_interval.top_folders.iter().find(|f| f.path_hint == r"C:\pagefile.sys").unwrap().entry_kind, LevelEntryKind::DirectFile);
     let l2 = storage.query_folder_level(vol_id, r"c:/Users/", range, 4).unwrap();
     assert_eq!(l2.depth, 1);
     assert_eq!(l2.parent_path, r"C:\Users");
@@ -350,10 +352,11 @@ fn query_folder_level_isolates_levels_direct_files_and_scoped_branch_files() {
     assert_eq!(dev_files.len(), 2);
     let leaf = storage.query_folder_level(vol_id, r"C:\Users\dev\Downloads", range, 4).unwrap();
     assert_eq!(leaf.depth, 3);
-    assert!(leaf.series.is_empty());
-    let leaf_direct = leaf.direct_series.as_ref().unwrap();
-    assert_eq!(leaf_direct.path, r"C:\Users\dev\Downloads");
-    assert_eq!(leaf_direct.point_sizes, vec![500 * mib, 500 * mib, 700 * mib, 700 * mib, 700 * mib]);
+    assert_eq!(leaf.series.len(), 1);
+    assert_eq!(leaf.series[0].path, r"C:\Users\dev\Downloads\ubuntu.iso");
+    assert_eq!(leaf.series[0].entry_kind, LevelEntryKind::DirectFile);
+    assert_eq!(leaf.series[0].point_sizes, vec![500 * mib, 500 * mib, 700 * mib, 700 * mib, 700 * mib]);
+    assert!(leaf.direct_series.is_none());
     assert_eq!(leaf.window_files.len(), 1);
     assert_eq!(leaf.window_files[0].event.file_name, "ubuntu.iso");
 }
@@ -404,6 +407,8 @@ fn query_level_patch_incrementally_updates_active_depth_and_direct_files() {
     let full_l1 = storage.query_folder_level(vol_id, r"C:\", range, 4).unwrap();
     assert_eq!(patched_l1.series, full_l1.series);
     assert_eq!(patched_l1.direct_series, full_l1.direct_series);
+    assert!(full_l1.series.iter().any(|s| s.path == r"C:\pagefile.sys" && s.entry_kind == LevelEntryKind::DirectFile));
+    assert!(full_l1.direct_series.is_none());
     assert_eq!(patched_l1.tracked_delta_bytes, full_l1.tracked_delta_bytes);
     let patch_l2 = storage.query_level_patch(vol_id, LevelPatchQuery { range, parent_path: r"C:\Users".to_string(), bucket_count: 4, since_delta_id: patched_l2.cursor_delta_id, since_file_id: patched_l2.cursor_file_id, since_snapshot_id: patched_l2.cursor_snapshot_id }).unwrap();
     assert!(patch_l2.direct_updates.is_empty());
@@ -444,4 +449,58 @@ fn baseline_without_root_entry_synthesizes_root_and_preserves_real_level_sizes()
     assert_eq!(l1.series[0].path, r"C:\Users");
     assert_eq!(l1.series[0].current_size_bytes, 148 * mib);
     assert_eq!(l1.series[0].point_sizes, vec![120 * mib, 120 * mib, 148 * mib, 148 * mib, 148 * mib]);
+}
+
+#[test]
+fn promotes_notable_direct_files_and_keeps_small_residual_in_other_direct_files() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let mib_c = (1_048_576 / 4096) as u32;
+    let mib = 1_048_576u64;
+    let small_bytes = 512 * 1024i64;
+    let small_c = 128u32;
+    let baseline = vec![
+        FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(10), parent_frn: Frn(5), name: "Work".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(100), parent_frn: Frn(5), name: "big.bin".to_string(), allocated_clusters: ClusterCount(50 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(101), parent_frn: Frn(5), name: "notes.txt".to_string(), allocated_clusters: ClusterCount(small_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(102), parent_frn: Frn(10), name: "repo.pack".to_string(), allocated_clusters: ClusterCount(30 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+    ];
+    let vol_id = storage.replace_baseline(&sample_volume(), &baseline, &sample_snapshot(0, 1000, 0, 0, SyncKind::Scheduled)).unwrap();
+    let range = QueryRange::new(1000, 3000).unwrap();
+    let mut patched = storage.query_folder_level(vol_id, r"C:\", range, 2).unwrap();
+    storage.commit_sync_batch(&SyncCommitBatch {
+        volume_id: vol_id,
+        journal_id: 9001,
+        new_last_usn: 2000,
+        sync_ts: 1500,
+        upserted_frns: vec![
+            FrnEntry { frn: Frn(100), parent_frn: Frn(5), name: "big.bin".to_string(), allocated_clusters: ClusterCount(70 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+            FrnEntry { frn: Frn(101), parent_frn: Frn(5), name: "notes.txt".to_string(), allocated_clusters: ClusterCount(2 * small_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+            FrnEntry { frn: Frn(102), parent_frn: Frn(10), name: "repo.pack".to_string(), allocated_clusters: ClusterCount(45 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        ],
+        deleted_frns: vec![],
+        folder_deltas: vec![
+            FolderDelta { volume_id: vol_id, bucket_ts: 1500, tier: 0, dir_frn: Frn(5), path_hint: r"C:\".to_string(), delta_bytes: (20 * mib as i64) + small_bytes, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            FolderDelta { volume_id: vol_id, bucket_ts: 1500, tier: 0, dir_frn: Frn(10), path_hint: r"C:\Work".to_string(), delta_bytes: 15 * mib as i64, moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+        ],
+        file_events: vec![
+            FileEvent { volume_id: vol_id, bucket_ts: 1500, frn: Frn(100), parent_frn: Frn(5), file_name: "big.bin".to_string(), delta_bytes: 20 * mib as i64, event_kind: FileEventKind::Grow, estimate_status: EstimateStatus::Exact },
+            FileEvent { volume_id: vol_id, bucket_ts: 1500, frn: Frn(102), parent_frn: Frn(10), file_name: "repo.pack".to_string(), delta_bytes: 15 * mib as i64, event_kind: FileEventKind::Grow, estimate_status: EstimateStatus::Exact },
+        ],
+        snapshot: sample_snapshot(vol_id, 1500, (35 * mib as i64) + small_bytes, 0, SyncKind::Live),
+    }).unwrap();
+    let patch = storage.query_level_patch(vol_id, LevelPatchQuery { range, parent_path: r"C:\".to_string(), bucket_count: 2, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
+    assert!(apply_level_patch(&mut patched, &patch));
+    let full = storage.query_folder_level(vol_id, r"C:\", range, 2).unwrap();
+    assert_eq!(patched.series, full.series);
+    assert_eq!(patched.direct_series, full.direct_series);
+    assert_eq!(full.series.len(), 2);
+    assert_eq!(full.series[0].path, r"C:\big.bin");
+    assert_eq!(full.series[0].entry_kind, LevelEntryKind::DirectFile);
+    assert_eq!(full.series[0].point_sizes, vec![50 * mib, 70 * mib, 70 * mib]);
+    assert_eq!(full.series[1].path, r"C:\Work");
+    assert_eq!(full.series[1].entry_kind, LevelEntryKind::Directory);
+    let residual = full.direct_series.as_ref().unwrap();
+    assert_eq!(residual.entry_kind, LevelEntryKind::OtherDirectFiles);
+    assert_eq!(residual.net_delta_bytes, small_bytes);
 }
