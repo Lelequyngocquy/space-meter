@@ -96,6 +96,8 @@ fn root_cause_view_groups_bilingual_cards_and_executes_safe_readonly_actions() {
     assert_eq!(detail_vi.net_delta_bytes, 1_800_000_000);
     assert_ne!(detail_vi.title, detail_en.title);
     assert_ne!(detail_vi.safe_hint, detail_en.safe_hint);
+    let _ = app.update(Message::CloseInspectDrawer);
+    assert!(app.inspected_target.is_none());
     server.signal_stop();
     let _ = handle.join();
 }

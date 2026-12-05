@@ -5,7 +5,7 @@ use crate::theme::{
     amber_button, badge_style, delta_color, nav_button, panel_style, strip_style, ESTIMATE_AMBER, GROWTH_RED,
     INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
-use iced::widget::{button, column, container, row, space, text};
+use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
 use spacemeter_core::{
     files_in_branch_interval, AppLanguage, EstimateStatus, FileEvent, FileEventKind, IntervalReport,
@@ -245,14 +245,14 @@ const fn category_accent(cat: RootCauseCategory) -> Color {
     }
 }
 
-/// Renders the click-to-inspect Root-Cause Detail Drawer docked below the drive visualizers.
+/// Renders the inline Root-Cause Detail card replacing Delta Treemap (`47%` right split) with identical bounds.
 pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
     let s = strings(lang);
     let mut header = row![
-        text("●").size(13).color(detail.accent),
-        text(format!("{}: {}", s.viz_drawer_title, detail.title)).size(15).color(INK_PRIMARY),
+        text("●").size(12).color(detail.accent),
+        text(format!("{}: {}", s.viz_drawer_title, detail.title)).size(13.5).color(INK_PRIMARY).width(Length::Fill),
     ]
-    .spacing(8)
+    .spacing(6)
     .align_y(Alignment::Center);
     if detail.has_estimated {
         header = header.push(container(text(s.label_est_badge).size(10).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 6]).style(badge_style(ESTIMATE_AMBER)));
@@ -261,68 +261,69 @@ pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool,
         header = header.push(container(text(s.label_moved_badge).size(10).font(Font::MONOSPACE).color(SELECTION_BLUE)).padding([2, 6]).style(badge_style(SELECTION_BLUE)));
     }
     header = header
-        .push(space::horizontal())
-        .push(text(format_signed_bytes(detail.net_delta_bytes)).size(15).font(Font::MONOSPACE).color(delta_color(detail.net_delta_bytes)))
-        .push(button(text(s.viz_close).size(11)).padding([4, 10]).style(nav_button(false)).on_press(Message::CloseInspectDrawer));
-    let mut body = column![header].spacing(8).width(Length::Fill);
+        .push(text(format_signed_bytes(detail.net_delta_bytes)).size(13.5).font(Font::MONOSPACE).color(delta_color(detail.net_delta_bytes)))
+        .push(button(text(s.viz_close).size(11)).padding([3, 9]).style(nav_button(false)).on_press(Message::CloseInspectDrawer));
+    let mut details = column![].spacing(6).width(Length::Fill);
     if let Some(p) = &detail.path {
-        body = body.push(text(p.clone()).size(12).font(Font::MONOSPACE).color(INK_MUTED));
+        details = details.push(text(p.clone()).size(11.5).font(Font::MONOSPACE).color(INK_MUTED));
     }
-    body = body.push(container(text(detail.safe_hint).size(12).color(INK_PRIMARY)).padding([8, 12]).width(Length::Fill).style(strip_style));
+    details = details.push(container(text(detail.safe_hint).size(11.5).color(INK_PRIMARY)).padding([6, 10]).width(Length::Fill).style(strip_style));
     if !detail.top_subpaths.is_empty() {
-        let mut sub_col = column![text(s.root_cause_paths_label).size(12).color(INK_MUTED)].spacing(3);
+        let mut sub_col = column![text(s.root_cause_paths_label).size(11.5).color(INK_MUTED)].spacing(3);
         for (sp, d) in detail.top_subpaths {
             sub_col = sub_col.push(
                 row![
-                    text(sp).size(11).font(Font::MONOSPACE).color(INK_PRIMARY),
-                    space::horizontal(),
+                    text(sp).size(11).font(Font::MONOSPACE).color(INK_PRIMARY).width(Length::Fill),
                     text(format_signed_bytes(d)).size(11).font(Font::MONOSPACE).color(delta_color(d)),
                 ]
-                .spacing(10),
+                .spacing(8),
             );
         }
-        body = body.push(sub_col);
+        details = details.push(sub_col);
     }
     if !detail.notable_files.is_empty() {
-        let mut file_col = column![text(s.inspector_top_files).size(12).color(INK_MUTED)].spacing(3);
+        let mut file_col = column![text(s.inspector_top_files).size(11.5).color(INK_MUTED)].spacing(3);
         for ev in detail.notable_files {
             let (tag, col) = file_event_badge(ev.event_kind);
             file_col = file_col.push(
                 row![
                     container(text(tag).size(9).font(Font::MONOSPACE).color(col)).padding([1, 5]).style(badge_style(col)),
-                    text(ev.file_name).size(11).font(Font::MONOSPACE).color(INK_PRIMARY),
-                    space::horizontal(),
+                    text(ev.file_name).size(11).font(Font::MONOSPACE).color(INK_PRIMARY).width(Length::Fill),
                     text(format_signed_bytes(ev.delta_bytes)).size(11).font(Font::MONOSPACE).color(delta_color(ev.delta_bytes)),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
             );
         }
-        body = body.push(file_col);
+        details = details.push(file_col);
     }
+    let scroll_details = scrollable(container(details).padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Length::Fill))
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+        .height(Length::Fill);
+    let mut card = column![header, scroll_details].spacing(8).width(Length::Fill).height(Length::Fill);
     if let Some(p) = detail.path {
         let ignore_pattern = if detail.is_file { p.clone() } else { folder_ignore_pattern(&p) };
         let mut actions = row![
-            button(text(s.btn_open_explorer).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::OpenInExplorer(p.clone())),
-            button(text(s.btn_copy_path).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::CopyPath(p.clone())),
-            button(text(s.btn_ignore).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::IgnorePath(ignore_pattern)),
+            button(text(s.btn_open_explorer).size(11)).padding([4, 7]).style(nav_button(false)).on_press(Message::OpenInExplorer(p.clone())),
+            button(text(s.btn_copy_path).size(11)).padding([4, 7]).style(nav_button(false)).on_press(Message::CopyPath(p.clone())),
+            button(text(s.btn_ignore).size(11)).padding([4, 7]).style(nav_button(false)).on_press(Message::IgnorePath(ignore_pattern)),
             space::horizontal(),
         ]
-        .spacing(8)
+        .spacing(5)
         .align_y(Alignment::Center);
         if can_drill_into {
-            actions = actions.push(button(text(format!("{} →", s.btn_drill_into)).size(12)).padding([5, 10]).style(nav_button(false)).on_press(Message::DrillDownFolder(p.clone())));
+            actions = actions.push(button(text(format!("{} →", s.btn_drill_into)).size(11)).padding([4, 7]).style(nav_button(false)).on_press(Message::DrillDownFolder(p.clone())));
         }
         if detail.has_estimated {
-            let mut confirm_btn = button(text(if is_confirming { s.btn_confirming } else { s.btn_confirm_exact }).size(12)).padding([5, 10]).style(amber_button);
+            let mut confirm_btn = button(text(if is_confirming { s.btn_confirming } else { s.btn_confirm_exact }).size(11)).padding([4, 7]).style(amber_button);
             if !is_confirming {
                 confirm_btn = confirm_btn.on_press(Message::TriggerConfirm { drive: detail.drive, path: Some(p) });
             }
             actions = actions.push(confirm_btn);
         }
-        body = body.push(actions);
+        card = card.push(actions);
     }
-    container(body).padding(14).width(Length::Fill).style(panel_style).into()
+    container(card).padding(12).width(Length::FillPortion(47)).height(Length::Fill).style(panel_style).into()
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use crate::ipc_client::{
     classify_snapshot_result, classify_status_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient,
     ServiceClient, ServiceSnapshot,
 };
-use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_panel_loading};
+use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_panel_loading, StatusStripProps};
 use crate::root_cause_view::{
     resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
 };
@@ -17,7 +17,7 @@ use crate::theme::{
     divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme,
     strip_style, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
-use crate::timeline::{view_estimated_banner, view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode};
+use crate::timeline::{view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode};
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
 use iced::clipboard;
@@ -971,7 +971,7 @@ impl SpaceMeterApp {
             ConnectionState::Connected => self.view_connected_dashboard(s),
         };
         let footer = self.view_bottom_status_bar(s);
-        let layout = column![main_area, footer].spacing(8).padding([12, 16]).width(Length::Fill).height(Length::Fill);
+        let layout = column![main_area, footer].spacing(6).padding([8, 14]).width(Length::Fill).height(Length::Fill);
         container(layout).width(Length::Fill).height(Length::Fill).into()
     }
 
@@ -999,7 +999,7 @@ impl SpaceMeterApp {
         };
         let top_bar = self.view_top_bar(status, s);
         if self.active_view == ActiveView::Settings {
-            let settings_panel = scrollable(view_settings(SettingsViewProps {
+            let settings_body = container(view_settings(SettingsViewProps {
                 draft: &self.settings_draft,
                 available_drives: &self.available_drives,
                 ignore_rules: &self.ignore_rules,
@@ -1007,8 +1007,12 @@ impl SpaceMeterApp {
                 notice: self.status_notice.as_deref(),
                 saving_system: self.saving_system_settings,
             }))
-            .height(Length::Fill);
-            return column![top_bar, settings_panel].spacing(12).width(Length::Fill).height(Length::Fill).into();
+            .padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 })
+            .width(Length::Fill);
+            let settings_panel = scrollable(settings_body)
+                .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+                .height(Length::Fill);
+            return column![top_bar, settings_panel].spacing(10).width(Length::Fill).height(Length::Fill).into();
         }
         let drive = self.selected_drive.as_deref().unwrap_or("C:");
         let has_gap = self.folder_level.as_ref().is_some_and(|r| !r.resync_gaps.is_empty())
@@ -1042,34 +1046,38 @@ impl SpaceMeterApp {
             matcher: &self.matcher,
             lang: self.language,
         });
-        let treemap_panel = view_delta_treemap_panel(DeltaTreemapProps {
-            drive,
-            current_path: &self.current_path,
-            report: self.interval_report.as_ref(),
-            is_single_point,
-            is_loading: self.is_loading_interval || self.is_syncing,
-            loading_phase: self.loading_phase,
-            selected_path,
-            lang: self.language,
-        });
-        let split_lower = row![tree_panel, treemap_panel].spacing(12).width(Length::Fill);
-        let sync_ts = self.active_volume().map(|v| v.last_sync_ts).unwrap_or(0);
-        let sync_info = format!("({}: {})", s.label_last_sync, format_relative_ts(sync_ts, self.now_ts, self.language));
-        let status_strip = view_fixed_status_strip(self.loading_message(), s.loading_ready, sync_info, self.loading_phase);
-        let mut body = column![top_bar, status_strip, line_chart].spacing(10).width(Length::Fill);
-        if self.has_unconfirmed_estimates() {
-            body = body.push(view_estimated_banner(drive.to_string(), self.is_confirming, self.language));
-        }
-        body = body.push(split_lower);
-        if let Some(target) = &self.inspected_target {
+        let right_lower_panel: Element<'a, Message> = if let Some(target) = &self.inspected_target {
             let scoped = self.folder_level.as_ref().map(|r| r.window_files.as_slice());
             let detail = resolve_root_cause_detail(target, self.interval_report.as_ref(), scoped, &self.matcher, self.language);
             let can_drill = match target {
                 InspectedTarget::Folder { path, .. } => !detail.is_file && !path.eq_ignore_ascii_case(&self.current_path),
             };
-            body = body.push(view_root_cause_drawer(detail, can_drill, self.is_confirming, self.language));
-        }
-        scrollable(body).height(Length::Fill).into()
+            view_root_cause_drawer(detail, can_drill, self.is_confirming, self.language)
+        } else {
+            view_delta_treemap_panel(DeltaTreemapProps {
+                drive,
+                current_path: &self.current_path,
+                report: self.interval_report.as_ref(),
+                is_single_point,
+                is_loading: self.is_loading_interval || self.is_syncing,
+                loading_phase: self.loading_phase,
+                selected_path,
+                lang: self.language,
+            })
+        };
+        let split_lower = row![tree_panel, right_lower_panel].spacing(10).width(Length::Fill).height(Length::FillPortion(44));
+        let sync_ts = self.active_volume().map(|v| v.last_sync_ts).unwrap_or(0);
+        let sync_info = format!("({}: {})", s.label_last_sync, format_relative_ts(sync_ts, self.now_ts, self.language));
+        let confirm_drive = self.has_unconfirmed_estimates().then(|| drive.to_string());
+        let status_strip = view_fixed_status_strip(StatusStripProps {
+            loading_label: self.loading_message(),
+            confirm_drive,
+            is_confirming: self.is_confirming,
+            last_sync_info: sync_info,
+            phase: self.loading_phase,
+            lang: self.language,
+        });
+        column![top_bar, status_strip, line_chart, split_lower].spacing(8).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn view_top_bar<'a>(&'a self, status: &'a ServiceStatusDto, s: &'static crate::i18n::Strings) -> Element<'a, Message> {

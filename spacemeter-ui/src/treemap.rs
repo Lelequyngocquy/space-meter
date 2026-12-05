@@ -2,7 +2,6 @@ use crate::app::Message;
 use crate::format::format_signed_bytes;
 use crate::i18n::strings;
 use crate::loading::view_panel_loading;
-use crate::tree_view::COMPACT_DELTA_PANEL_HEIGHT;
 use crate::theme::{
     panel_style, CANVAS_BG, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
     SURFACE,
@@ -257,10 +256,10 @@ pub fn view_delta_treemap_panel<'a>(props: DeltaTreemapProps<'a>) -> Element<'a,
         .align_y(Alignment::Center),
     )
     .center_x(Length::Fill);
-    container(column![title, body, legend].spacing(10).width(Length::Fill).height(Length::Fill))
-        .padding(14)
+    container(column![title, body, legend].spacing(8).width(Length::Fill).height(Length::Fill))
+        .padding(12)
         .width(Length::FillPortion(47))
-        .height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT))
+        .height(Length::Fill)
         .style(panel_style)
         .into()
 }

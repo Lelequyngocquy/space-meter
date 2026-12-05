@@ -3,8 +3,8 @@ use crate::format::{format_bytes, format_clock_hm, format_duration_human, format
 use crate::i18n::strings;
 use crate::loading::view_panel_loading;
 use crate::theme::{
-    amber_banner_style, amber_button, badge_style, nav_button, panel_style, series_color, BORDER, CANVAS_BG,
-    ESTIMATE_AMBER, INK_MUTED, INK_PRIMARY, SELECTION_BLUE, SURFACE, SURFACE_ELEVATED,
+    badge_style, nav_button, panel_style, series_color, BORDER, CANVAS_BG, ESTIMATE_AMBER, INK_MUTED, INK_PRIMARY,
+    SELECTION_BLUE, SURFACE, SURFACE_ELEVATED,
 };
 use iced::border::Radius;
 use iced::mouse;
@@ -729,7 +729,7 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
     let body: Element<'a, Message> = if props.is_loading && props.level_report.is_none() {
         container(view_panel_loading(s.loading_timeline, props.loading_phase))
             .width(Length::Fill)
-            .height(Length::Fixed(HERO_CANVAS_HEIGHT))
+            .height(Length::Fill)
             .into()
     } else {
         Canvas::new(MultiLineStorageChart {
@@ -743,40 +743,16 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
             lang: props.lang,
         })
         .width(Length::Fill)
-        .height(Length::Fixed(HERO_CANVAS_HEIGHT))
+        .height(Length::Fill)
         .into()
     };
     let nav_bar = scrollable(breadcrumb_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
-    let mut col = column![header, nav_bar, body].spacing(6).width(Length::Fill);
+    let mut col = column![header, nav_bar, body].spacing(5).width(Length::Fill).height(Length::Fill);
     if !series_vec.is_empty() {
         let legend_scroll = scrollable(legend_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
         col = col.push(legend_scroll);
     }
-    container(col).padding([12, 16]).width(Length::Fill).style(panel_style).into()
-}
-
-/// Renders the prominent amber confirmation strip whenever the active interval contains `~Est` entries.
-pub fn view_estimated_banner<'a>(drive: String, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
-    let s = strings(lang);
-    let btn_label = if is_confirming { s.btn_confirming } else { s.btn_confirm_exact };
-    let mut confirm_btn = button(text(btn_label).size(12)).padding([6, 12]).style(amber_button);
-    if !is_confirming {
-        confirm_btn = confirm_btn.on_press(Message::TriggerConfirm { drive, path: None });
-    }
-    container(
-        row![
-            container(text(s.label_est_badge).size(11).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 6]).style(badge_style(ESTIMATE_AMBER)),
-            text(s.label_estimated_banner).size(13).color(INK_PRIMARY),
-            space::horizontal(),
-            confirm_btn,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 14])
-    .width(Length::Fill)
-    .style(amber_banner_style)
-    .into()
+    container(col).padding([10, 14]).width(Length::Fill).height(Length::FillPortion(56)).style(panel_style).into()
 }
 
 /// Returns true when segment `(idx - 1 -> idx)` is flat (no size or delta change).

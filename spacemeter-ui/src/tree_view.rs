@@ -152,14 +152,14 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
         text(s.tree_col_root_cause).size(11).color(INK_MUTED).width(Length::Fixed(142.0)),
     ]
     .spacing(8)
-    .padding([4, 6]);
+    .padding(iced::Padding { top: 4.0, right: 14.0, bottom: 4.0, left: 6.0 });
     let sep = container(space::horizontal()).height(Length::Fixed(1.0)).width(Length::Fill).style(divider_style);
     if props.is_single_point {
         let hint = container(text(s.fallback_single_point_hint).size(12).color(INK_MUTED)).padding(12).center_x(Length::Fill).center_y(Length::Fill);
-        return container(column![header_bar, col_headers, sep, hint].spacing(8).width(Length::Fill).height(Length::Fill))
-            .padding(14)
+        return container(column![header_bar, col_headers, sep, hint].spacing(6).width(Length::Fill).height(Length::Fill))
+            .padding(12)
             .width(Length::FillPortion(53))
-            .height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT))
+            .height(Length::Fill)
             .style(panel_style)
             .into();
     }
@@ -169,10 +169,10 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
         } else {
             container(text(s.label_no_changes).size(12).color(INK_MUTED)).center_x(Length::Fill).center_y(Length::Fill).into()
         };
-        return container(column![header_bar, col_headers, sep, placeholder].spacing(8).width(Length::Fill).height(Length::Fill))
-            .padding(14)
+        return container(column![header_bar, col_headers, sep, placeholder].spacing(6).width(Length::Fill).height(Length::Fill))
+            .padding(12)
             .width(Length::FillPortion(53))
-            .height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT))
+            .height(Length::Fill)
             .style(panel_style)
             .into();
     };
@@ -252,8 +252,11 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             );
         }
     }
-    let content = column![header_bar, col_headers, sep, scrollable(body).height(Length::Fill)].spacing(6).width(Length::Fill).height(Length::Fill);
-    container(content).padding(14).width(Length::FillPortion(53)).height(Length::Fixed(COMPACT_DELTA_PANEL_HEIGHT)).style(panel_style).into()
+    let scroll_rows = scrollable(container(body).padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Length::Fill))
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+        .height(Length::Fill);
+    let content = column![header_bar, col_headers, sep, scroll_rows].spacing(5).width(Length::Fill).height(Length::Fill);
+    container(content).padding(12).width(Length::FillPortion(53)).height(Length::Fill).style(panel_style).into()
 }
 
 fn mini_pill_bar<'a>(fraction: f32, fill_color: Color, track_w: f32) -> Element<'a, Message> {
