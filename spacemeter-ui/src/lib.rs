@@ -21,9 +21,10 @@ pub use root_cause_view::{
 };
 pub use settings_view::{validate_rules_toml, SettingsDraft};
 pub use timeline::{
-    build_breadcrumb_segments, build_chart_series, compute_positive_y_ceiling, hit_test_series_line, index_to_x,
-    is_drillable_series, norm_to_y_value, selection_net_delta, x_to_nearest_index, y_value_to_norm, IndexSelection,
-    TimelinePreset, YScaleMode, HERO_CANVAS_HEIGHT, LINE_CLICK_HIT_RADIUS_PX,
+    all_level_series_paths, build_breadcrumb_segments, build_chart_series, compute_positive_y_ceiling,
+    hit_test_series_line, index_to_x, is_drillable_series, is_series_hidden, norm_to_y_value, selection_net_delta,
+    x_to_nearest_index, y_value_to_norm, IndexSelection, TimelinePreset, YScaleMode, HERO_CANVAS_HEIGHT,
+    LINE_CLICK_HIT_RADIUS_PX,
 };
 pub use tree_view::{
     build_level_rows, ChangedLevelRow, LevelBuildConfig, TreeSortMode, COMPACT_DELTA_PANEL_HEIGHT,

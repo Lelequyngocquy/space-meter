@@ -40,4 +40,8 @@ impl VolumeBackend for NtfsBackend {
     fn query_allocated_size(&self, drive_letter: &str, frn: Frn) -> Result<Option<(u64, u16)>> {
         mft::query_file_allocated_by_frn(drive_letter, frn)
     }
+
+    fn query_allocated_sizes_batch(&self, drive_letter: &str, frns: &[Frn]) -> Result<Vec<Option<(u64, u16)>>> {
+        mft::query_files_allocated_batch(drive_letter, frns)
+    }
 }

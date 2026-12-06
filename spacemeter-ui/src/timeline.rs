@@ -3,25 +3,26 @@ use crate::format::{format_bytes, format_clock_hm, format_duration_human, format
 use crate::i18n::strings;
 use crate::loading::view_panel_loading;
 use crate::theme::{
-    amber_banner_style, amber_button, badge_style, nav_button, panel_style, series_color, BORDER, CANVAS_BG,
-    ESTIMATE_AMBER, INK_MUTED, INK_PRIMARY, SELECTION_BLUE, SURFACE, SURFACE_ELEVATED,
+    badge_style, nav_button, panel_style, series_color, BORDER, CANVAS_BG, ESTIMATE_AMBER, INK_MUTED, INK_PRIMARY,
+    SELECTION_BLUE, SURFACE, SURFACE_ELEVATED,
 };
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Path, Stroke, Text};
-use iced::widget::{button, column, container, row, scrollable, space, text};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, space, text, tooltip};
 use iced::{Alignment, Background, Border, Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Shadow, Size, Theme};
 use spacemeter_core::{
-    build_grid_timestamps, level_depth, normalize_level_path, AppLanguage, FolderLevelReport, FolderSeriesDto,
-    LevelEntryKind, QueryRange,
+    build_grid_timestamps, is_deleted_level_entry, level_depth, normalize_level_path, AppLanguage,
+    FolderLevelReport, FolderSeriesDto, LevelEntryKind, QueryRange,
 };
 use std::collections::HashSet;
 use std::fmt;
 
 const PAD_LEFT: f32 = 68.0;
 const PAD_RIGHT: f32 = 18.0;
-const PAD_TOP: f32 = 28.0;
-const PAD_BOTTOM: f32 = 26.0;
+const PAD_TOP: f32 = 36.0;
+const PAD_BOTTOM: f32 = 46.0;
+const SEL_OUTSET_Y: f32 = 12.0;
 const KIB_F64: f64 = 1024.0;
 const MIB_F64: f64 = 1_048_576.0;
 const GIB_F64: f64 = 1_073_741_824.0;
@@ -39,6 +40,7 @@ pub const LINE_CLICK_HIT_RADIUS_PX: f32 = 12.0;
 const DRAG_CLICK_THRESHOLD_PX: f32 = 6.0;
 const FLAT_SEGMENT_ALPHA: f32 = 0.28;
 const FLAT_SEGMENT_HOVER_ALPHA: f32 = 0.55;
+const SELECTION_FRAME_ALPHA: f32 = 0.45;
 
 /// Predefined quick-select intervals defining the Hero chart span and discrete X-axis grid density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +154,7 @@ pub fn compute_positive_y_ceiling<'a>(
 ) -> u64 {
     let mut max_bytes = 0u64;
     for item in series {
-        if hidden.contains(&item.path) {
+        if is_series_hidden(hidden, &item.path) {
             continue;
         }
         if let Some(&line_max) = item.point_sizes.iter().max() {
@@ -232,7 +234,7 @@ pub fn selection_net_delta(series: &[FolderSeriesDto], hidden: &HashSet<String>,
     }
     let mut total = 0i64;
     for item in series {
-        if hidden.contains(&item.path) || item.point_sizes.len() <= sel.x2 {
+        if is_series_hidden(hidden, &item.path) || item.point_sizes.len() <= sel.x2 {
             continue;
         }
         let d = (item.point_sizes[sel.x2] as i128) - (item.point_sizes[sel.x1] as i128);
@@ -379,9 +381,10 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), SURFACE);
         let n = self.point_timestamps.len().max(2);
-        let plot_w = (bounds.width - PAD_LEFT - PAD_RIGHT).max(40.0);
-        let plot_h = (bounds.height - PAD_TOP - PAD_BOTTOM).max(40.0);
-        let plot_bottom = PAD_TOP + plot_h;
+        let (plot_w, plot_h, plot_bottom) = plot_bounds(bounds.size());
+        let sel_top = PAD_TOP - SEL_OUTSET_Y;
+        let sel_bottom = plot_bottom + SEL_OUTSET_Y;
+        let sel_h = plot_h + SEL_OUTSET_Y * 2.0;
         let ceiling_bytes = compute_positive_y_ceiling(&self.series, &self.hidden_series);
         let y_to_px = |bytes: u64| -> f32 {
             let norm = y_value_to_norm(bytes, ceiling_bytes, self.scale_mode);
@@ -409,7 +412,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 let tick_str = if span_secs > 90_000 { format_short_datetime(ts) } else { format_clock_hm(ts) };
                 let approx_half = tick_str.len() as f32 * 3.1;
                 let tx = (gx - approx_half).clamp(PAD_LEFT, (PAD_LEFT + plot_w - approx_half * 2.0).max(PAD_LEFT));
-                frame.fill_text(Text { content: tick_str, position: Point::new(tx, plot_bottom + 7.0), color: INK_MUTED, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
+                frame.fill_text(Text { content: tick_str, position: Point::new(tx, plot_bottom + 27.0), color: INK_MUTED, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
             }
         }
         let hovered_line = cursor
@@ -418,7 +421,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             .and_then(|pos| hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), pos, self.scale_mode).map(|(c, item, sz)| (pos, c, item, sz)));
         let mut visible_drawn = 0usize;
         for (idx, item) in self.series.iter().enumerate() {
-            if self.hidden_series.contains(&item.path) || item.point_sizes.len() < 2 {
+            if is_series_hidden(&self.hidden_series, &item.path) || item.point_sizes.len() < 2 {
                 continue;
             }
             visible_drawn += 1;
@@ -459,39 +462,41 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         let sel_x1 = PAD_LEFT + index_to_x(active_sel.x2, n, plot_w);
         let t1 = self.point_timestamps.get(active_sel.x1).copied().unwrap_or(0);
         let t2 = self.point_timestamps.get(active_sel.x2).copied().unwrap_or(t1);
+        let sel_overlay_col = Color { a: SELECTION_FRAME_ALPHA, ..SELECTION_BLUE };
+        let handle_grip_col = Color { a: 0.55, ..CANVAS_BG };
         if active_sel.is_single_point() {
-            frame.stroke(&Path::line(Point::new(sel_x0, PAD_TOP + 2.0), Point::new(sel_x0, plot_bottom - 2.0)), Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
+            frame.stroke(&Path::line(Point::new(sel_x0, sel_top), Point::new(sel_x0, sel_bottom)), Stroke::default().with_color(sel_overlay_col).with_width(1.8));
             let handle_y = PAD_TOP + plot_h * 0.5 - 14.0;
             let pill = Path::rounded_rectangle(Point::new(sel_x0 - 4.0, handle_y), Size::new(8.0, 28.0), Radius::from(4.0));
-            frame.fill(&pill, SELECTION_BLUE);
+            frame.fill(&pill, sel_overlay_col);
             let badge = format!("x1 = x2 @ {} | Δ = 0 GB", format_short_datetime(t1));
             let bw = (badge.chars().count() as f32 * 6.5 + 16.0).min(plot_w - 8.0);
             let bx = (sel_x0 - bw * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - bw - 4.0).max(PAD_LEFT + 4.0));
-            frame.fill(&Path::rounded_rectangle(Point::new(bx, PAD_TOP - 11.0), Size::new(bw, 20.0), Radius::from(5.0)), SELECTION_BLUE);
-            frame.fill_text(Text { content: badge, position: Point::new(bx + 8.0, PAD_TOP - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
+            frame.fill(&Path::rounded_rectangle(Point::new(bx, sel_top - 10.0), Size::new(bw, 18.0), Radius::from(5.0)), SELECTION_BLUE);
+            frame.fill_text(Text { content: badge, position: Point::new(bx + 8.0, sel_top - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
         } else {
             let sel_w = (sel_x1 - sel_x0).max(8.0);
-            let frame_rect = Path::rounded_rectangle(Point::new(sel_x0, PAD_TOP + 2.0), Size::new(sel_w, plot_h - 4.0), Radius::from(7.0));
-            frame.stroke(&frame_rect, Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
+            let frame_rect = Path::rounded_rectangle(Point::new(sel_x0, sel_top), Size::new(sel_w, sel_h), Radius::from(7.0));
+            frame.stroke(&frame_rect, Stroke::default().with_color(sel_overlay_col).with_width(1.8));
             for hx in [sel_x0, sel_x1] {
                 let handle_y = PAD_TOP + plot_h * 0.5 - 14.0;
                 let pill = Path::rounded_rectangle(Point::new(hx - 4.0, handle_y), Size::new(8.0, 28.0), Radius::from(4.0));
-                frame.fill(&pill, SELECTION_BLUE);
-                frame.stroke(&Path::line(Point::new(hx - 1.2, handle_y + 7.0), Point::new(hx - 1.2, handle_y + 21.0)), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
-                frame.stroke(&Path::line(Point::new(hx + 1.2, handle_y + 7.0), Point::new(hx + 1.2, handle_y + 21.0)), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
+                frame.fill(&pill, sel_overlay_col);
+                frame.stroke(&Path::line(Point::new(hx - 1.2, handle_y + 7.0), Point::new(hx - 1.2, handle_y + 21.0)), Stroke::default().with_color(handle_grip_col).with_width(1.0));
+                frame.stroke(&Path::line(Point::new(hx + 1.2, handle_y + 7.0), Point::new(hx + 1.2, handle_y + 21.0)), Stroke::default().with_color(handle_grip_col).with_width(1.0));
             }
             let sel_dur = format_duration_human(t2 - t1);
             let sel_net = selection_net_delta(&self.series, &self.hidden_series, active_sel);
             let top_badge_text = format!("{}: {} | {}: {}", s.chart_selected_period, sel_dur, s.chart_net_delta, format_signed_bytes(sel_net));
             let top_w = (top_badge_text.chars().count() as f32 * 6.5 + 18.0).min(plot_w - 8.0);
             let top_x = (sel_x0 + (sel_w - top_w) * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - top_w - 4.0).max(PAD_LEFT + 4.0));
-            frame.fill(&Path::rounded_rectangle(Point::new(top_x, PAD_TOP - 11.0), Size::new(top_w, 20.0), Radius::from(5.0)), SELECTION_BLUE);
-            frame.fill_text(Text { content: top_badge_text, position: Point::new(top_x + 9.0, PAD_TOP - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
+            frame.fill(&Path::rounded_rectangle(Point::new(top_x, sel_top - 10.0), Size::new(top_w, 18.0), Radius::from(5.0)), SELECTION_BLUE);
+            frame.fill_text(Text { content: top_badge_text, position: Point::new(top_x + 9.0, sel_top - 7.0), color: CANVAS_BG, size: iced::Pixels(10.5), font: Font::MONOSPACE, ..Text::default() });
             let bot_text = format!("[T1 === {} === T2 === {}]", format_short_datetime(t1), format_short_datetime(t2));
             let bot_w = (bot_text.chars().count() as f32 * 6.3 + 16.0).min(plot_w - 8.0);
             let bot_x = (sel_x0 + (sel_w - bot_w) * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - bot_w - 4.0).max(PAD_LEFT + 4.0));
-            frame.fill(&Path::rounded_rectangle(Point::new(bot_x, plot_bottom - 12.0), Size::new(bot_w, 20.0), Radius::from(5.0)), SELECTION_BLUE);
-            frame.fill_text(Text { content: bot_text, position: Point::new(bot_x + 8.0, plot_bottom - 8.0), color: CANVAS_BG, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
+            frame.fill(&Path::rounded_rectangle(Point::new(bot_x, sel_bottom - 7.0), Size::new(bot_w, 18.0), Radius::from(5.0)), SELECTION_BLUE);
+            frame.fill_text(Text { content: bot_text, position: Point::new(bot_x + 8.0, sel_bottom - 4.0), color: CANVAS_BG, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
         }
         if let Some((pos, best_col, best_series, sz)) = hovered_line {
             let hover_idx = x_to_nearest_index(pos.x - PAD_LEFT, n, plot_w);
@@ -499,10 +504,15 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             frame.stroke(&Path::line(Point::new(hx, PAD_TOP), Point::new(hx, plot_bottom)), Stroke::default().with_color(Color::from_rgba(0.90, 0.93, 0.95, 0.28)).with_width(1.0));
             let h_ts = self.point_timestamps.get(hover_idx).copied().unwrap_or(0);
             let name = series_display_label(best_series, &self.current_path, s.label_direct_files);
-            let tip = if is_drillable_series(best_series, &self.current_path) {
-                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_line_hint)
+            let sz_text = if is_deleted_level_entry(best_series.current_size_bytes, best_series.net_delta_bytes, best_series.entry_kind) && sz == 0 {
+                format!("0 MB ({})", s.label_deleted_status)
             } else {
-                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, format_bytes(sz), s.chart_click_file_hint)
+                format_bytes(sz)
+            };
+            let tip = if is_drillable_series(best_series, &self.current_path) {
+                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, sz_text, s.chart_click_line_hint)
+            } else {
+                format!("{} | {}: {} | {}", format_short_datetime(h_ts), name, sz_text, s.chart_click_file_hint)
             };
             let tw = (tip.chars().count() as f32 * 6.3 + 18.0).min(plot_w - 12.0);
             let tx = (hx + 10.0).min((PAD_LEFT + plot_w - tw - 4.0).max(PAD_LEFT + 4.0));
@@ -576,6 +586,12 @@ pub fn build_chart_series(level_report: Option<&FolderLevelReport>) -> Vec<Folde
     items
 }
 
+fn plot_bounds(bounds_size: Size) -> (f32, f32, f32) {
+    let plot_w = (bounds_size.width - PAD_LEFT - PAD_RIGHT).max(40.0);
+    let plot_h = (bounds_size.height - PAD_TOP - PAD_BOTTOM).max(40.0);
+    (plot_w, plot_h, PAD_TOP + plot_h)
+}
+
 /// Hit-tests drawn series polylines within `LINE_CLICK_HIT_RADIUS_PX`; returns `(color, series, nearest_point_bytes)`.
 pub fn hit_test_series_line<'a>(
     series: &'a [FolderSeriesDto],
@@ -585,10 +601,8 @@ pub fn hit_test_series_line<'a>(
     cursor_pos: Point,
     scale_mode: YScaleMode,
 ) -> Option<(Color, &'a FolderSeriesDto, u64)> {
-    let plot_w = (bounds_size.width - PAD_LEFT - PAD_RIGHT).max(40.0);
-    let plot_h = (bounds_size.height - PAD_TOP - PAD_BOTTOM).max(40.0);
-    let plot_bottom = PAD_TOP + plot_h;
-    if cursor_pos.x < PAD_LEFT || cursor_pos.x > PAD_LEFT + plot_w || cursor_pos.y < PAD_TOP || cursor_pos.y > plot_bottom {
+    let (plot_w, plot_h, plot_bottom) = plot_bounds(bounds_size);
+    if cursor_pos.x < PAD_LEFT || cursor_pos.x > PAD_LEFT + plot_w || cursor_pos.y < PAD_TOP - 4.0 || cursor_pos.y > plot_bottom + 4.0 {
         return None;
     }
     let n = point_len.max(2);
@@ -596,7 +610,7 @@ pub fn hit_test_series_line<'a>(
     let hover_idx = x_to_nearest_index(cursor_pos.x - PAD_LEFT, n, plot_w);
     let mut best: Option<(f32, Color, &'a FolderSeriesDto, u64)> = None;
     for (idx, item) in series.iter().enumerate() {
-        if hidden.contains(&item.path) || item.point_sizes.len() < 2 {
+        if is_series_hidden(hidden, &item.path) || item.point_sizes.len() < 2 {
             continue;
         }
         let count = item.point_sizes.len().min(n);
@@ -636,21 +650,88 @@ fn series_display_label(item: &FolderSeriesDto, current_path: &str, direct_label
     item.path.rsplit('\\').find(|s| !s.is_empty()).unwrap_or(&item.path).to_string()
 }
 
-fn legend_chip_button(col: Color, visible: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+fn legend_chip_button(col: Color, visible: bool, isolated: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
+        let base_alpha = if isolated { 0.22 } else if visible { 0.13 } else { 0.0 };
         let bg = match status {
-            button::Status::Hovered => Color { a: if visible { 0.22 } else { 0.10 }, ..col },
-            _ => if visible { Color { a: 0.13, ..col } } else { SURFACE_ELEVATED },
+            button::Status::Hovered => Color { a: if visible { 0.28 } else { 0.10 }, ..col },
+            _ => if visible { Color { a: base_alpha, ..col } } else { SURFACE_ELEVATED },
         };
-        let border_col = if visible { Color { a: 0.55, ..col } } else { BORDER };
+        let border_col = if isolated { Color { a: 0.92, ..col } } else if visible { Color { a: 0.55, ..col } } else { BORDER };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: if visible { INK_PRIMARY } else { INK_MUTED },
-            border: Border { color: border_col, width: 1.0, radius: Radius::from(5.0) },
+            border: Border { color: border_col, width: if isolated { 1.4 } else { 1.0 }, radius: Radius::from(5.0) },
             shadow: Shadow::default(),
             snap: true,
         }
     }
+}
+
+fn legend_tooltip_style(accent: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        text_color: Some(INK_PRIMARY),
+        background: Some(Background::Color(Color::from_rgba(0.051, 0.067, 0.090, 0.96))),
+        border: Border { color: accent, width: 1.0, radius: Radius::from(6.0) },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Returns all unique level series paths (folders, direct files, and residual direct activity).
+pub fn all_level_series_paths(level_report: Option<&FolderLevelReport>) -> Vec<String> {
+    let Some(rep) = level_report else { return Vec::new(); };
+    let mut out: Vec<String> = rep.series.iter().map(|s| s.path.clone()).collect();
+    if let Some(ds) = &rep.direct_series {
+        if !out.iter().any(|p| p.eq_ignore_ascii_case(&ds.path)) {
+            out.push(ds.path.clone());
+        }
+    }
+    out
+}
+
+/// Returns true when `path` is hidden inside `hidden_series` (case-insensitive for NTFS paths).
+pub fn is_series_hidden(hidden_series: &HashSet<String>, path: &str) -> bool {
+    hidden_series.contains(path) || hidden_series.iter().any(|h| h.eq_ignore_ascii_case(path))
+}
+
+/// Returns true when `target_path` is visible while every other path in `all_paths` is hidden.
+pub fn is_series_isolated(hidden_series: &HashSet<String>, all_paths: &[String], target_path: &str) -> bool {
+    if all_paths.len() <= 1 || is_series_hidden(hidden_series, target_path) {
+        return false;
+    }
+    all_paths.iter().all(|p| p.eq_ignore_ascii_case(target_path) || is_series_hidden(hidden_series, p))
+}
+
+/// Toggles visibility of a single chart series on legend left-click.
+pub fn toggle_series_visibility(hidden_series: &mut HashSet<String>, target_path: &str) {
+    let existing: Vec<String> = hidden_series.iter().filter(|h| h.eq_ignore_ascii_case(target_path)).cloned().collect();
+    if existing.is_empty() {
+        hidden_series.insert(target_path.to_string());
+    } else {
+        for key in existing {
+            hidden_series.remove(&key);
+        }
+    }
+}
+
+/// Isolates `target_path` (hiding all other lines) on right-click, or restores all lines when already isolated.
+pub fn toggle_isolate_series(hidden_series: &mut HashSet<String>, all_paths: &[String], target_path: &str) {
+    if all_paths.len() <= 1 || is_series_isolated(hidden_series, all_paths, target_path) {
+        hidden_series.clear();
+        return;
+    }
+    hidden_series.clear();
+    for p in all_paths {
+        if p != target_path {
+            hidden_series.insert(p.clone());
+        }
+    }
+}
+
+/// Hides every chart series listed in `all_paths` so the user can selectively re-enable specific lines.
+pub fn hide_all_series(hidden_series: &mut HashSet<String>, all_paths: &[String]) {
+    hidden_series.extend(all_paths.iter().cloned());
 }
 
 /// Props passed into `view_timeline_panel` for the Hero Multi-Line Storage Chart card.
@@ -672,9 +753,15 @@ pub struct TimelinePanelProps<'a> {
 /// Renders the Hero Multi-Line Storage Chart with Breadcrumb/Back navigation, `Linear/Log`, and line toggles.
 pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
+    let series_vec = build_chart_series(props.level_report);
+    let all_paths = all_level_series_paths(props.level_report);
+    let any_visible = series_vec.iter().any(|it| !is_series_hidden(props.hidden_series, &it.path));
     let mut header = row![text(s.chart_timeline_title).size(13).color(INK_PRIMARY), space::horizontal()].spacing(6).align_y(Alignment::Center);
     if props.has_resync_gap {
         header = header.push(container(text(s.label_resync_gap).size(11).color(ESTIMATE_AMBER)).padding([2, 8]).style(badge_style(ESTIMATE_AMBER)));
+    }
+    if any_visible {
+        header = header.push(button(text(s.chart_hide_all_lines).size(10)).padding([2, 7]).style(nav_button(false)).on_press(Message::HideAllSeries));
     }
     if !props.hidden_series.is_empty() {
         header = header.push(button(text(s.chart_show_all_lines).size(10)).padding([2, 7]).style(nav_button(false)).on_press(Message::ShowAllSeries));
@@ -711,25 +798,35 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
         .map(|r| r.point_timestamps.clone())
         .filter(|v| v.len() >= 2)
         .unwrap_or_else(|| build_grid_timestamps(props.fallback_range, props.fallback_segments));
-    let series_vec = build_chart_series(props.level_report);
     let mut legend_row = row![].spacing(6).align_y(Alignment::Center);
     for (idx, item) in series_vec.iter().enumerate() {
-        let visible = !props.hidden_series.contains(&item.path);
+        let visible = !is_series_hidden(props.hidden_series, &item.path);
+        let isolated = is_series_isolated(props.hidden_series, &all_paths, &item.path);
         let col = series_color(idx);
         let name = series_display_label(item, props.current_path, s.label_direct_files);
         let glyph = if item.entry_kind == LevelEntryKind::Directory { "●" } else { "◆" };
-        let label = format!("{glyph} {} ({})", name, format_bytes(item.current_size_bytes));
-        legend_row = legend_row.push(
-            button(text(label).size(10.5).font(Font::MONOSPACE))
-                .padding([2, 7])
-                .style(legend_chip_button(col, visible))
-                .on_press(Message::ToggleSeriesVisibility(item.path.clone())),
-        );
+        let size_label = if is_deleted_level_entry(item.current_size_bytes, item.net_delta_bytes, item.entry_kind) {
+            s.label_deleted_status.to_string()
+        } else {
+            format_bytes(item.current_size_bytes)
+        };
+        let label = format!("{glyph} {} ({})", name, size_label);
+        let chip_btn = button(text(label).size(10.5).font(Font::MONOSPACE))
+            .padding([2, 7])
+            .style(legend_chip_button(col, visible, isolated))
+            .on_press(Message::ToggleSeriesVisibility(item.path.clone()));
+        let interactive_chip = mouse_area(chip_btn).on_right_press(Message::IsolateSeriesVisibility(item.path.clone()));
+        let tip_msg = if isolated { s.chart_legend_hint_isolated } else { s.chart_legend_hint };
+        let chip_with_tip = tooltip(interactive_chip, text(tip_msg).size(11).color(INK_PRIMARY), tooltip::Position::Top)
+            .padding(6.0)
+            .gap(6.0)
+            .style(legend_tooltip_style(col));
+        legend_row = legend_row.push(chip_with_tip);
     }
     let body: Element<'a, Message> = if props.is_loading && props.level_report.is_none() {
         container(view_panel_loading(s.loading_timeline, props.loading_phase))
             .width(Length::Fill)
-            .height(Length::Fixed(HERO_CANVAS_HEIGHT))
+            .height(Length::Fill)
             .into()
     } else {
         Canvas::new(MultiLineStorageChart {
@@ -743,40 +840,16 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
             lang: props.lang,
         })
         .width(Length::Fill)
-        .height(Length::Fixed(HERO_CANVAS_HEIGHT))
+        .height(Length::Fill)
         .into()
     };
     let nav_bar = scrollable(breadcrumb_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
-    let mut col = column![header, nav_bar, body].spacing(6).width(Length::Fill);
+    let mut col = column![header, nav_bar, body].spacing(5).width(Length::Fill).height(Length::Fill);
     if !series_vec.is_empty() {
         let legend_scroll = scrollable(legend_row).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
         col = col.push(legend_scroll);
     }
-    container(col).padding([12, 16]).width(Length::Fill).style(panel_style).into()
-}
-
-/// Renders the prominent amber confirmation strip whenever the active interval contains `~Est` entries.
-pub fn view_estimated_banner<'a>(drive: String, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
-    let s = strings(lang);
-    let btn_label = if is_confirming { s.btn_confirming } else { s.btn_confirm_exact };
-    let mut confirm_btn = button(text(btn_label).size(12)).padding([6, 12]).style(amber_button);
-    if !is_confirming {
-        confirm_btn = confirm_btn.on_press(Message::TriggerConfirm { drive, path: None });
-    }
-    container(
-        row![
-            container(text(s.label_est_badge).size(11).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 6]).style(badge_style(ESTIMATE_AMBER)),
-            text(s.label_estimated_banner).size(13).color(INK_PRIMARY),
-            space::horizontal(),
-            confirm_btn,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([8, 14])
-    .width(Length::Fill)
-    .style(amber_banner_style)
-    .into()
+    container(col).padding([10, 14]).width(Length::Fill).height(Length::FillPortion(56)).style(panel_style).into()
 }
 
 /// Returns true when segment `(idx - 1 -> idx)` is flat (no size or delta change).
@@ -894,8 +967,9 @@ mod tests {
         let crumbs = build_breadcrumb_segments("c:", r"C:\Users\dev");
         assert_eq!(crumbs, vec![(r"C:\".to_string(), r"C:\".to_string()), ("Users".to_string(), r"C:\Users".to_string()), ("dev".to_string(), r"C:\Users\dev".to_string())]);
         let ceiling = compute_positive_y_ceiling(&series, &HashSet::new());
-        let plot_w = 500.0 - PAD_LEFT - PAD_RIGHT;
-        let plot_h = HERO_CANVAS_HEIGHT - PAD_TOP - PAD_BOTTOM;
+        let (plot_w, plot_h, plot_bottom) = plot_bounds(Size::new(500.0, HERO_CANVAS_HEIGHT));
+        const { assert!(PAD_TOP - SEL_OUTSET_Y > 10.0); }
+        assert!(plot_bottom + SEL_OUTSET_Y + 12.0 <= HERO_CANVAS_HEIGHT);
         let docker_mid_x = PAD_LEFT + index_to_x(1, 4, plot_w);
         let docker_y = PAD_TOP + plot_h * (1.0 - y_value_to_norm(32 * gib, ceiling, YScaleMode::Linear));
         let (_, hit, _) = hit_test_series_line(&series, &HashSet::new(), 4, Size::new(500.0, HERO_CANVAS_HEIGHT), Point::new(docker_mid_x, docker_y), YScaleMode::Linear).unwrap();
@@ -970,5 +1044,29 @@ mod tests {
         assert_eq!(ranked[1].path, r"C:\pagefile.sys");
         assert_eq!(ranked[2].path, r"C:\Cargo");
         assert_eq!(ranked[3].entry_kind, LevelEntryKind::OtherDirectFiles);
+        let paths: Vec<String> = vec![r"C:\Docker".to_string(), r"C:\Cargo".to_string(), r"C:\pagefile.sys".to_string()];
+        let mut hidden = HashSet::new();
+        toggle_series_visibility(&mut hidden, &paths[1]);
+        assert_eq!(hidden, HashSet::from([r"C:\Cargo".to_string()]));
+        toggle_series_visibility(&mut hidden, &paths[1]);
+        assert!(hidden.is_empty());
+        toggle_isolate_series(&mut hidden, &paths, &paths[0]);
+        assert!(is_series_isolated(&hidden, &paths, &paths[0]));
+        assert_eq!(hidden, HashSet::from([r"C:\Cargo".to_string(), r"C:\pagefile.sys".to_string()]));
+        toggle_isolate_series(&mut hidden, &paths, &paths[1]);
+        assert!(is_series_isolated(&hidden, &paths, &paths[1]));
+        assert_eq!(hidden, HashSet::from([r"C:\Docker".to_string(), r"C:\pagefile.sys".to_string()]));
+        toggle_isolate_series(&mut hidden, &paths, &paths[1]);
+        assert!(hidden.is_empty());
+        let single_path = vec![r"C:\Only".to_string()];
+        toggle_series_visibility(&mut hidden, &single_path[0]);
+        assert!(hidden.contains(&single_path[0]));
+        toggle_isolate_series(&mut hidden, &single_path, &single_path[0]);
+        assert!(hidden.is_empty());
+        hide_all_series(&mut hidden, &paths);
+        assert_eq!(hidden.len(), 3);
+        toggle_series_visibility(&mut hidden, &paths[0]);
+        toggle_series_visibility(&mut hidden, &paths[2]);
+        assert_eq!(hidden, HashSet::from([r"C:\Cargo".to_string()]));
     }
 }

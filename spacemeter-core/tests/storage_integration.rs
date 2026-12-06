@@ -1,8 +1,8 @@
 use spacemeter_core::{
-    apply_level_patch, classify_under_parent, derive_level_interval_report, files_in_branch_interval, level_depth,
-    normalize_level_path, parent_level_path, selection_index_range, ClusterCount, EstimateStatus, FileEvent,
-    FileEventKind, FolderDelta, Frn, FrnEntry, LevelChildKind, LevelEntryKind, LevelPatchQuery, QueryRange, Storage,
-    SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
+    apply_level_patch, classify_under_parent, derive_level_interval_report, files_in_branch_interval,
+    is_deleted_level_entry, level_depth, normalize_level_path, parent_level_path, selection_index_range, ClusterCount,
+    EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, LevelChildKind, LevelEntryKind,
+    LevelPatchQuery, QueryRange, Storage, SyncCommitBatch, SyncKind, VolumeInfo, VolumeSnapshot,
 };
 use std::time::Instant;
 use tempfile::tempdir;
@@ -503,4 +503,55 @@ fn promotes_notable_direct_files_and_keeps_small_residual_in_other_direct_files(
     let residual = full.direct_series.as_ref().unwrap();
     assert_eq!(residual.entry_kind, LevelEntryKind::OtherDirectFiles);
     assert_eq!(residual.net_delta_bytes, small_bytes);
+}
+
+#[test]
+fn recovers_deleted_files_from_deleted_parent_dir_and_drops_series_to_zero() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let mib_c = (1_048_576 / 4096) as u32;
+    let mib = 1_048_576u64;
+    let baseline = vec![
+        FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(10), parent_frn: Frn(5), name: "Apps".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(11), parent_frn: Frn(10), name: "v158".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(100), parent_frn: Frn(11), name: "chrome.dll".to_string(), allocated_clusters: ClusterCount(300 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(101), parent_frn: Frn(11), name: "helper.dll".to_string(), allocated_clusters: ClusterCount(20 * mib_c), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+    ];
+    let vol_id = storage.replace_baseline(&sample_volume(), &baseline, &sample_snapshot(0, 1000, 0, 0, SyncKind::Scheduled)).unwrap();
+    let range = QueryRange::new(1000, 2000).unwrap();
+    let mut patched = storage.query_folder_level(vol_id, r"C:\Apps\v158", range, 2).unwrap();
+    assert!(patched.series.is_empty());
+    storage.commit_sync_batch(&SyncCommitBatch {
+        volume_id: vol_id,
+        journal_id: 9001,
+        new_last_usn: 2000,
+        sync_ts: 1500,
+        upserted_frns: vec![],
+        deleted_frns: vec![Frn(11), Frn(100), Frn(101)],
+        folder_deltas: vec![
+            FolderDelta { volume_id: vol_id, bucket_ts: 1500, tier: 0, dir_frn: Frn(11), path_hint: r"C:\Apps\v158".to_string(), delta_bytes: -(320 * mib as i64), moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+            FolderDelta { volume_id: vol_id, bucket_ts: 1500, tier: 0, dir_frn: Frn(10), path_hint: r"C:\Apps".to_string(), delta_bytes: -(320 * mib as i64), moved_bytes: 0, estimate_status: EstimateStatus::Exact, root_cause_id: None },
+        ],
+        file_events: vec![
+            FileEvent { volume_id: vol_id, bucket_ts: 1500, frn: Frn(100), parent_frn: Frn(11), file_name: "chrome.dll".to_string(), delta_bytes: -(300 * mib as i64), event_kind: FileEventKind::Delete, estimate_status: EstimateStatus::Exact },
+            FileEvent { volume_id: vol_id, bucket_ts: 1500, frn: Frn(101), parent_frn: Frn(11), file_name: "helper.dll".to_string(), delta_bytes: -(20 * mib as i64), event_kind: FileEventKind::Delete, estimate_status: EstimateStatus::Exact },
+        ],
+        snapshot: sample_snapshot(vol_id, 1500, -(320 * mib as i64), 0, SyncKind::Live),
+    }).unwrap();
+    let apps = storage.query_folder_level(vol_id, r"C:\Apps", range, 2).unwrap();
+    let v158 = apps.series.iter().find(|s| s.path == r"C:\Apps\v158").unwrap();
+    assert_eq!(v158.entry_kind, LevelEntryKind::Directory);
+    assert_eq!(v158.current_size_bytes, 0);
+    assert_eq!(v158.point_sizes, vec![320 * mib, 0, 0]);
+    assert!(is_deleted_level_entry(v158.current_size_bytes, v158.net_delta_bytes, v158.entry_kind));
+    let full = storage.query_folder_level(vol_id, r"C:\Apps\v158", range, 2).unwrap();
+    let chrome = full.series.iter().find(|s| s.path == r"C:\Apps\v158\chrome.dll").unwrap();
+    assert_eq!(chrome.entry_kind, LevelEntryKind::DirectFile);
+    assert_eq!(chrome.current_size_bytes, 0);
+    assert_eq!(chrome.net_delta_bytes, -(300 * mib as i64));
+    assert_eq!(chrome.point_sizes, vec![300 * mib, 0, 0]);
+    assert!(is_deleted_level_entry(chrome.current_size_bytes, chrome.net_delta_bytes, chrome.entry_kind));
+    let patch = storage.query_level_patch(vol_id, LevelPatchQuery { range, parent_path: r"C:\Apps\v158".to_string(), bucket_count: 2, since_delta_id: patched.cursor_delta_id, since_file_id: patched.cursor_file_id, since_snapshot_id: patched.cursor_snapshot_id }).unwrap();
+    assert!(apply_level_patch(&mut patched, &patch));
+    assert_eq!(patched.series, full.series);
 }

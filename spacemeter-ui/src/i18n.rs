@@ -20,9 +20,12 @@ pub struct Strings {
     pub chart_scale_linear: &'static str,
     pub chart_scale_log: &'static str,
     pub chart_show_all_lines: &'static str,
+    pub chart_hide_all_lines: &'static str,
     pub chart_no_changed_series: &'static str,
     pub chart_click_line_hint: &'static str,
     pub chart_click_file_hint: &'static str,
+    pub chart_legend_hint: &'static str,
+    pub chart_legend_hint_isolated: &'static str,
     pub btn_back_parent: &'static str,
     pub btn_drill_into: &'static str,
     pub label_direct_files: &'static str,
@@ -35,6 +38,7 @@ pub struct Strings {
     pub treemap_panel_title: &'static str,
     pub treemap_legend_red: &'static str,
     pub treemap_legend_green: &'static str,
+    pub treemap_legend_deleted: &'static str,
     pub treemap_legend_area: &'static str,
     pub footer_engine_active: &'static str,
     pub footer_engine_paused: &'static str,
@@ -62,6 +66,7 @@ pub struct Strings {
     pub status_offline_hint: &'static str,
     pub status_initial_scan_title: &'static str,
     pub status_initial_scan_body: &'static str,
+    pub status_auto_polling: &'static str,
     pub status_error_prefix: &'static str,
     pub label_last_sync: &'static str,
     pub label_never: &'static str,
@@ -73,6 +78,7 @@ pub struct Strings {
     pub label_resync_gap: &'static str,
     pub label_moved_badge: &'static str,
     pub label_est_badge: &'static str,
+    pub label_deleted_status: &'static str,
     pub label_no_changes: &'static str,
     pub root_cause_other_title: &'static str,
     pub root_cause_other_hint: &'static str,
@@ -122,9 +128,12 @@ const EN_STRINGS: Strings = Strings {
     chart_scale_linear: "Linear",
     chart_scale_log: "Log",
     chart_show_all_lines: "Show all",
+    chart_hide_all_lines: "Hide all",
     chart_no_changed_series: "No changed items in this level.",
     chart_click_line_hint: "Click line to drill down",
     chart_click_file_hint: "Click line to inspect file",
+    chart_legend_hint: "Left-click: hide/show · Right-click: isolate this line",
+    chart_legend_hint_isolated: "Left-click: hide/show · Right-click: show all lines",
     btn_back_parent: "Back",
     btn_drill_into: "Open inside",
     label_direct_files: "[Other direct files]",
@@ -137,6 +146,7 @@ const EN_STRINGS: Strings = Strings {
     treemap_panel_title: "Delta Treemap (Space Change %)",
     treemap_legend_red: "[Red] Growth",
     treemap_legend_green: "[Green] Reduction",
+    treemap_legend_deleted: "[Gray] Deleted",
     treemap_legend_area: "Area = |Change|",
     footer_engine_active: "USN Journal Engine: Active",
     footer_engine_paused: "USN Journal Engine: Paused",
@@ -164,6 +174,7 @@ const EN_STRINGS: Strings = Strings {
     status_offline_hint: "Run as Administrator: spacemeter-service.exe install && sc.exe start SpaceMeterService",
     status_initial_scan_title: "Building initial NTFS baseline",
     status_initial_scan_body: "SpaceMeterService is indexing fixed NTFS volumes at background I/O priority. Drives will appear automatically once the baseline commits.",
+    status_auto_polling: "Connected to service · refreshing every 2s",
     status_error_prefix: "Error",
     label_last_sync: "Last sync",
     label_never: "never",
@@ -175,6 +186,7 @@ const EN_STRINGS: Strings = Strings {
     label_resync_gap: "Resync gap detected in this interval",
     label_moved_badge: "Moved",
     label_est_badge: "~Est",
+    label_deleted_status: "Deleted",
     label_no_changes: "No measurable disk changes in this time window.",
     root_cause_other_title: "Other Folder Activity",
     root_cause_other_hint: "Click a branch on the Line Chart or open its folder level to inspect subfolders and files >= 1 MiB.",
@@ -224,9 +236,12 @@ const VI_STRINGS: Strings = Strings {
     chart_scale_linear: "Tuyến tính",
     chart_scale_log: "Log",
     chart_show_all_lines: "Hiện tất cả",
+    chart_hide_all_lines: "Ẩn tất cả",
     chart_no_changed_series: "Không có mục biến động ở cấp thư mục này.",
     chart_click_line_hint: "Nhấn vào nhánh để xem cấp con",
     chart_click_file_hint: "Nhấn vào đường để xem chi tiết tệp",
+    chart_legend_hint: "Chuột trái: ẩn/hiện đường này · Chuột phải: chỉ hiển thị đường này",
+    chart_legend_hint_isolated: "Chuột trái: ẩn/hiện đường này · Chuột phải: mở lại tất cả các đường",
     btn_back_parent: "Quay lại",
     btn_drill_into: "Vào thư mục",
     label_direct_files: "[Các tệp khác trực tiếp]",
@@ -239,6 +254,7 @@ const VI_STRINGS: Strings = Strings {
     treemap_panel_title: "Delta Treemap (% Biến động)",
     treemap_legend_red: "[Đỏ] Tăng thêm",
     treemap_legend_green: "[Xanh] Giảm bớt",
+    treemap_legend_deleted: "[Xám] Đã xóa",
     treemap_legend_area: "Diện tích = |Thay đổi|",
     footer_engine_active: "USN Journal Engine: Hoạt động",
     footer_engine_paused: "USN Journal Engine: Tạm dừng",
@@ -266,6 +282,7 @@ const VI_STRINGS: Strings = Strings {
     status_offline_hint: "Chạy PowerShell quyền Admin: spacemeter-service.exe install; sc.exe start SpaceMeterService",
     status_initial_scan_title: "Đang quét baseline NTFS lần đầu",
     status_initial_scan_body: "SpaceMeterService đang lập chỉ mục các ổ NTFS cố định ở mức ưu tiên I/O nền thấp. Dữ liệu ổ đĩa sẽ tự hiện ngay khi hoàn tất.",
+    status_auto_polling: "Đã kết nối service · tự động cập nhật mỗi 2 giây",
     status_error_prefix: "Lỗi",
     label_last_sync: "Đồng bộ gần nhất",
     label_never: "chưa có",
@@ -277,6 +294,7 @@ const VI_STRINGS: Strings = Strings {
     label_resync_gap: "Có khoảng đứt chuỗi đồng bộ (Resync Gap) trong khung thời gian này",
     label_moved_badge: "Đã di chuyển",
     label_est_badge: "~Ước lượng",
+    label_deleted_status: "Đã xóa",
     label_no_changes: "Không có biến động dung lượng đáng kể trong khung thời gian này.",
     root_cause_other_title: "Biến động thư mục khác",
     root_cause_other_hint: "Nhấn trực tiếp vào nhánh trên biểu đồ đường hoặc mở thư mục con để xem các tệp >= 1 MiB.",
@@ -342,8 +360,13 @@ mod tests {
         assert_eq!(en.chart_scale_log, "Log");
         assert_ne!(en.chart_scale_linear, vi.chart_scale_linear);
         assert_ne!(en.chart_show_all_lines, vi.chart_show_all_lines);
+        assert_ne!(en.chart_hide_all_lines, vi.chart_hide_all_lines);
+        assert_ne!(en.chart_legend_hint, vi.chart_legend_hint);
+        assert_ne!(en.chart_legend_hint_isolated, vi.chart_legend_hint_isolated);
         assert!(vi.btn_confirm_exact.contains("chính xác"));
         assert!(vi.status_offline_title.contains("Dịch vụ"));
+        assert!(!en.status_auto_polling.is_empty());
+        assert!(!vi.status_auto_polling.is_empty());
         assert_eq!(toggle_language(AppLanguage::Vi), AppLanguage::En);
         assert_eq!(toggle_language(AppLanguage::En), AppLanguage::Vi);
     }

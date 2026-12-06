@@ -35,6 +35,17 @@ impl ClusterCount {
         Ok(Self(raw))
     }
 
+    /// Converts Win32 `AllocationSize` to cluster units, treating NTFS resident files (`< cluster_size`) as zero data clusters.
+    pub fn from_ntfs_allocation(bytes: u64, cluster_size: u32) -> Result<Self> {
+        if cluster_size == 0 {
+            return Err(CoreError::InvalidClusterSize(0));
+        }
+        if bytes < cluster_size as u64 {
+            return Ok(Self(0));
+        }
+        Self::from_bytes(bytes, cluster_size)
+    }
+
     /// Converts cluster count back to allocated bytes.
     pub const fn to_bytes(self, cluster_size: u32) -> u64 {
         (self.0 as u64) * (cluster_size as u64)
@@ -260,6 +271,14 @@ pub trait VolumeBackend: Send + Sync {
     fn read_usn_since(&self, drive_letter: &str, journal_id: u64, start_usn: i64) -> Result<(Vec<RawUsnRecord>, i64)>;
     /// Queries current allocated bytes and hardlink count for an existing FRN.
     fn query_allocated_size(&self, drive_letter: &str, frn: Frn) -> Result<Option<(u64, u16)>>;
+    /// Batch-queries allocated bytes and hardlink counts across multiple FRNs using one volume handle.
+    fn query_allocated_sizes_batch(&self, drive_letter: &str, frns: &[Frn]) -> Result<Vec<Option<(u64, u16)>>> {
+        let mut out = Vec::with_capacity(frns.len());
+        for &frn in frns {
+            out.push(self.query_allocated_size(drive_letter, frn)?);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +304,13 @@ mod tests {
         assert_eq!(ClusterCount::from_bytes(1, 4096).unwrap().0, 1);
         assert_eq!(ClusterCount::from_bytes(4096, 4096).unwrap().0, 1);
         assert_eq!(ClusterCount::from_bytes(4097, 4096).unwrap().0, 2);
+        assert!(matches!(ClusterCount::from_ntfs_allocation(100, 0), Err(CoreError::InvalidClusterSize(0))));
+        assert_eq!(ClusterCount::from_ntfs_allocation(0, 4096).unwrap().0, 0);
+        assert_eq!(ClusterCount::from_ntfs_allocation(56, 4096).unwrap().0, 0);
+        assert_eq!(ClusterCount::from_ntfs_allocation(672, 4096).unwrap().0, 0);
+        assert_eq!(ClusterCount::from_ntfs_allocation(4095, 4096).unwrap().0, 0);
+        assert_eq!(ClusterCount::from_ntfs_allocation(4096, 4096).unwrap().0, 1);
+        assert_eq!(ClusterCount::from_ntfs_allocation(4097, 4096).unwrap().0, 2);
         let old = ClusterCount(10);
         let new = ClusterCount(4);
         assert_eq!(ClusterCount::delta_bytes(old, new, 4096), -24_576);

@@ -56,6 +56,53 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
         }
     }
 
+    /// Pre-populates `cached_status` from existing DB volumes before startup baseline maintenance runs.
+    pub fn prime_cached_status(&self) {
+        if let Ok(sched) = self.scheduler.try_lock() {
+            if let Ok(dto) = Self::build_status_dto(&sched, self.config_rev.load(Ordering::Relaxed), self.ignore_rev.load(Ordering::Relaxed)) {
+                if !dto.volumes.is_empty() {
+                    *self.cached_status.lock().unwrap() = Some(dto);
+                }
+            }
+        }
+    }
+
+    fn build_status_dto(sched: &MultiVolumeScheduler<B, I>, config_rev: u64, ignore_rev: u64) -> Result<ServiceStatusDto> {
+        let (ws, peak) = current_process_memory_bytes();
+        let vols = sched.storage().list_volumes()?;
+        let mut dto_vols = Vec::with_capacity(vols.len());
+        for vol in vols {
+            let (files, directories, cached_alloc, estimated_entries) = sched.storage().fast_volume_stats(vol.volume_id)?;
+            let snap = sched.storage().latest_snapshot(vol.volume_id)?;
+            let (last_delta_id, _, _) = sched.storage().history_cursors(vol.volume_id)?;
+            let total_bytes = snap.as_ref().map(|s| s.total_bytes).unwrap_or(0);
+            let free_bytes = snap.as_ref().map(|s| s.free_bytes).unwrap_or(0);
+            let allocated_bytes = if cached_alloc > 0 { cached_alloc } else { total_bytes.saturating_sub(free_bytes) };
+            dto_vols.push(VolumeStatusDto {
+                drive_letter: vol.drive_letter,
+                last_usn: vol.last_usn,
+                last_sync_ts: vol.last_sync_ts,
+                files,
+                directories,
+                estimated_entries,
+                allocated_bytes,
+                total_bytes,
+                free_bytes,
+                last_hidden_delta_bytes: snap.as_ref().map(|s| s.hidden_delta_bytes).unwrap_or(0),
+                last_delta_id,
+            });
+        }
+        Ok(ServiceStatusDto {
+            paused: sched.is_paused(),
+            db_size_bytes: sched.storage().db_size_bytes()?,
+            working_set_bytes: ws,
+            peak_ram_bytes: peak,
+            volumes: dto_vols,
+            config_rev,
+            ignore_rev,
+        })
+    }
+
     fn try_lock_scheduler_briefly(&self, max_wait: Duration) -> Option<MutexGuard<'_, MultiVolumeScheduler<B, I>>> {
         let deadline = Instant::now() + max_wait;
         loop {
@@ -120,38 +167,7 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                         ignore_rev: ign_rev,
                     }));
                 };
-                let vols = sched.storage().list_volumes()?;
-                let mut dto_vols = Vec::with_capacity(vols.len());
-                for vol in vols {
-                    let (files, directories, cached_alloc, estimated_entries) = sched.storage().fast_volume_stats(vol.volume_id)?;
-                    let snap = sched.storage().latest_snapshot(vol.volume_id)?;
-                    let (last_delta_id, _, _) = sched.storage().history_cursors(vol.volume_id)?;
-                    let total_bytes = snap.as_ref().map(|s| s.total_bytes).unwrap_or(0);
-                    let free_bytes = snap.as_ref().map(|s| s.free_bytes).unwrap_or(0);
-                    let allocated_bytes = if cached_alloc > 0 { cached_alloc } else { total_bytes.saturating_sub(free_bytes) };
-                    dto_vols.push(VolumeStatusDto {
-                        drive_letter: vol.drive_letter,
-                        last_usn: vol.last_usn,
-                        last_sync_ts: vol.last_sync_ts,
-                        files,
-                        directories,
-                        estimated_entries,
-                        allocated_bytes,
-                        total_bytes,
-                        free_bytes,
-                        last_hidden_delta_bytes: snap.as_ref().map(|s| s.hidden_delta_bytes).unwrap_or(0),
-                        last_delta_id,
-                    });
-                }
-                let dto = ServiceStatusDto {
-                    paused: sched.is_paused(),
-                    db_size_bytes: sched.storage().db_size_bytes()?,
-                    working_set_bytes: ws,
-                    peak_ram_bytes: peak,
-                    volumes: dto_vols,
-                    config_rev: cfg_rev,
-                    ignore_rev: ign_rev,
-                };
+                let dto = Self::build_status_dto(&sched, cfg_rev, ign_rev)?;
                 if !dto.volumes.is_empty() {
                     *self.cached_status.lock().unwrap() = Some(dto.clone());
                 }

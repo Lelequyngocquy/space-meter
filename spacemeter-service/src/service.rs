@@ -3,9 +3,9 @@ use crate::pipe_server::{PipeServer, ServiceRuntime};
 use crate::scheduler::MultiVolumeScheduler;
 use spacemeter_core::ipc::DEFAULT_PIPE_NAME;
 use spacemeter_core::{
-    default_config_path, default_data_dir, default_rules_path, enumerate_fixed_ntfs_volumes, AppConfig,
-    BackgroundPriorityGuard, CoreError, NtfsBackend, PathExcluder, Result, RootCauseMatcher, SemVer, Storage,
-    SystemCurlTransport, UpdateManager, DEFAULT_MANIFEST_URL,
+    default_config_path, default_data_dir, default_rules_path, enumerate_fixed_ntfs_volumes, AppConfig, CoreError,
+    NtfsBackend, PathExcluder, Result, RootCauseMatcher, SemVer, Storage, SystemCurlTransport, UpdateManager,
+    DEFAULT_MANIFEST_URL,
 };
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,13 +83,13 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
     let scheduler = MultiVolumeScheduler::new(NtfsBackend::new(), WindowsIdleDetector, storage, config, PathExcluder::with_default_data_dir(), matcher, drives)
         .with_auto_updater_enabled(true);
     let runtime = Arc::new(ServiceRuntime::new(scheduler, config_path));
+    runtime.prime_cached_status();
     let server = Arc::new(PipeServer::new(pipe_name, stop_flag.clone()));
     let pipe_server_ref = server.clone();
     let runtime_pipe = runtime.clone();
     let pipe_thread = thread::spawn(move || {
         let _ = pipe_server_ref.serve(runtime_pipe);
     });
-    let _bg_guard = BackgroundPriorityGuard::enter_process_background();
     {
         let mut sched = runtime.scheduler.lock().unwrap();
         let _ = sched.ensure_baselines(unix_now());

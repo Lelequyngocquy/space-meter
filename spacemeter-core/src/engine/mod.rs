@@ -8,7 +8,7 @@ use crate::engine::reconcile::reconcile_mft_diff;
 use crate::error::{CoreError, Result};
 use crate::model::{
     ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, SyncKind, VolumeBackend,
-    VolumeInfo, VolumeSnapshot,
+    VolumeId, VolumeInfo, VolumeSnapshot,
 };
 use crate::ntfs::BackgroundPriorityGuard;
 use crate::path_filter::PathExcluder;
@@ -145,13 +145,29 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             sync_kind: SyncKind::Scheduled,
         };
         vol_info.volume_id = self.storage.replace_baseline(&vol_info, &entries, &snapshot)?;
+        self.seed_dirty_open_files(&entries);
+        Ok(vol_info)
+    }
+
+    /// Re-scans the volume's NTFS baseline to refresh `frn_index` and `dir_sizes` while keeping delta history intact.
+    pub fn refresh_baseline_preserving_history(&mut self, drive_letter: &str) -> Result<VolumeId> {
+        let drive = normalize_drive_letter(drive_letter);
+        let space = self.backend.query_space(&drive)?;
+        let journal = self.backend.query_usn_journal(&drive)?;
+        let raw_entries = self.backend.scan_baseline(&drive)?;
+        let entries = self.excluder.filter_baseline_entries(&drive, raw_entries);
+        let vol_id = self.storage.refresh_baseline_preserving_history(&drive, journal.journal_id, journal.next_usn, space.cluster_size, &entries)?;
+        self.seed_dirty_open_files(&entries);
+        Ok(vol_id)
+    }
+
+    fn seed_dirty_open_files(&mut self, entries: &[FrnEntry]) {
         self.dirty_open_files.clear();
-        for entry in &entries {
+        for entry in entries {
             if !entry.is_dir && is_watched_long_lived_file(&entry.name) {
                 self.dirty_open_files.insert(entry.frn);
             }
         }
-        Ok(vol_info)
     }
 
     /// Runs an incremental USN sync cycle (Estimate-First on file storms unless `force_exact`).
@@ -167,7 +183,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         force_exact: bool,
         now_ts: Option<i64>,
     ) -> Result<SyncSummary> {
-        let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
+        let _bg_guard = (sync_kind != SyncKind::Live).then(BackgroundPriorityGuard::enter_thread_background);
         let drive = normalize_drive_letter(drive_letter);
         let vol = self.storage.get_volume_by_drive(&drive)?.ok_or_else(|| CoreError::VolumeNotFound(drive.clone()))?;
         let ts = now_ts.unwrap_or_else(unix_now);
@@ -195,12 +211,14 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let mut touched_frns: HashSet<Frn> = HashSet::new();
         let mut estimated_entries = 0usize;
         let os_used_delta = prev_snap.as_ref().map(|s| (s.free_bytes as i64) - (space.free_bytes as i64));
-        if should_use_estimation(changes.len(), force_exact, &self.config) {
-            let plan = build_estimation_plan(&changes, &self.config);
+        let use_estimation = should_use_estimation(changes.len(), force_exact, &self.config);
+        let mut plan_opt = use_estimation.then(|| build_estimation_plan(&changes, &self.config));
+        let size_cache = self.prefetch_sync_sizes(&drive, &changes, plan_opt.as_ref())?;
+        if let Some(plan) = plan_opt.take() {
             for idx in plan.exact_indices {
                 let change = &changes[idx];
                 touched_frns.insert(change.frn);
-                self.apply_exact_change(&vol, change, ts, &dir_overlay, &mut acc)?;
+                self.apply_exact_change(&vol, change, ts, &dir_overlay, &size_cache, &mut acc)?;
             }
             let mut raw_est_records: Vec<(Frn, &CoalescedFrnChange, ClusterCount, i64)> = Vec::new();
             let mut raw_est_total_bytes = 0i64;
@@ -215,7 +233,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
                     let change = &changes[idx];
                     touched_frns.insert(change.frn);
                     let before_len = acc.upserted_frns.len();
-                    self.apply_exact_change(&vol, change, ts, &dir_overlay, &mut acc)?;
+                    self.apply_exact_change(&vol, change, ts, &dir_overlay, &size_cache, &mut acc)?;
                     if acc.upserted_frns.len() > before_len {
                         sample_clusters_sum += acc.upserted_frns.last().unwrap().allocated_clusters.0 as u64;
                         sample_measured += 1;
@@ -257,12 +275,12 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         } else {
             for change in &changes {
                 touched_frns.insert(change.frn);
-                self.apply_exact_change(&vol, change, ts, &dir_overlay, &mut acc)?;
+                self.apply_exact_change(&vol, change, ts, &dir_overlay, &size_cache, &mut acc)?;
             }
         }
         let extra_dirty: Vec<Frn> = self.dirty_open_files.iter().copied().filter(|f| !touched_frns.contains(f)).collect();
         for frn in extra_dirty {
-            self.probe_dirty_open_frn(&vol, frn, ts, &mut acc)?;
+            self.probe_dirty_open_frn(&vol, frn, ts, &size_cache, &mut acc)?;
         }
         let folder_deltas = self.materialize_folder_deltas(&vol, ts, &dir_overlay, &acc.dir_deltas)?;
         let hidden_delta_bytes = os_used_delta.unwrap_or(acc.tracked_delta_bytes) - acc.tracked_delta_bytes;
@@ -311,20 +329,22 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             Some(root_dir) => Some(self.collect_subtree_dirs(vol.volume_id, root_dir)?),
             None => None,
         };
-        let estimated = self.storage.list_estimated_frns(vol.volume_id)?;
+        let estimated: Vec<FrnEntry> = self
+            .storage
+            .list_estimated_frns(vol.volume_id)?
+            .into_iter()
+            .filter(|e| allowed_dirs.as_ref().is_none_or(|allowed| allowed.contains(&e.parent_frn)))
+            .collect();
+        let frns: Vec<Frn> = estimated.iter().map(|e| e.frn).collect();
+        let queried_sizes = self.backend.query_allocated_sizes_batch(&drive, &frns)?;
         let mut updated_frns = Vec::new();
         let mut deleted_frns = Vec::new();
         let mut dir_corrections: HashMap<Frn, i64> = HashMap::new();
         let mut total_correction = 0i64;
-        for entry in estimated {
-            if let Some(ref allowed) = allowed_dirs {
-                if !allowed.contains(&entry.parent_frn) {
-                    continue;
-                }
-            }
-            match self.backend.query_allocated_size(&drive, entry.frn)? {
+        for (entry, alloc_opt) in estimated.into_iter().zip(queried_sizes) {
+            match alloc_opt {
                 Some((exact_bytes, hardlinks)) => {
-                    let exact_clusters = ClusterCount::from_bytes(exact_bytes, vol.cluster_size)?;
+                    let exact_clusters = ClusterCount::from_ntfs_allocation(exact_bytes, vol.cluster_size)?;
                     let diff = ClusterCount::delta_bytes(entry.allocated_clusters, exact_clusters, vol.cluster_size);
                     if diff != 0 {
                         *dir_corrections.entry(entry.parent_frn).or_insert(0) += diff;
@@ -377,7 +397,51 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         Ok(dirs)
     }
 
-    fn apply_exact_change(&mut self, vol: &VolumeInfo, change: &CoalescedFrnChange, ts: i64, dir_overlay: &HashMap<Frn, (Frn, String)>, acc: &mut SyncAccumulator) -> Result<()> {
+    fn prefetch_sync_sizes(
+        &self,
+        drive_letter: &str,
+        changes: &[CoalescedFrnChange],
+        plan: Option<&crate::engine::estimator::EstimationPlan>,
+    ) -> Result<HashMap<Frn, Option<(u64, u16)>>> {
+        let mut seen = HashSet::new();
+        let mut frns = Vec::new();
+        let mut push_if_file = |c: &CoalescedFrnChange| {
+            if !c.deleted && !c.is_dir && seen.insert(c.frn) {
+                frns.push(c.frn);
+            }
+        };
+        if let Some(p) = plan {
+            for &idx in &p.exact_indices {
+                push_if_file(&changes[idx]);
+            }
+            for storm in p.storm_dirs.values() {
+                for &idx in &storm.sample_indices {
+                    push_if_file(&changes[idx]);
+                }
+            }
+        } else {
+            for c in changes {
+                push_if_file(c);
+            }
+        }
+        for &dirty in &self.dirty_open_files {
+            if seen.insert(dirty) {
+                frns.push(dirty);
+            }
+        }
+        let queried = self.backend.query_allocated_sizes_batch(drive_letter, &frns)?;
+        Ok(frns.into_iter().zip(queried).collect())
+    }
+
+    fn apply_exact_change(
+        &mut self,
+        vol: &VolumeInfo,
+        change: &CoalescedFrnChange,
+        ts: i64,
+        dir_overlay: &HashMap<Frn, (Frn, String)>,
+        size_cache: &HashMap<Frn, Option<(u64, u16)>>,
+        acc: &mut SyncAccumulator,
+    ) -> Result<()> {
         let old_opt = self.storage.get_frn(vol.volume_id, change.frn)?;
         let parent_for_path = if change.deleted { old_opt.as_ref().map(|o| o.parent_frn).unwrap_or(change.latest_parent) } else { change.latest_parent };
         let parent_path = self
@@ -424,11 +488,14 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         } else if change.closed && !is_watched_long_lived_file(&change.latest_name) {
             self.dirty_open_files.remove(&change.frn);
         }
-        let queried = self.backend.query_allocated_size(&vol.drive_letter, change.frn)?;
+        let queried = match size_cache.get(&change.frn) {
+            Some(&cached) => cached,
+            None => self.backend.query_allocated_size(&vol.drive_letter, change.frn)?,
+        };
         let Some((new_alloc_bytes, hardlinks)) = queried else {
             return Ok(());
         };
-        let new_clusters = ClusterCount::from_bytes(new_alloc_bytes, vol.cluster_size)?;
+        let new_clusters = ClusterCount::from_ntfs_allocation(new_alloc_bytes, vol.cluster_size)?;
         let old_clusters = old_opt.as_ref().map(|o| o.allocated_clusters).unwrap_or(ClusterCount(0));
         let old_bytes = old_clusters.to_bytes(vol.cluster_size) as i64;
         let new_bytes = new_clusters.to_bytes(vol.cluster_size) as i64;
@@ -458,15 +525,26 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         Ok(())
     }
 
-    fn probe_dirty_open_frn(&mut self, vol: &VolumeInfo, frn: Frn, ts: i64, acc: &mut SyncAccumulator) -> Result<()> {
+    fn probe_dirty_open_frn(
+        &mut self,
+        vol: &VolumeInfo,
+        frn: Frn,
+        ts: i64,
+        size_cache: &HashMap<Frn, Option<(u64, u16)>>,
+        acc: &mut SyncAccumulator,
+    ) -> Result<()> {
         let Some(old) = self.storage.get_frn(vol.volume_id, frn)? else {
             self.dirty_open_files.remove(&frn);
             return Ok(());
         };
-        let Some((new_alloc_bytes, hardlinks)) = self.backend.query_allocated_size(&vol.drive_letter, frn)? else {
+        let queried = match size_cache.get(&frn) {
+            Some(&cached) => cached,
+            None => self.backend.query_allocated_size(&vol.drive_letter, frn)?,
+        };
+        let Some((new_alloc_bytes, hardlinks)) = queried else {
             return Ok(());
         };
-        let new_clusters = ClusterCount::from_bytes(new_alloc_bytes, vol.cluster_size)?;
+        let new_clusters = ClusterCount::from_ntfs_allocation(new_alloc_bytes, vol.cluster_size)?;
         let net_delta = ClusterCount::delta_bytes(old.allocated_clusters, new_clusters, vol.cluster_size);
         if net_delta != 0 {
             acc.dir_deltas.entry(old.parent_frn).or_insert((0, 0, false)).0 += net_delta;
@@ -516,12 +594,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             snapshot,
         };
         self.storage.commit_sync_batch(&batch)?;
-        self.dirty_open_files.clear();
-        for entry in &new_entries {
-            if !entry.is_dir && is_watched_long_lived_file(&entry.name) {
-                self.dirty_open_files.insert(entry.frn);
-            }
-        }
+        self.seed_dirty_open_files(&new_entries);
         Ok(SyncSummary {
             drive_letter: vol.drive_letter.clone(),
             sync_kind: SyncKind::ResyncGap,

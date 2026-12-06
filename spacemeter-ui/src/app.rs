@@ -8,16 +8,19 @@ use crate::ipc_client::{
     classify_snapshot_result, classify_status_result, spawn_blocking, ConnectionState, IpcError, NamedPipeClient,
     ServiceClient, ServiceSnapshot,
 };
-use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_panel_loading};
+use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_state_card as render_state_card, StateCardProps, StatusStripProps};
 use crate::root_cause_view::{
     resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
 };
 use crate::settings_view::{validate_rules_toml, view_settings, SettingsDraft, SettingsViewProps};
 use crate::theme::{
-    divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme,
-    strip_style, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+    divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme, GROWTH_RED,
+    INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
-use crate::timeline::{view_estimated_banner, view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode};
+use crate::timeline::{
+    all_level_series_paths, hide_all_series, is_series_hidden, toggle_isolate_series, toggle_series_visibility,
+    view_timeline_panel, IndexSelection, TimelinePanelProps, TimelinePreset, YScaleMode,
+};
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
 use iced::clipboard;
@@ -93,7 +96,9 @@ pub enum Message {
     NavigateUp,
     SetChartScale(YScaleMode),
     ToggleSeriesVisibility(String),
+    IsolateSeriesVisibility(String),
     ShowAllSeries,
+    HideAllSeries,
     SearchQueryChanged(String),
     SelectInspectFolder { drive: String, path: String },
     CloseInspectDrawer,
@@ -404,6 +409,14 @@ impl SpaceMeterApp {
     fn find_cached_level(&self, drive: &str, parent_path: &str, range: QueryRange, segments: usize) -> Option<FolderLevelReport> {
         let key = self.level_cache_key(drive, parent_path, range, segments);
         self.level_cache.iter().find(|(k, _)| k == &key).map(|(_, rep)| rep.clone())
+    }
+
+    fn prune_hidden_inspected_target(&mut self) {
+        if let Some(InspectedTarget::Folder { path, .. }) = &self.inspected_target {
+            if is_series_hidden(&self.hidden_series, path) {
+                self.inspected_target = None;
+            }
+        }
     }
 
     fn active_volume(&self) -> Option<&VolumeStatusDto> {
@@ -745,13 +758,24 @@ impl SpaceMeterApp {
                 Task::none()
             }
             Message::ToggleSeriesVisibility(path) => {
-                if !self.hidden_series.remove(&path) {
-                    self.hidden_series.insert(path);
-                }
+                toggle_series_visibility(&mut self.hidden_series, &path);
+                self.prune_hidden_inspected_target();
+                Task::none()
+            }
+            Message::IsolateSeriesVisibility(path) => {
+                let all_paths = all_level_series_paths(self.folder_level.as_ref());
+                toggle_isolate_series(&mut self.hidden_series, &all_paths, &path);
+                self.prune_hidden_inspected_target();
                 Task::none()
             }
             Message::ShowAllSeries => {
                 self.hidden_series.clear();
+                Task::none()
+            }
+            Message::HideAllSeries => {
+                let all_paths = all_level_series_paths(self.folder_level.as_ref());
+                hide_all_series(&mut self.hidden_series, &all_paths);
+                self.prune_hidden_inspected_target();
                 Task::none()
             }
             Message::SearchQueryChanged(q) => {
@@ -966,31 +990,17 @@ impl SpaceMeterApp {
         let main_area = match &self.connection {
             ConnectionState::Connecting => self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false, true),
             ConnectionState::ServiceOffline(detail) => self.view_state_card(s.status_offline_title, s.status_offline_body, Some(format!("{}\n({detail})", s.status_offline_hint)), true, false),
-            ConnectionState::InitialScanning => self.view_state_card(s.status_initial_scan_title, s.status_initial_scan_body, None, true, true),
+            ConnectionState::InitialScanning => self.view_state_card(s.status_initial_scan_title, s.status_initial_scan_body, None, false, true),
             ConnectionState::Error(detail) => self.view_state_card(s.status_error_prefix, detail, None, true, false),
             ConnectionState::Connected => self.view_connected_dashboard(s),
         };
         let footer = self.view_bottom_status_bar(s);
-        let layout = column![main_area, footer].spacing(8).padding([12, 16]).width(Length::Fill).height(Length::Fill);
+        let layout = column![main_area, footer].spacing(6).padding([8, 14]).width(Length::Fill).height(Length::Fill);
         container(layout).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn view_state_card<'a>(&'a self, title: &'a str, body: &'a str, hint: Option<String>, show_retry: bool, show_spinner: bool) -> Element<'a, Message> {
-        let s = strings(self.language);
-        let mut inner = column![].spacing(12).max_width(680);
-        if show_spinner {
-            inner = inner.push(container(view_panel_loading(title, self.loading_phase)).height(Length::Fixed(64.0)).width(Length::Fill));
-        } else {
-            inner = inner.push(text(title).size(20).color(INK_PRIMARY));
-        }
-        inner = inner.push(text(body).size(14).color(INK_MUTED));
-        if let Some(code_hint) = hint {
-            inner = inner.push(container(text(code_hint).size(12).font(Font::MONOSPACE).color(INK_PRIMARY)).padding(10).style(strip_style));
-        }
-        if show_retry {
-            inner = inner.push(button(text(s.btn_retry).size(13)).padding([8, 16]).style(primary_button).on_press(Message::RefreshNow));
-        }
-        container(container(inner).padding(24).style(panel_style)).center_x(Length::Fill).center_y(Length::Fill).height(Length::Fill).into()
+        render_state_card(StateCardProps { title, body, hint, show_retry, show_spinner, phase: self.loading_phase, lang: self.language })
     }
 
     fn view_connected_dashboard<'a>(&'a self, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
@@ -999,7 +1009,7 @@ impl SpaceMeterApp {
         };
         let top_bar = self.view_top_bar(status, s);
         if self.active_view == ActiveView::Settings {
-            let settings_panel = scrollable(view_settings(SettingsViewProps {
+            let settings_body = container(view_settings(SettingsViewProps {
                 draft: &self.settings_draft,
                 available_drives: &self.available_drives,
                 ignore_rules: &self.ignore_rules,
@@ -1007,8 +1017,12 @@ impl SpaceMeterApp {
                 notice: self.status_notice.as_deref(),
                 saving_system: self.saving_system_settings,
             }))
-            .height(Length::Fill);
-            return column![top_bar, settings_panel].spacing(12).width(Length::Fill).height(Length::Fill).into();
+            .padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 })
+            .width(Length::Fill);
+            let settings_panel = scrollable(settings_body)
+                .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+                .height(Length::Fill);
+            return column![top_bar, settings_panel].spacing(10).width(Length::Fill).height(Length::Fill).into();
         }
         let drive = self.selected_drive.as_deref().unwrap_or("C:");
         let has_gap = self.folder_level.as_ref().is_some_and(|r| !r.resync_gaps.is_empty())
@@ -1039,37 +1053,43 @@ impl SpaceMeterApp {
             search_query: &self.search_query,
             sort_mode: TreeSortMode::Magnitude,
             selected_path,
+            hidden_series: &self.hidden_series,
             matcher: &self.matcher,
             lang: self.language,
         });
-        let treemap_panel = view_delta_treemap_panel(DeltaTreemapProps {
-            drive,
-            current_path: &self.current_path,
-            report: self.interval_report.as_ref(),
-            is_single_point,
-            is_loading: self.is_loading_interval || self.is_syncing,
-            loading_phase: self.loading_phase,
-            selected_path,
-            lang: self.language,
-        });
-        let split_lower = row![tree_panel, treemap_panel].spacing(12).width(Length::Fill);
-        let sync_ts = self.active_volume().map(|v| v.last_sync_ts).unwrap_or(0);
-        let sync_info = format!("({}: {})", s.label_last_sync, format_relative_ts(sync_ts, self.now_ts, self.language));
-        let status_strip = view_fixed_status_strip(self.loading_message(), s.loading_ready, sync_info, self.loading_phase);
-        let mut body = column![top_bar, status_strip, line_chart].spacing(10).width(Length::Fill);
-        if self.has_unconfirmed_estimates() {
-            body = body.push(view_estimated_banner(drive.to_string(), self.is_confirming, self.language));
-        }
-        body = body.push(split_lower);
-        if let Some(target) = &self.inspected_target {
+        let right_lower_panel: Element<'a, Message> = if let Some(target) = &self.inspected_target {
             let scoped = self.folder_level.as_ref().map(|r| r.window_files.as_slice());
             let detail = resolve_root_cause_detail(target, self.interval_report.as_ref(), scoped, &self.matcher, self.language);
             let can_drill = match target {
                 InspectedTarget::Folder { path, .. } => !detail.is_file && !path.eq_ignore_ascii_case(&self.current_path),
             };
-            body = body.push(view_root_cause_drawer(detail, can_drill, self.is_confirming, self.language));
-        }
-        scrollable(body).height(Length::Fill).into()
+            view_root_cause_drawer(detail, can_drill, self.is_confirming, self.language)
+        } else {
+            view_delta_treemap_panel(DeltaTreemapProps {
+                drive,
+                current_path: &self.current_path,
+                report: self.interval_report.as_ref(),
+                is_single_point,
+                is_loading: self.is_loading_interval || self.is_syncing,
+                loading_phase: self.loading_phase,
+                selected_path,
+                hidden_series: &self.hidden_series,
+                lang: self.language,
+            })
+        };
+        let split_lower = row![tree_panel, right_lower_panel].spacing(10).width(Length::Fill).height(Length::FillPortion(44));
+        let sync_ts = self.active_volume().map(|v| v.last_sync_ts).unwrap_or(0);
+        let sync_info = format!("({}: {})", s.label_last_sync, format_relative_ts(sync_ts, self.now_ts, self.language));
+        let confirm_drive = self.has_unconfirmed_estimates().then(|| drive.to_string());
+        let status_strip = view_fixed_status_strip(StatusStripProps {
+            loading_label: self.loading_message(),
+            confirm_drive,
+            is_confirming: self.is_confirming,
+            last_sync_info: sync_info,
+            phase: self.loading_phase,
+            lang: self.language,
+        });
+        column![top_bar, status_strip, line_chart, split_lower].spacing(8).width(Length::Fill).height(Length::Fill).into()
     }
 
     fn view_top_bar<'a>(&'a self, status: &'a ServiceStatusDto, s: &'static crate::i18n::Strings) -> Element<'a, Message> {
