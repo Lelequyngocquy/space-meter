@@ -282,6 +282,31 @@ pub fn query_usn_journal_state(drive_letter: &str) -> Result<UsnJournalState> {
     })
 }
 
+fn try_scan_via_mft_stream(
+    handle: HANDLE,
+    mft_zero: &[u8],
+    source_label: &str,
+    drive_letter: &str,
+    cluster_size: u32,
+    rec_size: usize,
+    mft_valid_len: u64,
+) -> std::result::Result<Vec<FrnEntry>, String> {
+    let runs = collect_mft_data_runs(handle, mft_zero, cluster_size, rec_size).map_err(|e| {
+        let msg = format!("{source_label} run collection failed ({e})");
+        eprintln!("spacemeter-core: $MFT {msg} on {drive_letter}");
+        msg
+    })?;
+    if runs.is_empty() {
+        return Err(format!("{source_label} produced empty $MFT data runs"));
+    }
+    let records = stream_mft_extents(handle, &runs, cluster_size, rec_size, mft_valid_len).map_err(|e| {
+        let msg = format!("{source_label} stream failed ({e})");
+        eprintln!("spacemeter-core: $MFT {msg} on {drive_letter}");
+        msg
+    })?;
+    finalize_mft_records(records, cluster_size).map_err(|e| format!("finalize error ({e})"))
+}
+
 /// Scans an NTFS volume baseline by streaming `$MFT` extents sequentially (with USN fallback).
 pub fn scan_ntfs_mft_baseline(drive_letter: &str) -> Result<Vec<FrnEntry>> {
     let fs_name = query_filesystem_name(&root_path(drive_letter))?;
@@ -293,26 +318,25 @@ pub fn scan_ntfs_mft_baseline(drive_letter: &str) -> Result<Vec<FrnEntry>> {
     let cluster_size = vol_data.BytesPerCluster;
     let rec_size = (vol_data.BytesPerFileRecordSegment as usize).max(1024);
     let mft_valid_len = vol_data.MftValidDataLength.max(0) as u64;
-    let mut fallback_reason = "MFT record 0 unavailable";
-    if let Ok(mft_zero) = read_single_mft_record(vol_handle.0, 0, rec_size) {
-        match collect_mft_data_runs(vol_handle.0, &mft_zero, cluster_size, rec_size) {
-            Ok(runs) if !runs.is_empty() => {
-                match stream_mft_extents(vol_handle.0, &runs, cluster_size, rec_size, mft_valid_len) {
-                    Ok(records) => return finalize_mft_records(records, cluster_size),
-                    Err(e) => {
-                        eprintln!("spacemeter-core: $MFT stream failed on {drive_letter} ({e}), falling back to USN enum");
-                        fallback_reason = "stream_mft_extents error";
-                    }
-                }
-            }
-            Ok(_) => fallback_reason = "empty $MFT data runs",
-            Err(e) => {
-                eprintln!("spacemeter-core: $MFT run collection failed on {drive_letter} ({e}), falling back to USN enum");
-                fallback_reason = "collect_mft_data_runs error";
-            }
+    let fallback_reason = match read_single_mft_record(vol_handle.0, 0, rec_size) {
+        Ok(mft_zero) => match try_scan_via_mft_stream(vol_handle.0, &mft_zero, "FSCTL record 0", drive_letter, cluster_size, rec_size, mft_valid_len) {
+            Ok(entries) => return Ok(entries),
+            Err(reason) => reason,
+        },
+        Err(e) => {
+            let reason = format!("FSCTL record 0 read error ({e})");
+            eprintln!("spacemeter-core: $MFT {reason} on {drive_letter}");
+            reason
         }
-    }
-    eprintln!("spacemeter-core: using fallback USN baseline on {drive_letter} ({fallback_reason})");
+    };
+    let final_reason = match read_raw_mft_record_zero(vol_handle.0, &vol_data, rec_size) {
+        Ok(raw_zero) => match try_scan_via_mft_stream(vol_handle.0, &raw_zero, "raw MftStartLcn record 0", drive_letter, cluster_size, rec_size, mft_valid_len) {
+            Ok(entries) => return Ok(entries),
+            Err(reason) => reason,
+        },
+        Err(e) => format!("{fallback_reason}; raw MftStartLcn failed ({e})"),
+    };
+    eprintln!("spacemeter-core: using fallback USN baseline on {drive_letter} ({final_reason})");
     fallback_enum_usn_baseline(drive_letter, vol_handle.0, cluster_size)
 }
 
@@ -396,11 +420,33 @@ fn read_single_mft_record(handle: HANDLE, record_num: u64, rec_size: usize) -> R
         )
         .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
     }
-    let header_offset = size_of::<i64>() + size_of::<u32>();
-    if (returned as usize) < header_offset + rec_size {
+    let header_offset = std::mem::offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer);
+    if (returned as usize) < header_offset + 48 {
         return Err(CoreError::Storage("short MFT record response".to_string()));
     }
-    Ok(out_buf[header_offset..header_offset + rec_size].to_vec())
+    let returned_rec_num = u64::from_le_bytes(out_buf[0..8].try_into().unwrap_or([0; 8])) & 0x0000_FFFF_FFFF_FFFF;
+    if returned_rec_num != (record_num & 0x0000_FFFF_FFFF_FFFF) {
+        return Err(CoreError::Storage(format!("MFT record mismatch: requested {record_num}, got {returned_rec_num}")));
+    }
+    let file_rec_len = u32::from_le_bytes(out_buf[8..12].try_into().unwrap_or([0; 4])) as usize;
+    let copy_len = if file_rec_len == 0 { rec_size } else { file_rec_len.min(rec_size) };
+    if copy_len < 48 || (returned as usize) < header_offset + copy_len {
+        return Err(CoreError::Storage("short MFT record payload".to_string()));
+    }
+    Ok(out_buf[header_offset..header_offset + copy_len].to_vec())
+}
+
+fn read_raw_mft_record_zero(handle: HANDLE, vol_data: &NTFS_VOLUME_DATA_BUFFER, rec_size: usize) -> Result<Vec<u8>> {
+    if vol_data.MftStartLcn <= 0 {
+        return Err(CoreError::Storage("invalid $MFT start LCN".to_string()));
+    }
+    let cluster_size = vol_data.BytesPerCluster.max(512);
+    let clusters_needed = (rec_size as u64).div_ceil(cluster_size as u64).max(1);
+    let raw = read_raw_extents(handle, &[(vol_data.MftStartLcn as u64, clusters_needed)], cluster_size, rec_size)?;
+    if raw.len() < rec_size {
+        return Err(CoreError::Storage("short raw $MFT record 0 read".to_string()));
+    }
+    Ok(raw)
 }
 
 fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<(u64, Vec<(u64, u64)>)> {
@@ -492,11 +538,70 @@ fn read_raw_extents(handle: HANDLE, extents: &[(u64, u64)], cluster_size: u32, m
     Ok(out)
 }
 
+fn has_valid_mft_attribute_chain(record: &[u8]) -> bool {
+    if record.len() < 48 || &record[0..4] != b"FILE" {
+        return false;
+    }
+    let usa_offset = u16::from_le_bytes([record[4], record[5]]) as usize;
+    let usa_count = u16::from_le_bytes([record[6], record[7]]) as usize;
+    let flags = u16::from_le_bytes([record[22], record[23]]);
+    if usa_count < 1 || usa_offset < 42 || usa_offset + usa_count * 2 > record.len() || (flags & MFT_FLAG_IN_USE) == 0 {
+        return false;
+    }
+    let first_attr = u16::from_le_bytes([record[20], record[21]]) as usize;
+    if first_attr < 42 || first_attr + 4 > record.len() {
+        return false;
+    }
+    let bytes_in_use = u32::from_le_bytes(record[24..28].try_into().unwrap_or([0; 4])) as usize;
+    if bytes_in_use != 0 && (bytes_in_use < first_attr || bytes_in_use > record.len()) {
+        return false;
+    }
+    let limit = if bytes_in_use == 0 { record.len() } else { bytes_in_use };
+    let mut offset = first_attr;
+    let mut attr_count = 0usize;
+    while offset + 4 <= limit {
+        let attr_type = u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap_or([0; 4]));
+        if attr_type == ATTR_END {
+            return attr_count > 0;
+        }
+        if offset + 8 > limit {
+            return false;
+        }
+        let attr_len = u32::from_le_bytes(record[offset + 4..offset + 8].try_into().unwrap_or([0; 4])) as usize;
+        if attr_len < 16 || (attr_len & 3) != 0 || offset + attr_len > limit {
+            return false;
+        }
+        attr_count += 1;
+        offset += attr_len;
+    }
+    false
+}
+
+/// Validates a single MFT record from `FSCTL_GET_NTFS_FILE_RECORD`, applying USA fixup only if unapplied.
+fn prepare_fsctl_mft_record(record: &mut [u8]) -> std::result::Result<(), String> {
+    if record.len() < 48 {
+        return Err(format!("short MFT record ({} bytes)", record.len()));
+    }
+    if &record[0..4] != b"FILE" {
+        return Err(format!("unexpected MFT signature {:?}", &record[0..4]));
+    }
+    if apply_usa_fixup(record) {
+        return Ok(());
+    }
+    // Windows `FSCTL_GET_NTFS_FILE_RECORD` commonly returns cached records with USA fixups already applied.
+    if has_valid_mft_attribute_chain(record) {
+        return Ok(());
+    }
+    let usa_off = u16::from_le_bytes([record[4], record[5]]);
+    let usa_cnt = u16::from_le_bytes([record[6], record[7]]);
+    let first_attr = u16::from_le_bytes([record[20], record[21]]);
+    let bytes_in_use = u32::from_le_bytes(record[24..28].try_into().unwrap_or([0; 4]));
+    Err(format!("corrupt USA fixup/attr layout (len={}, usa_off={usa_off}, usa_cnt={usa_cnt}, first_attr={first_attr}, in_use={bytes_in_use})", record.len()))
+}
+
 fn collect_mft_data_runs(handle: HANDLE, mft_zero_raw: &[u8], cluster_size: u32, rec_size: usize) -> Result<Vec<(u64, u64)>> {
     let mut buf = mft_zero_raw.to_vec();
-    if !apply_usa_fixup(&mut buf) {
-        return Err(CoreError::Storage("corrupt $MFT record 0 USA fixup".to_string()));
-    }
+    prepare_fsctl_mft_record(&mut buf).map_err(|reason| CoreError::Storage(format!("invalid $MFT record 0 ({reason})")))?;
     let mut chunks = extract_attr_data_vcn_runs(&buf);
     let first_attr = u16::from_le_bytes([buf[20], buf[21]]) as usize;
     let mut offset = first_attr;
@@ -538,9 +643,8 @@ fn collect_mft_data_runs(handle: HANDLE, mft_zero_raw: &[u8], cluster_size: u32,
     }
     for ext_rec in ext_recs {
         let mut raw_ext = read_single_mft_record(handle, ext_rec, rec_size)?;
-        if apply_usa_fixup(&mut raw_ext) {
-            chunks.extend(extract_attr_data_vcn_runs(&raw_ext));
-        }
+        prepare_fsctl_mft_record(&mut raw_ext).map_err(|reason| CoreError::Storage(format!("invalid $MFT ext record {ext_rec} ({reason})")))?;
+        chunks.extend(extract_attr_data_vcn_runs(&raw_ext));
     }
     chunks.sort_by_key(|(vcn, _)| *vcn);
     Ok(chunks.into_iter().flat_map(|(_, r)| r).collect())
@@ -826,5 +930,17 @@ mod tests {
         chunks.push((100, vec![(500, 10)]));
         chunks.sort_by_key(|(vcn, _)| *vcn);
         assert_eq!(chunks.last().unwrap().0, 100);
+    }
+
+    #[test]
+    fn accepts_pre_fixed_fsctl_mft_record_and_rejects_broken_attr_chain() {
+        let mut pre_fixed = build_synthetic_mft_record(0, 1, 1, false, 0, 5, Some(("$MFT", 3)), Some((4096, false, None)), false);
+        assert!(apply_usa_fixup(&mut pre_fixed));
+        pre_fixed[510..512].copy_from_slice(&[0x12, 0x34]);
+        assert!(!apply_usa_fixup(&mut pre_fixed));
+        assert!(prepare_fsctl_mft_record(&mut pre_fixed).is_ok());
+        let mut broken = pre_fixed.clone();
+        broken[56 + 4..56 + 8].copy_from_slice(&4u32.to_le_bytes());
+        assert!(prepare_fsctl_mft_record(&mut broken).is_err());
     }
 }

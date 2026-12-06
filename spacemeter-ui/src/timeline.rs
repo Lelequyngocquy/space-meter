@@ -40,6 +40,7 @@ pub const LINE_CLICK_HIT_RADIUS_PX: f32 = 12.0;
 const DRAG_CLICK_THRESHOLD_PX: f32 = 6.0;
 const FLAT_SEGMENT_ALPHA: f32 = 0.28;
 const FLAT_SEGMENT_HOVER_ALPHA: f32 = 0.55;
+const SELECTION_FRAME_ALPHA: f32 = 0.45;
 
 /// Predefined quick-select intervals defining the Hero chart span and discrete X-axis grid density.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,11 +462,13 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         let sel_x1 = PAD_LEFT + index_to_x(active_sel.x2, n, plot_w);
         let t1 = self.point_timestamps.get(active_sel.x1).copied().unwrap_or(0);
         let t2 = self.point_timestamps.get(active_sel.x2).copied().unwrap_or(t1);
+        let sel_overlay_col = Color { a: SELECTION_FRAME_ALPHA, ..SELECTION_BLUE };
+        let handle_grip_col = Color { a: 0.55, ..CANVAS_BG };
         if active_sel.is_single_point() {
-            frame.stroke(&Path::line(Point::new(sel_x0, sel_top), Point::new(sel_x0, sel_bottom)), Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
+            frame.stroke(&Path::line(Point::new(sel_x0, sel_top), Point::new(sel_x0, sel_bottom)), Stroke::default().with_color(sel_overlay_col).with_width(1.8));
             let handle_y = PAD_TOP + plot_h * 0.5 - 14.0;
             let pill = Path::rounded_rectangle(Point::new(sel_x0 - 4.0, handle_y), Size::new(8.0, 28.0), Radius::from(4.0));
-            frame.fill(&pill, SELECTION_BLUE);
+            frame.fill(&pill, sel_overlay_col);
             let badge = format!("x1 = x2 @ {} | Δ = 0 GB", format_short_datetime(t1));
             let bw = (badge.chars().count() as f32 * 6.5 + 16.0).min(plot_w - 8.0);
             let bx = (sel_x0 - bw * 0.5).clamp(PAD_LEFT + 4.0, (PAD_LEFT + plot_w - bw - 4.0).max(PAD_LEFT + 4.0));
@@ -474,13 +477,13 @@ impl canvas::Program<Message> for MultiLineStorageChart {
         } else {
             let sel_w = (sel_x1 - sel_x0).max(8.0);
             let frame_rect = Path::rounded_rectangle(Point::new(sel_x0, sel_top), Size::new(sel_w, sel_h), Radius::from(7.0));
-            frame.stroke(&frame_rect, Stroke::default().with_color(SELECTION_BLUE).with_width(1.8));
+            frame.stroke(&frame_rect, Stroke::default().with_color(sel_overlay_col).with_width(1.8));
             for hx in [sel_x0, sel_x1] {
                 let handle_y = PAD_TOP + plot_h * 0.5 - 14.0;
                 let pill = Path::rounded_rectangle(Point::new(hx - 4.0, handle_y), Size::new(8.0, 28.0), Radius::from(4.0));
-                frame.fill(&pill, SELECTION_BLUE);
-                frame.stroke(&Path::line(Point::new(hx - 1.2, handle_y + 7.0), Point::new(hx - 1.2, handle_y + 21.0)), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
-                frame.stroke(&Path::line(Point::new(hx + 1.2, handle_y + 7.0), Point::new(hx + 1.2, handle_y + 21.0)), Stroke::default().with_color(CANVAS_BG).with_width(1.0));
+                frame.fill(&pill, sel_overlay_col);
+                frame.stroke(&Path::line(Point::new(hx - 1.2, handle_y + 7.0), Point::new(hx - 1.2, handle_y + 21.0)), Stroke::default().with_color(handle_grip_col).with_width(1.0));
+                frame.stroke(&Path::line(Point::new(hx + 1.2, handle_y + 7.0), Point::new(hx + 1.2, handle_y + 21.0)), Stroke::default().with_color(handle_grip_col).with_width(1.0));
             }
             let sel_dur = format_duration_human(t2 - t1);
             let sel_net = selection_net_delta(&self.series, &self.hidden_series, active_sel);
