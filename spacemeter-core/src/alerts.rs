@@ -28,7 +28,7 @@ pub struct AlertEvent {
     pub fired_ts: i64,
 }
 
-/// Evaluates spike (>2 GiB / 10m) and low-space (<10% or <15 GiB) rules with cooldown and mute filtering.
+/// Evaluates spike (>2 GiB / 15m) and low-space (<10% or <15 GiB) rules with cooldown and mute filtering.
 pub fn evaluate_alerts(
     storage: &mut Storage,
     vol: &VolumeInfo,
@@ -37,39 +37,46 @@ pub fn evaluate_alerts(
     settings: &UserSettings,
     matcher: &RootCauseMatcher,
 ) -> Result<Vec<AlertEvent>> {
+    if !settings.alerts_enabled {
+        return Ok(Vec::new());
+    }
     let active_ignores = storage.list_active_ignore_rules(now_ts)?;
     let mut fired = Vec::new();
-    let window_start = now_ts.saturating_sub(settings.alert_spike_window_secs);
-    let range = QueryRange::new(window_start, now_ts)?;
-    let report = storage.query_interval(vol.volume_id, range, 16, 0)?;
-    for folder in &report.top_folders {
-        if folder.delta_bytes <= 0 || (folder.delta_bytes as u64) < settings.alert_spike_bytes {
-            continue;
+    let window_secs = settings.alert_spike_window_secs.max(settings.sync_interval_secs as i64);
+    let cold_cutoff = storage.cold_start_cutoff_ts(vol.volume_id)?.unwrap_or(0);
+    let window_start = now_ts.saturating_sub(window_secs).max(cold_cutoff);
+    if window_start <= now_ts {
+        let range = QueryRange::new(window_start, now_ts)?;
+        let report = storage.query_interval(vol.volume_id, range, 16, 0)?;
+        for folder in &report.top_folders {
+            if folder.delta_bytes <= 0 || (folder.delta_bytes as u64) < settings.alert_spike_bytes {
+                continue;
+            }
+            let source_key = folder.root_cause_id.clone().unwrap_or_else(|| normalize_windows_path(&folder.path_hint).to_lowercase());
+            if is_ignored(&active_ignores, &folder.path_hint, folder.root_cause_id.as_deref(), &source_key) {
+                continue;
+            }
+            if storage.is_in_alert_cooldown(vol.volume_id, &source_key, now_ts, settings.alert_cooldown_secs)? {
+                continue;
+            }
+            let (title_en, title_vi) = match folder.root_cause_id.as_deref().and_then(|id| matcher.rule_by_id(id)) {
+                Some(rule) => (rule.title_en.clone(), rule.title_vi.clone()),
+                None => (format!("Rapid growth in {}", folder.path_hint), format!("Tăng đột biến tại {}", folder.path_hint)),
+            };
+            let id = storage.record_alert(vol.volume_id, &source_key, now_ts, folder.delta_bytes)?;
+            fired.push(AlertEvent {
+                id,
+                drive_letter: vol.drive_letter.clone(),
+                kind: AlertKind::StorageSpike { window_secs },
+                source_key,
+                path_hint: folder.path_hint.clone(),
+                root_cause_id: folder.root_cause_id.clone(),
+                title_en,
+                title_vi,
+                delta_bytes: folder.delta_bytes,
+                fired_ts: now_ts,
+            });
         }
-        let source_key = folder.root_cause_id.clone().unwrap_or_else(|| normalize_windows_path(&folder.path_hint).to_lowercase());
-        if is_ignored(&active_ignores, &folder.path_hint, folder.root_cause_id.as_deref(), &source_key) {
-            continue;
-        }
-        if storage.is_in_alert_cooldown(vol.volume_id, &source_key, now_ts, settings.alert_cooldown_secs)? {
-            continue;
-        }
-        let (title_en, title_vi) = match folder.root_cause_id.as_deref().and_then(|id| matcher.rule_by_id(id)) {
-            Some(rule) => (rule.title_en.clone(), rule.title_vi.clone()),
-            None => (format!("Rapid growth in {}", folder.path_hint), format!("Tăng đột biến tại {}", folder.path_hint)),
-        };
-        let id = storage.record_alert(vol.volume_id, &source_key, now_ts, folder.delta_bytes)?;
-        fired.push(AlertEvent {
-            id,
-            drive_letter: vol.drive_letter.clone(),
-            kind: AlertKind::StorageSpike { window_secs: settings.alert_spike_window_secs },
-            source_key,
-            path_hint: folder.path_hint.clone(),
-            root_cause_id: folder.root_cause_id.clone(),
-            title_en,
-            title_vi,
-            delta_bytes: folder.delta_bytes,
-            fired_ts: now_ts,
-        });
     }
     if let Some(raw_pct) = space.free_bytes.saturating_mul(100).checked_div(space.total_bytes) {
         let free_pct = raw_pct.min(100) as u8;

@@ -23,6 +23,10 @@ pub enum AutoUpdateMode {
     Disabled,
 }
 
+const fn default_alerts_enabled() -> bool {
+    true
+}
+
 /// User-editable preferences modifiable without Administrator/UAC elevation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSettings {
@@ -30,6 +34,8 @@ pub struct UserSettings {
     pub sync_interval_secs: u64,
     pub idle_confirm_enabled: bool,
     pub idle_threshold_secs: u64,
+    #[serde(default = "default_alerts_enabled")]
+    pub alerts_enabled: bool,
     pub alert_spike_bytes: u64,
     pub alert_spike_window_secs: i64,
     pub alert_low_free_pct: u8,
@@ -42,11 +48,12 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             language: AppLanguage::Vi,
-            sync_interval_secs: 600,
+            sync_interval_secs: 900,
             idle_confirm_enabled: true,
             idle_threshold_secs: 300,
+            alerts_enabled: true,
             alert_spike_bytes: 2 * 1_073_741_824,
-            alert_spike_window_secs: 600,
+            alert_spike_window_secs: 900,
             alert_low_free_pct: 10,
             alert_low_free_bytes: 15 * 1_073_741_824,
             alert_cooldown_secs: 1800,

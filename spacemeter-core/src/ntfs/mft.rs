@@ -1,5 +1,6 @@
 use crate::error::{CoreError, Result};
-use crate::model::{ClusterCount, EstimateStatus, Frn, FrnEntry, UsnJournalState};
+use crate::model::{ClusterCount, ColdStartBaseline, ColdStartFileMeta, EstimateStatus, Frn, FrnEntry, UsnJournalState};
+use crate::ntfs::usn::filetime_to_unix_secs;
 use crate::ntfs::volume::{decode_utf16le_bytes, open_raw_volume_handle, open_volume_root_handle, query_filesystem_name, root_path, OwnedHandle};
 use crate::storage::normalize_drive_letter;
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ use windows::Win32::System::Ioctl::{
     USN_JOURNAL_DATA_V0, USN_RECORD_V2,
 };
 
+const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
@@ -41,6 +43,9 @@ pub struct ParsedMftRecord {
     pub is_reparse_point: bool,
     pub hardlink_count: u16,
     pub has_attribute_list: bool,
+    pub si_create_ts: i64,
+    pub fn_create_ts: i64,
+    pub last_write_ts: i64,
     pub data_runs: Vec<(u64, u64)>,
 }
 
@@ -139,10 +144,12 @@ fn parse_mft_record_in_place(buf: &mut [u8], fallback_record_num: u64, decode_ru
     let record_num = if rec_num_32 == 0 && fallback_record_num != 0 { fallback_record_num } else { rec_num_32 };
     let frn = Frn(((sequence as u64) << 48) | (record_num & 0x0000_FFFF_FFFF_FFFF));
     let is_dir = (flags & MFT_FLAG_DIRECTORY) != 0;
-    let mut best_name: Option<(u8, Frn, String)> = None;
+    let mut best_name: Option<(u8, Frn, String, i64)> = None;
     let mut allocated_bytes = 0u64;
     let mut is_reparse_point = false;
     let mut has_attribute_list = false;
+    let mut si_create_ts = 0i64;
+    let mut last_write_ts = 0i64;
     let mut data_runs = Vec::new();
     let mut offset = first_attr;
     while offset + 8 <= buf.len() {
@@ -158,6 +165,17 @@ fn parse_mft_record_in_place(buf: &mut [u8], fallback_record_num: u64, decode_ru
         let non_resident = attr[8] != 0;
         let attr_name_len = attr[9];
         match attr_type {
+            ATTR_STANDARD_INFORMATION if !non_resident && attr.len() >= 24 => {
+                let content_len = u32::from_le_bytes(attr[16..20].try_into().ok()?) as usize;
+                let content_off = u16::from_le_bytes([attr[20], attr[21]]) as usize;
+                if content_off + 16 <= attr.len() && content_len >= 16 {
+                    let body = &attr[content_off..attr.len().min(content_off + content_len)];
+                    let create_ft = i64::from_le_bytes(body[0..8].try_into().ok()?);
+                    let write_ft = i64::from_le_bytes(body[8..16].try_into().ok()?);
+                    si_create_ts = filetime_to_unix_secs(create_ft).max(0);
+                    last_write_ts = filetime_to_unix_secs(write_ft).max(0);
+                }
+            }
             ATTR_ATTRIBUTE_LIST => {
                 has_attribute_list = true;
             }
@@ -170,6 +188,8 @@ fn parse_mft_record_in_place(buf: &mut [u8], fallback_record_num: u64, decode_ru
                 if content_off + 66 <= attr.len() && content_len >= 66 {
                     let body = &attr[content_off..attr.len().min(content_off + content_len)];
                     let parent_raw = u64::from_le_bytes(body[0..8].try_into().ok()?);
+                    let fn_create_ft = i64::from_le_bytes(body[8..16].try_into().ok()?);
+                    let fn_create = filetime_to_unix_secs(fn_create_ft).max(0);
                     let fn_flags = u32::from_le_bytes(body[56..60].try_into().ok()?);
                     if (fn_flags & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
                         is_reparse_point = true;
@@ -184,8 +204,8 @@ fn parse_mft_record_in_place(buf: &mut [u8], fallback_record_num: u64, decode_ru
                             0 => 2,
                             _ => 1,
                         };
-                        if best_name.as_ref().is_none_or(|(p, _, _)| priority > *p) {
-                            best_name = Some((priority, Frn(parent_raw), name));
+                        if best_name.as_ref().is_none_or(|(p, _, _, _)| priority > *p) {
+                            best_name = Some((priority, Frn(parent_raw), name, fn_create));
                         }
                     }
                 }
@@ -212,29 +232,42 @@ fn parse_mft_record_in_place(buf: &mut [u8], fallback_record_num: u64, decode_ru
         }
         offset += attr_len;
     }
-    let (parent_frn, name) = best_name.map(|(_, p, n)| (p, n)).unwrap_or((Frn(0), String::new()));
-    Some(ParsedMftRecord { frn, base_record_frn, parent_frn, name, allocated_bytes, is_dir, is_reparse_point, hardlink_count, has_attribute_list, data_runs })
+    let (parent_frn, name, fn_create_ts) = best_name.map(|(_, p, n, ts)| (p, n, ts)).unwrap_or((Frn(0), String::new(), 0));
+    Some(ParsedMftRecord { frn, base_record_frn, parent_frn, name, allocated_bytes, is_dir, is_reparse_point, hardlink_count, has_attribute_list, si_create_ts, fn_create_ts, last_write_ts, data_runs })
 }
 
 /// Merges extension MFT records, deduplicates hard links by FRN, and filters directory reparse points.
 pub fn finalize_mft_records(records: Vec<ParsedMftRecord>, cluster_size: u32) -> Result<Vec<FrnEntry>> {
+    Ok(finalize_mft_cold_start(records, cluster_size, false)?.entries)
+}
+
+/// Finalizes parsed `$MFT` records into `FrnEntry` rows plus optional `ColdStartFileMeta` timestamps.
+pub fn finalize_mft_cold_start(records: Vec<ParsedMftRecord>, cluster_size: u32, collect_timestamps: bool) -> Result<ColdStartBaseline> {
     let mut base_map: HashMap<u64, ParsedMftRecord> = HashMap::with_capacity(records.len());
-    let mut ext_allocs: HashMap<u64, u64> = HashMap::new();
+    let mut ext_records: Vec<ParsedMftRecord> = Vec::new();
     for rec in records {
         if rec.base_record_frn != 0 {
-            let base_idx = Frn(rec.base_record_frn).mft_index();
-            *ext_allocs.entry(base_idx).or_insert(0) += rec.allocated_bytes;
+            ext_records.push(rec);
         } else {
             let idx = rec.frn.mft_index();
             base_map.entry(idx).or_insert(rec);
         }
     }
-    for (base_idx, extra_bytes) in ext_allocs {
+    for ext in ext_records {
+        let base_idx = Frn(ext.base_record_frn).mft_index();
         if let Some(base) = base_map.get_mut(&base_idx) {
-            base.allocated_bytes = base.allocated_bytes.saturating_add(extra_bytes);
+            base.allocated_bytes = base.allocated_bytes.saturating_add(ext.allocated_bytes);
+            base.si_create_ts = base.si_create_ts.max(ext.si_create_ts);
+            base.last_write_ts = base.last_write_ts.max(ext.last_write_ts);
+            if base.name.is_empty() && !ext.name.is_empty() {
+                base.parent_frn = ext.parent_frn;
+                base.name = ext.name;
+                base.fn_create_ts = ext.fn_create_ts;
+            }
         }
     }
     let mut entries = Vec::with_capacity(base_map.len());
+    let mut file_timestamps = Vec::new();
     for (_, rec) in base_map {
         if rec.is_dir && rec.is_reparse_point && rec.frn.mft_index() != 5 {
             continue;
@@ -243,6 +276,9 @@ pub fn finalize_mft_records(records: Vec<ParsedMftRecord>, cluster_size: u32) ->
             continue;
         }
         let clusters = ClusterCount::from_bytes(rec.allocated_bytes, cluster_size)?;
+        if collect_timestamps && !rec.is_dir && clusters.0 > 0 && (rec.si_create_ts > 0 || rec.fn_create_ts > 0 || rec.last_write_ts > 0) {
+            file_timestamps.push(ColdStartFileMeta { frn: rec.frn, si_create_ts: rec.si_create_ts, fn_create_ts: rec.fn_create_ts, last_write_ts: rec.last_write_ts });
+        }
         entries.push(FrnEntry {
             frn: rec.frn,
             parent_frn: rec.parent_frn,
@@ -253,7 +289,7 @@ pub fn finalize_mft_records(records: Vec<ParsedMftRecord>, cluster_size: u32) ->
             hardlink_count: rec.hardlink_count,
         });
     }
-    Ok(entries)
+    Ok(ColdStartBaseline { entries, file_timestamps })
 }
 
 /// Queries active NTFS USN journal metadata for a volume (requires Admin).
@@ -282,6 +318,7 @@ pub fn query_usn_journal_state(drive_letter: &str) -> Result<UsnJournalState> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_scan_via_mft_stream(
     handle: HANDLE,
     mft_zero: &[u8],
@@ -290,7 +327,8 @@ fn try_scan_via_mft_stream(
     cluster_size: u32,
     rec_size: usize,
     mft_valid_len: u64,
-) -> std::result::Result<Vec<FrnEntry>, String> {
+    collect_timestamps: bool,
+) -> std::result::Result<ColdStartBaseline, String> {
     let runs = collect_mft_data_runs(handle, mft_zero, cluster_size, rec_size).map_err(|e| {
         let msg = format!("{source_label} run collection failed ({e})");
         eprintln!("spacemeter-core: $MFT {msg} on {drive_letter}");
@@ -304,11 +342,20 @@ fn try_scan_via_mft_stream(
         eprintln!("spacemeter-core: $MFT {msg} on {drive_letter}");
         msg
     })?;
-    finalize_mft_records(records, cluster_size).map_err(|e| format!("finalize error ({e})"))
+    finalize_mft_cold_start(records, cluster_size, collect_timestamps).map_err(|e| format!("finalize error ({e})"))
 }
 
 /// Scans an NTFS volume baseline by streaming `$MFT` extents sequentially (with USN fallback).
 pub fn scan_ntfs_mft_baseline(drive_letter: &str) -> Result<Vec<FrnEntry>> {
+    Ok(scan_ntfs_mft_internal(drive_letter, false)?.entries)
+}
+
+/// Scans an NTFS volume baseline along with `$STANDARD_INFORMATION` and `$FILE_NAME` timestamps in one `$MFT` pass.
+pub fn scan_ntfs_mft_cold_start(drive_letter: &str) -> Result<ColdStartBaseline> {
+    scan_ntfs_mft_internal(drive_letter, true)
+}
+
+fn scan_ntfs_mft_internal(drive_letter: &str, collect_timestamps: bool) -> Result<ColdStartBaseline> {
     let fs_name = query_filesystem_name(&root_path(drive_letter))?;
     if !fs_name.eq_ignore_ascii_case("NTFS") {
         return Err(CoreError::UnsupportedFilesystem { volume: normalize_drive_letter(drive_letter), fs_name });
@@ -319,8 +366,8 @@ pub fn scan_ntfs_mft_baseline(drive_letter: &str) -> Result<Vec<FrnEntry>> {
     let rec_size = (vol_data.BytesPerFileRecordSegment as usize).max(1024);
     let mft_valid_len = vol_data.MftValidDataLength.max(0) as u64;
     let fallback_reason = match read_single_mft_record(vol_handle.0, 0, rec_size) {
-        Ok(mft_zero) => match try_scan_via_mft_stream(vol_handle.0, &mft_zero, "FSCTL record 0", drive_letter, cluster_size, rec_size, mft_valid_len) {
-            Ok(entries) => return Ok(entries),
+        Ok(mft_zero) => match try_scan_via_mft_stream(vol_handle.0, &mft_zero, "FSCTL record 0", drive_letter, cluster_size, rec_size, mft_valid_len, collect_timestamps) {
+            Ok(baseline) => return Ok(baseline),
             Err(reason) => reason,
         },
         Err(e) => {
@@ -330,14 +377,15 @@ pub fn scan_ntfs_mft_baseline(drive_letter: &str) -> Result<Vec<FrnEntry>> {
         }
     };
     let final_reason = match read_raw_mft_record_zero(vol_handle.0, &vol_data, rec_size) {
-        Ok(raw_zero) => match try_scan_via_mft_stream(vol_handle.0, &raw_zero, "raw MftStartLcn record 0", drive_letter, cluster_size, rec_size, mft_valid_len) {
-            Ok(entries) => return Ok(entries),
+        Ok(raw_zero) => match try_scan_via_mft_stream(vol_handle.0, &raw_zero, "raw MftStartLcn record 0", drive_letter, cluster_size, rec_size, mft_valid_len, collect_timestamps) {
+            Ok(baseline) => return Ok(baseline),
             Err(reason) => reason,
         },
         Err(e) => format!("{fallback_reason}; raw MftStartLcn failed ({e})"),
     };
     eprintln!("spacemeter-core: using fallback USN baseline on {drive_letter} ({final_reason})");
-    fallback_enum_usn_baseline(drive_letter, vol_handle.0, cluster_size)
+    let entries = fallback_enum_usn_baseline(drive_letter, vol_handle.0, cluster_size)?;
+    Ok(ColdStartBaseline { entries, file_timestamps: Vec::new() })
 }
 
 /// Queries allocated bytes and hardlink count for a single file via `OpenFileById`.
@@ -942,5 +990,67 @@ mod tests {
         let mut broken = pre_fixed.clone();
         broken[56 + 4..56 + 8].copy_from_slice(&4u32.to_le_bytes());
         assert!(prepare_fsctl_mft_record(&mut broken).is_err());
+    }
+
+    #[test]
+    fn extracts_standard_information_and_file_name_timestamps_for_cold_start() {
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes());
+        rec[6..8].copy_from_slice(&3u16.to_le_bytes());
+        rec[16..18].copy_from_slice(&2u16.to_le_bytes());
+        rec[18..20].copy_from_slice(&1u16.to_le_bytes());
+        rec[20..22].copy_from_slice(&56u16.to_le_bytes());
+        rec[22..24].copy_from_slice(&MFT_FLAG_IN_USE.to_le_bytes());
+        rec[44..48].copy_from_slice(&77u32.to_le_bytes());
+        let mut off = 56usize;
+        let si_len = 72usize;
+        rec[off..off + 4].copy_from_slice(&ATTR_STANDARD_INFORMATION.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&(si_len as u32).to_le_bytes());
+        rec[off + 16..off + 20].copy_from_slice(&48u32.to_le_bytes());
+        rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
+        let si_create_ft = (1_700_000_000i64 + 11_644_473_600) * 10_000_000;
+        let si_write_ft = (1_705_000_000i64 + 11_644_473_600) * 10_000_000;
+        rec[off + 24..off + 32].copy_from_slice(&si_create_ft.to_le_bytes());
+        rec[off + 32..off + 40].copy_from_slice(&si_write_ft.to_le_bytes());
+        off += si_len;
+        let utf16: Vec<u16> = "archive.zip".encode_utf16().collect();
+        let fn_content = 66 + utf16.len() * 2;
+        let fn_len = (24 + fn_content + 7) & !7;
+        rec[off..off + 4].copy_from_slice(&ATTR_FILE_NAME.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&(fn_len as u32).to_le_bytes());
+        rec[off + 16..off + 20].copy_from_slice(&(fn_content as u32).to_le_bytes());
+        rec[off + 20..off + 22].copy_from_slice(&24u16.to_le_bytes());
+        let fn_body = off + 24;
+        rec[fn_body..fn_body + 8].copy_from_slice(&5u64.to_le_bytes());
+        let fn_create_ft = (1_730_000_000i64 + 11_644_473_600) * 10_000_000;
+        rec[fn_body + 8..fn_body + 16].copy_from_slice(&fn_create_ft.to_le_bytes());
+        rec[fn_body + 64] = utf16.len() as u8;
+        rec[fn_body + 65] = 1;
+        for (idx, code) in utf16.iter().enumerate() {
+            rec[fn_body + 66 + idx * 2..fn_body + 68 + idx * 2].copy_from_slice(&code.to_le_bytes());
+        }
+        off += fn_len;
+        rec[off..off + 4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        rec[off + 4..off + 8].copy_from_slice(&72u32.to_le_bytes());
+        rec[off + 8] = 1;
+        rec[off + 40..off + 48].copy_from_slice(&(64 * 1024u64).to_le_bytes());
+        off += 72;
+        rec[off..off + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        let seq = [0xCD, 0x00];
+        let s1 = [rec[510], rec[511]];
+        let s2 = [rec[1022], rec[1023]];
+        rec[48..50].copy_from_slice(&seq);
+        rec[50..52].copy_from_slice(&s1);
+        rec[52..54].copy_from_slice(&s2);
+        rec[510..512].copy_from_slice(&seq);
+        rec[1022..1024].copy_from_slice(&seq);
+        let parsed = parse_mft_record(&rec, 77, false).unwrap();
+        assert_eq!(parsed.si_create_ts, 1_700_000_000);
+        assert_eq!(parsed.fn_create_ts, 1_730_000_000);
+        assert_eq!(parsed.last_write_ts, 1_705_000_000);
+        let cs = finalize_mft_cold_start(vec![parsed], 4096, true).unwrap();
+        assert_eq!(cs.file_timestamps.len(), 1);
+        assert_eq!(cs.file_timestamps[0].fn_create_ts, 1_730_000_000);
     }
 }

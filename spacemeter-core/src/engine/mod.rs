@@ -1,8 +1,10 @@
 pub mod coalesce;
+pub mod cold_start;
 pub mod estimator;
 pub mod reconcile;
 
 use crate::engine::coalesce::{coalesce_usn_records, is_watched_long_lived_file, CoalescedFrnChange};
+use crate::engine::cold_start::{build_cold_start_payload, ColdStartInput};
 use crate::engine::estimator::{build_estimation_plan, compute_calibration_scale, should_use_estimation};
 use crate::engine::reconcile::reconcile_mft_diff;
 use crate::error::{CoreError, Result};
@@ -12,6 +14,7 @@ use crate::model::{
 };
 use crate::ntfs::BackgroundPriorityGuard;
 use crate::path_filter::PathExcluder;
+use crate::retention::RetentionPolicy;
 use crate::root_cause::RootCauseMatcher;
 use crate::storage::{normalize_drive_letter, Storage, SyncCommitBatch};
 use serde::{Deserialize, Serialize};
@@ -114,20 +117,21 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         self.dirty_open_files
     }
 
-    /// Performs a full baseline scan and stores the initial FRN index and snapshot.
+    /// Performs a full baseline scan, stores the initial FRN index, and reconstructs pre-install NTFS history.
     pub fn scan_baseline(&mut self, drive_letter: &str, volume_guid: String, now_ts: Option<i64>) -> Result<VolumeInfo> {
         let drive = normalize_drive_letter(drive_letter);
         let space = self.backend.query_space(&drive)?;
         let journal = self.backend.query_usn_journal(&drive)?;
-        let raw_entries = self.backend.scan_baseline(&drive)?;
-        let entries = self.excluder.filter_baseline_entries(&drive, raw_entries);
+        let cs_baseline = self.backend.scan_cold_start_baseline(&drive)?;
+        let usn_records = self.backend.read_cold_start_usn(&drive, &journal).unwrap_or_default();
+        let entries = self.excluder.filter_baseline_entries(&drive, cs_baseline.entries);
         let ts = now_ts.unwrap_or_else(unix_now);
         let allocated_bytes: u64 = entries.iter().map(|e| e.allocated_clusters.to_bytes(space.cluster_size)).sum();
         let used_bytes = space.total_bytes.saturating_sub(space.free_bytes);
         let hidden_bytes = (used_bytes as i64).saturating_sub(allocated_bytes as i64);
         let mut vol_info = VolumeInfo {
             volume_id: 0,
-            drive_letter: drive,
+            drive_letter: drive.clone(),
             volume_guid,
             journal_id: journal.journal_id,
             last_usn: journal.next_usn,
@@ -145,8 +149,60 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             sync_kind: SyncKind::Scheduled,
         };
         vol_info.volume_id = self.storage.replace_baseline(&vol_info, &entries, &snapshot)?;
+        let policy = RetentionPolicy::default();
+        let payload = build_cold_start_payload(&ColdStartInput {
+            volume_id: vol_info.volume_id,
+            drive_letter: &drive,
+            cluster_size: space.cluster_size,
+            space,
+            anchor_free_bytes: space.free_bytes,
+            cutoff_ts: ts,
+            is_backfill: false,
+            entries: &entries,
+            file_timestamps: &cs_baseline.file_timestamps,
+            usn_records: &usn_records,
+            excluder: &self.excluder,
+            root_cause: &self.root_cause,
+            policy: &policy,
+        });
+        self.storage.persist_cold_start_history(vol_info.volume_id, ts, &payload)?;
         self.seed_dirty_open_files(&entries);
         Ok(vol_info)
+    }
+
+    /// Backfills pre-install NTFS history once for an already-tracked volume prior to its earliest live snapshot.
+    pub fn backfill_cold_start_history(&mut self, drive_letter: &str, now_ts: i64) -> Result<bool> {
+        let drive = normalize_drive_letter(drive_letter);
+        let Some(vol) = self.storage.get_volume_by_drive(&drive)? else { return Ok(false); };
+        if !self.storage.volume_needs_cold_start_backfill(&drive)? {
+            return Ok(false);
+        }
+        let (cutoff_ts, anchor_free) = self.storage.first_live_snapshot_anchor(vol.volume_id)?.unwrap_or((now_ts, 0));
+        let space = self.backend.query_space(&drive)?;
+        let journal = self.backend.query_usn_journal(&drive)?;
+        let cs_baseline = self.backend.scan_cold_start_baseline(&drive)?;
+        let usn_records = self.backend.read_cold_start_usn(&drive, &journal).unwrap_or_default();
+        let entries = self.excluder.filter_baseline_entries(&drive, cs_baseline.entries);
+        let eff_free = if anchor_free > 0 { anchor_free } else { space.free_bytes };
+        let policy = RetentionPolicy::default();
+        let payload = build_cold_start_payload(&ColdStartInput {
+            volume_id: vol.volume_id,
+            drive_letter: &drive,
+            cluster_size: space.cluster_size,
+            space,
+            anchor_free_bytes: eff_free,
+            cutoff_ts,
+            is_backfill: true,
+            entries: &entries,
+            file_timestamps: &cs_baseline.file_timestamps,
+            usn_records: &usn_records,
+            excluder: &self.excluder,
+            root_cause: &self.root_cause,
+            policy: &policy,
+        });
+        let reconstructed = !payload.is_empty();
+        self.storage.persist_cold_start_history(vol.volume_id, cutoff_ts, &payload)?;
+        Ok(reconstructed)
     }
 
     /// Re-scans the volume's NTFS baseline to refresh `frn_index` and `dir_sizes` while keeping delta history intact.
@@ -305,6 +361,7 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             snapshot,
         };
         self.storage.commit_sync_batch(&batch)?;
+        self.storage.clear_chunk_cache();
         Ok(SyncSummary {
             drive_letter: drive,
             sync_kind,

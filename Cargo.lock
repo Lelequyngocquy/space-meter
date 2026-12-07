@@ -2621,6 +2621,7 @@ dependencies = [
  "clap",
  "iced",
  "serde",
+ "serde_json",
  "spacemeter-core",
  "spacemeter-service",
  "tempfile",

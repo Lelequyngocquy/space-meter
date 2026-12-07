@@ -4,7 +4,10 @@ use crate::engine::{ConfirmSummary, SyncSummary};
 use crate::error::{CoreError, Result};
 use crate::model::QueryRange;
 use crate::ntfs::volume::{to_wide_null, OwnedHandle};
-use crate::storage::{FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery, TimelineBucket};
+use crate::storage::{
+    ExportContextPayload, ExportContextQuery, FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch,
+    LevelPatchQuery, TimelineBucket,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -72,6 +75,7 @@ pub enum IpcRequest {
     QueryTimeline { drive: String, range: QueryRange, bucket_count: usize },
     QueryFolderLevel { drive: String, parent_path: String, range: QueryRange, bucket_count: usize },
     QueryLevelPatch { drive: String, query: LevelPatchQuery },
+    QueryExportContext { drive: String, query: ExportContextQuery },
 }
 
 impl IpcRequest {
@@ -99,6 +103,7 @@ pub enum IpcResponse {
     Timeline(Vec<TimelineBucket>),
     FolderLevel(Box<FolderLevelReport>),
     LevelPatch(LevelDeltaPatch),
+    ExportContext(Box<ExportContextPayload>),
 }
 
 /// Encodes a serializable message into a 4-byte LE length-prefixed postcard frame.

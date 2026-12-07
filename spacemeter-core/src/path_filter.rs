@@ -85,18 +85,39 @@ impl PathExcluder {
         self.is_excluded(full_path) || is_internal_spacemeter_file(file_name)
     }
 
-    /// Filters out baseline entries whose resolved paths lie under excluded prefixes.
+    /// Filters out baseline entries whose resolved paths lie under excluded prefixes without allocating per-file strings.
     pub fn filter_baseline_entries(&self, drive_letter: &str, entries: Vec<FrnEntry>) -> Vec<FrnEntry> {
-        let lookup: HashMap<Frn, (Frn, &str)> = entries.iter().map(|e| (e.frn, (e.parent_frn, e.name.as_str()))).collect();
-        let mut cache: HashMap<Frn, String> = HashMap::with_capacity(entries.len() / 4);
-        let excluded_frns: HashSet<Frn> = entries
-            .iter()
-            .filter_map(|e| {
-                let resolved = resolve_in_memory_path(drive_letter, e.frn, &lookup, &mut cache);
-                if self.is_excluded(&resolved) { Some(e.frn) } else { None }
+        if self.excluded_lower.is_empty() {
+            return entries.into_iter().filter(|e| e.is_dir || !is_internal_spacemeter_file(&e.name)).collect();
+        }
+        let dir_lookup: HashMap<Frn, (Frn, &str)> = entries.iter().filter(|e| e.is_dir).map(|e| (e.frn, (e.parent_frn, e.name.as_str()))).collect();
+        let mut dir_cache: HashMap<Frn, String> = HashMap::with_capacity(dir_lookup.len() / 2 + 1);
+        let mut excluded_dirs: HashSet<Frn> = HashSet::new();
+        let mut partial_dirs: HashMap<Frn, String> = HashMap::new();
+        for &dir_frn in dir_lookup.keys() {
+            let resolved = resolve_in_memory_path(drive_letter, dir_frn, &dir_lookup, &mut dir_cache);
+            let lower = normalize_windows_path(&resolved).to_lowercase();
+            if self.is_excluded(&lower) {
+                excluded_dirs.insert(dir_frn);
+            } else if self.excluded_lower.iter().any(|p| p.len() > lower.len() && p.starts_with(&lower)) {
+                partial_dirs.insert(dir_frn, lower);
+            }
+        }
+        entries
+            .into_iter()
+            .filter(|e| {
+                if e.is_dir {
+                    !excluded_dirs.contains(&e.frn)
+                } else if excluded_dirs.contains(&e.parent_frn) || is_internal_spacemeter_file(&e.name) {
+                    false
+                } else if let Some(parent_lower) = partial_dirs.get(&e.parent_frn) {
+                    let full = if parent_lower.ends_with('\\') { format!("{parent_lower}{}", e.name) } else { format!(r"{parent_lower}\{}", e.name) };
+                    !self.is_excluded(&full)
+                } else {
+                    true
+                }
             })
-            .collect();
-        entries.into_iter().filter(|e| !excluded_frns.contains(&e.frn)).collect()
+            .collect()
     }
 }
 

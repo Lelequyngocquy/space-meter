@@ -31,9 +31,26 @@ fn opens_wal_mode_with_capped_cache_and_page_size() {
     let storage = Storage::open(&db_path).unwrap();
     let (journal, cache, page_size) = storage.pragma_diagnostics().unwrap();
     assert_eq!(journal.to_ascii_lowercase(), "wal");
-    assert_eq!(cache, -4000);
+    assert_eq!(cache, -1500);
     assert_eq!(page_size, 4096);
     assert!(storage.db_size_bytes().unwrap() > 0);
+}
+
+#[test]
+fn read_only_wal_connection_reads_concurrently_without_blocking_writer() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("wal_ro.db");
+    let mut writer = Storage::open(&db_path).unwrap();
+    let baseline = vec![
+        FrnEntry { frn: Frn(5), parent_frn: Frn(5), name: String::new(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(10), parent_frn: Frn(5), name: "Docs".to_string(), allocated_clusters: ClusterCount(0), is_dir: true, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+        FrnEntry { frn: Frn(11), parent_frn: Frn(10), name: "a.bin".to_string(), allocated_clusters: ClusterCount(64), is_dir: false, estimate_status: EstimateStatus::Exact, hardlink_count: 1 },
+    ];
+    let vol_id = writer.replace_baseline(&sample_volume(), &baseline, &sample_snapshot(0, 1000, 0, 0, SyncKind::Scheduled)).unwrap();
+    let mut reader = Storage::open_read_only(&db_path).unwrap();
+    assert_eq!(reader.direct_file_allocated_clusters(vol_id, Frn(10)).unwrap(), 64);
+    assert_eq!(reader.get_frn(vol_id, Frn(11)).unwrap().unwrap().allocated_clusters, ClusterCount(64));
+    assert!(reader.add_ignore_rule("C:\\Tmp", 1000, None).is_err(), "read-only connection must reject writes");
 }
 
 #[test]

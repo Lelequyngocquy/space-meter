@@ -88,6 +88,7 @@ pub enum SyncKind {
     Live,
     Watchdog,
     ResyncGap,
+    ColdStart,
 }
 
 impl SyncKind {
@@ -98,6 +99,7 @@ impl SyncKind {
             Self::Live => "live",
             Self::Watchdog => "watchdog",
             Self::ResyncGap => "resync_gap",
+            Self::ColdStart => "cold_start",
         }
     }
 
@@ -108,6 +110,7 @@ impl SyncKind {
             "live" => Some(Self::Live),
             "watchdog" => Some(Self::Watchdog),
             "resync_gap" => Some(Self::ResyncGap),
+            "cold_start" => Some(Self::ColdStart),
             _ => None,
         }
     }
@@ -259,6 +262,22 @@ pub struct RawUsnRecord {
     pub file_name: String,
 }
 
+/// File-level NTFS `$MFT` timestamps extracted during cold-start baseline scans without bloating runtime `FrnEntry`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdStartFileMeta {
+    pub frn: Frn,
+    pub si_create_ts: i64,
+    pub fn_create_ts: i64,
+    pub last_write_ts: i64,
+}
+
+/// Enriched baseline scan combining exact `FrnEntry` rows with optional `$MFT` timestamps for cold-start reconstruction.
+#[derive(Debug, Clone, Default)]
+pub struct ColdStartBaseline {
+    pub entries: Vec<FrnEntry>,
+    pub file_timestamps: Vec<ColdStartFileMeta>,
+}
+
 /// Trait abstracting filesystem access so non-NTFS backends can plug in later.
 pub trait VolumeBackend: Send + Sync {
     /// Queries total bytes, free bytes, and cluster size via O(1) OS call.
@@ -267,8 +286,16 @@ pub trait VolumeBackend: Send + Sync {
     fn query_usn_journal(&self, drive_letter: &str) -> Result<UsnJournalState>;
     /// Enumerates full baseline file/directory entries from MFT or filesystem.
     fn scan_baseline(&self, drive_letter: &str) -> Result<Vec<FrnEntry>>;
+    /// Enumerates baseline entries plus optional `$MFT` timestamps for one-time cold-start reconstruction.
+    fn scan_cold_start_baseline(&self, drive_letter: &str) -> Result<ColdStartBaseline> {
+        Ok(ColdStartBaseline { entries: self.scan_baseline(drive_letter)?, file_timestamps: Vec::new() })
+    }
     /// Reads USN journal records starting after `start_usn`.
     fn read_usn_since(&self, drive_letter: &str, journal_id: u64, start_usn: i64) -> Result<(Vec<RawUsnRecord>, i64)>;
+    /// Reads bounded pre-existing USN journal records `[first_usn .. next_usn)` for cold-start history reconstruction.
+    fn read_cold_start_usn(&self, _drive_letter: &str, _journal: &UsnJournalState) -> Result<Vec<RawUsnRecord>> {
+        Ok(Vec::new())
+    }
     /// Queries current allocated bytes and hardlink count for an existing FRN.
     fn query_allocated_size(&self, drive_letter: &str, frn: Frn) -> Result<Option<(u64, u16)>>;
     /// Batch-queries allocated bytes and hardlink counts across multiple FRNs using one volume handle.

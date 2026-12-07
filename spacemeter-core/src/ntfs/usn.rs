@@ -1,7 +1,8 @@
 use crate::error::{CoreError, Result};
-use crate::model::{Frn, RawUsnRecord};
+use crate::model::{Frn, RawUsnRecord, UsnJournalState};
 use crate::ntfs::volume::{decode_utf16le_bytes, open_raw_volume_handle};
 use crate::storage::normalize_drive_letter;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
 use windows::Win32::Foundation::{GetLastError, ERROR_HANDLE_EOF, ERROR_JOURNAL_DELETE_IN_PROGRESS, ERROR_JOURNAL_ENTRY_DELETED, ERROR_JOURNAL_NOT_ACTIVE};
@@ -137,6 +138,75 @@ pub fn read_usn_journal_since(drive_letter: &str, journal_id: u64, start_usn: i6
     Ok((all_records, latest_usn))
 }
 
+/// Pushes `batch` into a bounded ring keeping only the newest `max_records` below `end_usn`.
+pub fn push_bounded_cold_start_usn(ring: &mut VecDeque<RawUsnRecord>, batch: Vec<RawUsnRecord>, end_usn: i64, max_records: usize) -> bool {
+    let mut reached_end = false;
+    for rec in batch {
+        if rec.usn >= end_usn {
+            reached_end = true;
+            break;
+        }
+        if ring.len() >= max_records {
+            ring.pop_front();
+        }
+        ring.push_back(rec);
+    }
+    reached_end
+}
+
+/// Reads pre-existing USN history `[first_usn .. next_usn)` bounded to the newest `max_records` entries.
+pub fn read_usn_journal_cold_start(drive_letter: &str, journal: &UsnJournalState, max_records: usize) -> Result<Vec<RawUsnRecord>> {
+    let start_usn = journal.first_usn.max(journal.lowest_valid_usn).max(0);
+    if max_records == 0 || journal.next_usn <= start_usn {
+        return Ok(Vec::new());
+    }
+    let handle = open_raw_volume_handle(drive_letter)?;
+    let mut read_data = READ_USN_JOURNAL_DATA_V0 {
+        StartUsn: start_usn,
+        ReasonMask: u32::MAX,
+        ReturnOnlyOnClose: 0,
+        Timeout: 0,
+        BytesToWaitFor: 0,
+        UsnJournalID: journal.journal_id,
+    };
+    let mut out_buf = vec![0u8; USN_READ_BUFFER_BYTES];
+    let mut ring: VecDeque<RawUsnRecord> = VecDeque::with_capacity(max_records.min(16_384));
+    loop {
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle.0,
+                FSCTL_READ_USN_JOURNAL,
+                Some(&read_data as *const _ as *const c_void),
+                size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                Some(out_buf.as_mut_ptr() as *mut c_void),
+                out_buf.len() as u32,
+                Some(&mut returned),
+                None,
+            )
+        };
+        if ok.is_err() {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_HANDLE_EOF || err == ERROR_JOURNAL_ENTRY_DELETED || err == ERROR_JOURNAL_DELETE_IN_PROGRESS || err == ERROR_JOURNAL_NOT_ACTIVE {
+                break;
+            }
+            return Err(CoreError::Io(std::io::Error::from_raw_os_error(err.0 as i32)));
+        }
+        let len = returned as usize;
+        if len <= size_of::<i64>() {
+            break;
+        }
+        let (next_usn, batch) = parse_usn_response_buffer(&out_buf[..len]);
+        let got_any = !batch.is_empty();
+        let reached_end = push_bounded_cold_start_usn(&mut ring, batch, journal.next_usn, max_records);
+        if reached_end || !got_any || next_usn <= read_data.StartUsn || next_usn >= journal.next_usn {
+            break;
+        }
+        read_data.StartUsn = next_usn;
+    }
+    Ok(ring.into_iter().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +247,15 @@ mod tests {
         assert_eq!(recs[0].parent_frn, Frn(5));
         assert_eq!(recs[0].file_name, "ext4.vhdx");
         assert_eq!(recs[0].timestamp_unix, 1_700_000_100);
+        let mut ring = VecDeque::new();
+        let sample = vec![
+            RawUsnRecord { usn: 10, timestamp_unix: 1, frn: Frn(1), parent_frn: Frn(5), reason: 1, file_attributes: 0, file_name: "a".to_string() },
+            RawUsnRecord { usn: 20, timestamp_unix: 2, frn: Frn(2), parent_frn: Frn(5), reason: 1, file_attributes: 0, file_name: "b".to_string() },
+            RawUsnRecord { usn: 30, timestamp_unix: 3, frn: Frn(3), parent_frn: Frn(5), reason: 1, file_attributes: 0, file_name: "c".to_string() },
+            RawUsnRecord { usn: 40, timestamp_unix: 4, frn: Frn(4), parent_frn: Frn(5), reason: 1, file_attributes: 0, file_name: "d".to_string() },
+        ];
+        assert!(push_bounded_cold_start_usn(&mut ring, sample, 35, 2));
+        let kept: Vec<i64> = ring.into_iter().map(|r| r.usn).collect();
+        assert_eq!(kept, vec![20, 30]);
     }
 }
