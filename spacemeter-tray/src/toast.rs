@@ -1,13 +1,17 @@
 use spacemeter_core::ntfs::volume::to_wide_null;
-use spacemeter_core::{AlertEvent, AppLanguage};
-use windows::core::HSTRING;
+use spacemeter_core::{AlertEvent, AppLanguage, CoreError, Result};
+use std::path::Path;
+use windows::core::{HSTRING, PCWSTR};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_SUCCESS, HWND};
+use windows::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ};
 use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_WARNING, NIM_MODIFY, NOTIFYICONDATAW};
 
 /// Canonical Windows AppUserModelID for SpaceMeter Toast Notifications.
 pub const SPACEMETER_AUMID: &str = "SpaceMeter.Desktop.Monitor";
+/// Canonical custom URI protocol scheme handled by `spacemeter-tray.exe`.
+pub const SPACEMETER_PROTOCOL_SCHEME: &str = "spacemeter";
 
 /// Parsed interactive action triggered from one of the 3 Windows Toast buttons.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,9 +42,9 @@ pub fn build_toast_xml(alert: &AlertEvent, lang: AppLanguage) -> String {
     let enc_drive = percent_encode(&alert.drive_letter);
     let enc_path = percent_encode(&alert.path_hint);
     let enc_src = percent_encode(&alert.source_key);
-    let open_uri = format!("spacemeter://open?drive={enc_drive}&amp;path={enc_path}");
-    let ignore_uri = format!("spacemeter://ignore?pattern={enc_path}");
-    let snooze_uri = format!("spacemeter://snooze?pattern={enc_src}&amp;ttl=3600");
+    let open_uri = format!("{SPACEMETER_PROTOCOL_SCHEME}://open?drive={enc_drive}&amp;path={enc_path}");
+    let ignore_uri = format!("{SPACEMETER_PROTOCOL_SCHEME}://ignore?pattern={enc_path}");
+    let snooze_uri = format!("{SPACEMETER_PROTOCOL_SCHEME}://snooze?pattern={enc_src}&amp;ttl=3600");
     format!(
         "<toast launch=\"{open_uri}\" activationType=\"protocol\">\
          <visual><binding template=\"ToastGeneric\">\
@@ -58,8 +62,14 @@ pub fn build_toast_xml(alert: &AlertEvent, lang: AppLanguage) -> String {
 
 /// Parses a `spacemeter://` callback URI invoked by a Windows Toast action button.
 pub fn parse_action_uri(uri: &str) -> Option<ToastAction> {
-    let rest = uri.trim().strip_prefix("spacemeter://")?;
-    let (verb, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let trimmed = uri.trim().trim_matches('"');
+    let prefix = format!("{SPACEMETER_PROTOCOL_SCHEME}://");
+    if !trimmed.get(..prefix.len())?.eq_ignore_ascii_case(&prefix) {
+        return None;
+    }
+    let rest = &trimmed[prefix.len()..];
+    let (raw_verb, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let verb = raw_verb.trim_end_matches('/');
     let mut params = Vec::new();
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -80,6 +90,51 @@ pub fn parse_action_uri(uri: &str) -> Option<ToastAction> {
         }
         _ => None,
     }
+}
+
+/// Formats the Windows Shell open command line for `spacemeter://` protocol activations.
+pub fn build_protocol_command(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let normalized = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{normalized}\" --action \"%1\"")
+}
+
+/// Registers per-user `spacemeter://` URI protocol and AUMID under `HKCU\Software\Classes`.
+pub fn ensure_toast_protocol_registered() -> Result<()> {
+    let exe_path = std::env::current_exe()?;
+    register_toast_protocol_for_exe(&exe_path)
+}
+
+/// Registers per-user `spacemeter://` URI protocol and AUMID pointing to `exe_path`.
+pub fn register_toast_protocol_for_exe(exe_path: &Path) -> Result<()> {
+    let proto_key = format!(r"Software\Classes\{SPACEMETER_PROTOCOL_SCHEME}");
+    let cmd_key = format!(r"{proto_key}\shell\open\command");
+    let aumid_key = format!(r"Software\Classes\AppUserModelId\{SPACEMETER_AUMID}");
+    let command = build_protocol_command(exe_path);
+    write_hkcu_reg_sz(&proto_key, None, "URL:SpaceMeter Protocol")?;
+    write_hkcu_reg_sz(&proto_key, Some("URL Protocol"), "")?;
+    write_hkcu_reg_sz(&cmd_key, None, &command)?;
+    write_hkcu_reg_sz(&aumid_key, None, "SpaceMeter")?;
+    write_hkcu_reg_sz(&aumid_key, Some("DisplayName"), "SpaceMeter")?;
+    Ok(())
+}
+
+fn write_hkcu_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<()> {
+    let subkey_w = to_wide_null(subkey);
+    let mut hkey = HKEY::default();
+    let create_err = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr()), 0, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, None, &mut hkey, None) };
+    if create_err != ERROR_SUCCESS {
+        return Err(CoreError::Io(std::io::Error::from_raw_os_error(create_err.0 as i32)));
+    }
+    let val_name_w = value_name.map(to_wide_null);
+    let val_ptr = val_name_w.as_ref().map_or(PCWSTR::null(), |w| PCWSTR(w.as_ptr()));
+    let data_bytes: Vec<u8> = to_wide_null(data).into_iter().flat_map(u16::to_le_bytes).collect();
+    let set_err = unsafe { RegSetValueExW(hkey, val_ptr, 0, REG_SZ, Some(&data_bytes)) };
+    let _ = unsafe { RegCloseKey(hkey) };
+    if set_err != ERROR_SUCCESS {
+        return Err(CoreError::Io(std::io::Error::from_raw_os_error(set_err.0 as i32)));
+    }
+    Ok(())
 }
 
 /// Dispatches a native WinRT Toast Notification with 3 buttons, falling back to Win32 balloon tip.
@@ -179,4 +234,32 @@ fn percent_decode(raw: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn parses_standard_and_windows_normalized_protocol_uris() {
+        let std_open = parse_action_uri("spacemeter://open?drive=C%3A&path=C%3A%5CUsers%5CMy%20App").unwrap();
+        assert_eq!(std_open, ToastAction::OpenDetails { drive: "C:".to_string(), path: r"C:\Users\My App".to_string() });
+        let win_norm = parse_action_uri("  \"SPACEMETER://OPEN/?drive=D%3A&path=D%3A%5CGame%20Data\"  ").unwrap();
+        assert_eq!(win_norm, ToastAction::OpenDetails { drive: "D:".to_string(), path: r"D:\Game Data".to_string() });
+        let ignore = parse_action_uri("spacemeter://ignore/?pattern=C%3A%5CLogs").unwrap();
+        assert_eq!(ignore, ToastAction::IgnoreFolder { pattern: r"C:\Logs".to_string() });
+        let snooze = parse_action_uri("SPACEMETER://snooze/?pattern=spike%3Ac%3A&ttl=3600").unwrap();
+        assert_eq!(snooze, ToastAction::Snooze { pattern: "spike:c:".to_string(), ttl_secs: 3600 });
+        assert!(parse_action_uri("https://example.com").is_none());
+        assert!(parse_action_uri("tiếng việt không hợp lệ").is_none());
+    }
+
+    #[test]
+    fn builds_quoted_protocol_command_and_strips_verbatim_prefix() {
+        let spaced = PathBuf::from(r"C:\Program Files\SpaceMeter\spacemeter-tray.exe");
+        assert_eq!(build_protocol_command(&spaced), "\"C:\\Program Files\\SpaceMeter\\spacemeter-tray.exe\" --action \"%1\"");
+        let verbatim = PathBuf::from(r"\\?\D:\SpaceMeter\target\debug\spacemeter-tray.exe");
+        assert_eq!(build_protocol_command(&verbatim), "\"D:\\SpaceMeter\\target\\debug\\spacemeter-tray.exe\" --action \"%1\"");
+    }
 }

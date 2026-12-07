@@ -52,6 +52,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Registry]
 Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SpaceMeterTray"; ValueData: """{app}\{#MyTrayExeName}"""; Flags: uninsdeletevalue
+Root: HKCR; Subkey: "spacemeter"; ValueType: string; ValueName: ""; ValueData: "URL:SpaceMeter Protocol"; Flags: uninsdeletekey
+Root: HKCR; Subkey: "spacemeter"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
+Root: HKCR; Subkey: "spacemeter\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyTrayExeName}"" --action ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\spacemeter"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\SpaceMeter.Desktop.Monitor"; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyServiceExeName}"; Parameters: "install"; StatusMsg: "Registering SpaceMeterService..."; Flags: runhidden waituntilterminated

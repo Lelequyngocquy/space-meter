@@ -37,6 +37,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     assert!(iss.contains("SpaceMeterService"));
     assert!(iss.contains("spacemeter-tray.exe"));
     assert!(iss.contains("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
+    assert!(iss.contains("URL:SpaceMeter Protocol") && iss.contains("--action"));
     assert!(iss.contains("uninstall"));
     assert!(iss.contains("{commonappdata}\\SpaceMeter"));
     let wxs = fs::read_to_string(root.join("packaging/wix/spacemeter.wxs")).unwrap();
@@ -45,6 +46,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     assert!(wxs.contains("DelayedAutoStart=\"yes\""));
     assert!(wxs.contains("ServiceControl"));
     assert!(wxs.contains("SpaceMeterService"));
+    assert!(wxs.contains("Software\\Classes\\spacemeter") && wxs.contains("URL Protocol"));
     let wg_ver = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.yaml")).unwrap();
     let wg_inst = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.installer.yaml")).unwrap();
     let wg_en = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.locale.en-US.yaml")).unwrap();

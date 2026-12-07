@@ -52,6 +52,11 @@
           Name="SpaceMeterTray"
           Type="string"
           Value="&quot;[INSTALLFOLDER]spacemeter-tray.exe&quot;" />
+        <RegistryKey Root="HKLM" Key="Software\Classes\spacemeter" ForceDeleteOnUninstall="yes">
+          <RegistryValue Type="string" Value="URL:SpaceMeter Protocol" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]spacemeter-tray.exe&quot; --action &quot;%1&quot;" />
+        </RegistryKey>
       </Component>
 
       <Component Id="UiComponent" Guid="3C408B14-6D7C-4D47-9D15-31E811B4C103">

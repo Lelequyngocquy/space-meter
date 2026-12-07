@@ -1,5 +1,5 @@
 use crate::actions::{TrayController, WindowsUiLauncher};
-use crate::toast::show_alert_toast;
+use crate::toast::{ensure_toast_protocol_registered, show_alert_toast};
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse};
 use spacemeter_core::ntfs::volume::to_wide_null;
 use spacemeter_core::{AppLanguage, CoreError, Result};
@@ -37,6 +37,9 @@ static TRAY_CTX: OnceLock<Arc<TrayRuntimeContext>> = OnceLock::new();
 
 /// Runs the pure-Win32 System Tray message loop (no GPU/wgpu initialization, ~2-3 MB RAM).
 pub fn run_tray_loop(pipe_name: String) -> Result<()> {
+    if let Err(err) = ensure_toast_protocol_registered() {
+        eprintln!("SpaceMeter protocol registration warning: {err}");
+    }
     let ctx = Arc::new(TrayRuntimeContext {
         pipe_name: pipe_name.clone(),
         controller: TrayController::new(pipe_name.clone(), WindowsUiLauncher),

@@ -331,6 +331,11 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                 }
                 Some(canvas::Action::request_redraw().and_capture())
             }
+            mouse::Event::ButtonPressed(mouse::Button::Right) => {
+                let pos = cursor.position_in(bounds)?;
+                let (_, hit_series, _) = hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), pos, self.scale_mode)?;
+                resolve_line_click_message(&self.drive, &self.current_path, hit_series, mouse::Button::Right).map(|msg| canvas::Action::publish(msg).and_capture())
+            }
             mouse::Event::CursorMoved { .. } => {
                 if let Some(drag) = state.drag {
                     if let Some(pos) = cursor.position() {
@@ -340,7 +345,7 @@ impl canvas::Program<Message> for MultiLineStorageChart {
                                 state.moved_beyond_click = true;
                             }
                         }
-                        if state.moved_beyond_click || !matches!(drag, DragKind::NewInterval { .. }) {
+                        if state.moved_beyond_click || matches!(drag, DragKind::LeftHandle | DragKind::RightHandle) {
                             let rel_x = (local_pos.x - PAD_LEFT).clamp(0.0, plot_w);
                             let idx = x_to_nearest_index(rel_x, n, plot_w);
                             let next = match drag {
@@ -369,17 +374,16 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             mouse::Event::ButtonReleased(mouse::Button::Left) => {
                 let drag = state.drag.take()?;
                 let press_pos = state.press_pos.take();
-                let was_click = !state.moved_beyond_click && matches!(drag, DragKind::NewInterval { .. });
+                let was_click = !state.moved_beyond_click && matches!(drag, DragKind::NewInterval { .. } | DragKind::PanInterval { .. });
                 state.moved_beyond_click = false;
                 let preview = state.preview.take();
                 if was_click {
                     let release_pos = cursor.position_in(bounds).or(press_pos);
                     if let Some(rpos) = release_pos {
                         if let Some((_, hit_series, _)) = hit_test_series_line(&self.series, &self.hidden_series, self.point_timestamps.len(), bounds.size(), rpos, self.scale_mode) {
-                            if is_drillable_series(hit_series, &self.current_path) {
-                                return Some(canvas::Action::publish(Message::DrillDownFolder(hit_series.path.clone())).and_capture());
+                            if let Some(msg) = resolve_line_click_message(&self.drive, &self.current_path, hit_series, mouse::Button::Left) {
+                                return Some(canvas::Action::publish(msg).and_capture());
                             }
-                            return Some(canvas::Action::publish(Message::SelectInspectFolder { drive: self.drive.clone(), path: hit_series.path.clone() }).and_capture());
                         }
                     }
                     if let DragKind::NewInterval { anchor_idx } = drag {
@@ -599,6 +603,15 @@ pub fn build_breadcrumb_segments(drive_letter: &str, current_path: &str) -> Vec<
 /// Returns true when `item` represents a child directory beneath `current_path` (eligible for drill-down).
 pub fn is_drillable_series(item: &FolderSeriesDto, current_path: &str) -> bool {
     item.entry_kind == LevelEntryKind::Directory && !item.path.eq_ignore_ascii_case(current_path)
+}
+
+/// Maps a chart line click to inspection (left-click) or child drill-down (right-click on folders).
+pub fn resolve_line_click_message(drive: &str, current_path: &str, item: &FolderSeriesDto, button: mouse::Button) -> Option<Message> {
+    match button {
+        mouse::Button::Left => Some(Message::SelectInspectFolder { drive: drive.to_string(), path: item.path.clone() }),
+        mouse::Button::Right if is_drillable_series(item, current_path) => Some(Message::DrillDownFolder(item.path.clone())),
+        _ => None,
+    }
 }
 
 /// Builds Top 12 visible chart lines ranked equally across child folders, direct files, and residual direct activity.
@@ -1072,6 +1085,11 @@ mod tests {
         };
         assert!(!is_drillable_series(&file_series, r"C:\"));
         assert!(!is_drillable_series(&other_direct, r"C:\"));
+        assert!(matches!(resolve_line_click_message("C:", r"C:\", &series[0], mouse::Button::Left), Some(Message::SelectInspectFolder { drive, path }) if drive == "C:" && path == r"C:\Docker"));
+        assert!(matches!(resolve_line_click_message("C:", r"C:\", &series[0], mouse::Button::Right), Some(Message::DrillDownFolder(path)) if path == r"C:\Docker"));
+        assert!(matches!(resolve_line_click_message("C:", r"C:\", &file_series, mouse::Button::Left), Some(Message::SelectInspectFolder { drive, path }) if drive == "C:" && path == r"C:\pagefile.sys"));
+        assert!(resolve_line_click_message("C:", r"C:\", &file_series, mouse::Button::Right).is_none());
+        assert!(resolve_line_click_message("C:", r"C:\", &other_direct, mouse::Button::Right).is_none());
         assert_eq!(series_display_label(&file_series, r"C:\", "[Other direct files]"), "pagefile.sys");
         assert_eq!(series_display_label(&other_direct, r"C:\", "[Other direct files]"), "[Other direct files]");
         let level_report = FolderLevelReport {
