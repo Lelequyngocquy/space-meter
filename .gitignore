@@ -1,6 +1,8 @@
 *.md
 *.txt
-!/README.md
+!README.md
 /target/
 /docs/
-/scripts/
+/scripts/versioning/
+/scripts/bump-version.ps1
+ 
