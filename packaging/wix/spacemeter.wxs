@@ -32,7 +32,9 @@
           Start="auto"
           Account="LocalSystem"
           ErrorControl="normal"
-          Arguments="--service" />
+          Arguments="--service">
+          <ServiceConfig DelayedAutoStart="yes" OnInstall="yes" OnReinstall="yes" />
+        </ServiceInstall>
         <ServiceControl
           Id="SpaceMeterServiceControl"
           Start="install"

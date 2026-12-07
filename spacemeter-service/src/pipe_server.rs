@@ -3,7 +3,8 @@ use crate::scheduler::MultiVolumeScheduler;
 use spacemeter_core::ipc::{read_frame_handle, write_frame_handle, IpcRequest, IpcResponse, ServiceStatusDto, VolumeStatusDto};
 use spacemeter_core::ntfs::volume::{to_wide_null, OwnedHandle};
 use spacemeter_core::{
-    current_process_memory_bytes, normalize_drive_letter, AlertEvent, AppConfig, CoreError, Result, VolumeBackend,
+    current_process_memory_bytes, normalize_drive_letter, AlertEvent, AppConfig, AutoUpdateMode, CoreError, Result,
+    Storage, VolumeBackend,
 };
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -33,6 +34,7 @@ const MAX_BUFFERED_ALERTS: usize = 128;
 /// Shared thread-safe service state bridging the scheduler loop and Named Pipe server.
 pub struct ServiceRuntime<B: VolumeBackend, I: IdleDetector> {
     pub scheduler: Mutex<MultiVolumeScheduler<B, I>>,
+    read_storage: Option<Mutex<Storage>>,
     pub config_path: PathBuf,
     cached_config: Mutex<AppConfig>,
     cached_status: Mutex<Option<ServiceStatusDto>>,
@@ -42,11 +44,13 @@ pub struct ServiceRuntime<B: VolumeBackend, I: IdleDetector> {
 }
 
 impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
-    /// Wraps a scheduler and its config file path for concurrent IPC + tick access.
+    /// Wraps a scheduler and its config file path for concurrent IPC + tick access (with a dedicated WAL read-only connection).
     pub fn new(scheduler: MultiVolumeScheduler<B, I>, config_path: PathBuf) -> Self {
         let initial_cfg = scheduler.config().clone();
+        let read_storage = scheduler.storage().db_path().and_then(|p| Storage::open_read_only(p).ok()).map(Mutex::new);
         Self {
             scheduler: Mutex::new(scheduler),
+            read_storage,
             config_path,
             cached_config: Mutex::new(initial_cfg),
             cached_status: Mutex::new(None),
@@ -54,6 +58,25 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
             ignore_rev: AtomicU64::new(1),
             alerts: Mutex::new(VecDeque::new()),
         }
+    }
+
+    /// Returns the active watchdog interval without locking the scheduler mutex.
+    pub fn current_watchdog_secs(&self) -> u64 {
+        self.cached_config.lock().unwrap().system.watchdog_interval_secs.max(5)
+    }
+
+    /// Returns the active auto-update mode without locking the scheduler mutex.
+    pub fn current_auto_update_mode(&self) -> AutoUpdateMode {
+        self.cached_config.lock().unwrap().user.auto_update_mode
+    }
+
+    fn with_read_storage<T, F: FnOnce(&Storage) -> Result<T>>(&self, f: F) -> Result<T> {
+        if let Some(ref ro) = self.read_storage {
+            let guard = ro.lock().unwrap();
+            return f(&guard);
+        }
+        let sched = self.scheduler.lock().unwrap();
+        f(sched.storage())
     }
 
     /// Pre-populates `cached_status` from existing DB volumes before startup baseline maintenance runs.
@@ -174,32 +197,44 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 Ok(IpcResponse::Status(dto))
             }
             IpcRequest::QueryInterval { drive, range, folder_limit, file_limit } => {
-                let sched = self.scheduler.lock().unwrap();
                 let norm = normalize_drive_letter(&drive);
-                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
-                let report = sched.storage().query_interval(vol.volume_id, range, folder_limit, file_limit)?;
+                let report = self.with_read_storage(|st| {
+                    let vol = st.get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm.clone()))?;
+                    st.query_interval(vol.volume_id, range, folder_limit, file_limit)
+                })?;
                 Ok(IpcResponse::Interval(report))
             }
             IpcRequest::QueryTimeline { drive, range, bucket_count } => {
-                let sched = self.scheduler.lock().unwrap();
                 let norm = normalize_drive_letter(&drive);
-                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
-                let buckets = sched.storage().query_timeline(vol.volume_id, range, bucket_count)?;
+                let buckets = self.with_read_storage(|st| {
+                    let vol = st.get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm.clone()))?;
+                    st.query_timeline(vol.volume_id, range, bucket_count)
+                })?;
                 Ok(IpcResponse::Timeline(buckets))
             }
             IpcRequest::QueryFolderLevel { drive, parent_path, range, bucket_count } => {
-                let sched = self.scheduler.lock().unwrap();
                 let norm = normalize_drive_letter(&drive);
-                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
-                let report = sched.storage().query_folder_level(vol.volume_id, &parent_path, range, bucket_count)?;
+                let report = self.with_read_storage(|st| {
+                    let vol = st.get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm.clone()))?;
+                    st.query_folder_level(vol.volume_id, &parent_path, range, bucket_count)
+                })?;
                 Ok(IpcResponse::FolderLevel(Box::new(report)))
             }
             IpcRequest::QueryLevelPatch { drive, query } => {
-                let sched = self.scheduler.lock().unwrap();
                 let norm = normalize_drive_letter(&drive);
-                let vol = sched.storage().get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm))?;
-                let patch = sched.storage().query_level_patch(vol.volume_id, query)?;
+                let patch = self.with_read_storage(|st| {
+                    let vol = st.get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm.clone()))?;
+                    st.query_level_patch(vol.volume_id, query)
+                })?;
                 Ok(IpcResponse::LevelPatch(patch))
+            }
+            IpcRequest::QueryExportContext { drive, query } => {
+                let norm = normalize_drive_letter(&drive);
+                let payload = self.with_read_storage(|st| {
+                    let vol = st.get_volume_by_drive(&norm)?.ok_or_else(|| CoreError::VolumeNotFound(norm.clone()))?;
+                    st.query_export_context(vol.volume_id, &query)
+                })?;
+                Ok(IpcResponse::ExportContext(Box::new(payload)))
             }
             IpcRequest::TriggerSync { drive, exact } => {
                 let mut sched = self.scheduler.lock().unwrap();
@@ -218,10 +253,8 @@ impl<B: VolumeBackend, I: IdleDetector> ServiceRuntime<B, I> {
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::ListIgnoreRules => {
-                let Ok(sched) = self.scheduler.try_lock() else {
-                    return Ok(IpcResponse::IgnoreRules(Vec::new()));
-                };
-                Ok(IpcResponse::IgnoreRules(sched.storage().list_active_ignore_rules(now)?))
+                let rules = self.with_read_storage(|st| st.list_active_ignore_rules(now))?;
+                Ok(IpcResponse::IgnoreRules(rules))
             }
             IpcRequest::AddIgnoreRule { pattern, ttl_secs } => {
                 let mut sched = self.scheduler.lock().unwrap();

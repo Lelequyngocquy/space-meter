@@ -184,7 +184,7 @@ fn scenario_2_long_lived_unclosed_vhdx_grows_5gb_triggers_spike_toast() {
         st.live_sizes.insert(Frn(20), (16 * GIB, 1));
         st.space.free_bytes -= GIB;
     }
-    let tick2 = sched.tick(10_660).unwrap();
+    let tick2 = sched.tick(10_960).unwrap();
     assert_eq!(tick2.syncs[0].tracked_delta_bytes, GIB as i64, "persisted dirty_open_files must catch ongoing unclosed VHDX growth with zero new USN records");
     let vol = sched.storage().get_volume_by_drive("C:").unwrap().unwrap();
     assert_eq!(sched.storage().subtree_allocated_clusters(vol.volume_id, Frn(16)).unwrap() * 4096, 16 * GIB);
@@ -271,8 +271,8 @@ fn scenario_4_24h_soak_ram_db_cap_and_zero_handle_leak() {
     sched.ensure_baselines(start_ts).unwrap();
     let mut warmup_handles = 0u32;
     let mut warmup_ws = 0u64;
-    for cycle in 1..=144i64 {
-        let ts = start_ts + cycle * 600;
+    for cycle in 1..=96i64 {
+        let ts = start_ts + cycle * 900;
         let frn = Frn(10_000 + cycle as u64);
         {
             let mut st = backend.state.lock().unwrap();

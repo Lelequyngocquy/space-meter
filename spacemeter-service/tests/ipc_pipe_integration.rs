@@ -109,6 +109,19 @@ fn named_pipe_allows_user_queries_sync_confirm_and_blocks_non_admin_system_confi
         assert!(matches!(busy_status, IpcResponse::Status(s) if s.volumes.len() == 1 && s.volumes[0].drive_letter == "C:"));
         let busy_cfg = IpcClient::send_oneshot(&pipe_name, &IpcRequest::GetConfig).unwrap();
         assert!(matches!(busy_cfg, IpcResponse::Config(_)));
+        let busy_level = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryFolderLevel { drive: "C:".to_string(), parent_path: r"C:\".to_string(), range: QueryRange::new(0, 2_000_000_000).unwrap(), bucket_count: 4 }).unwrap();
+        assert!(matches!(busy_level, IpcResponse::FolderLevel(ref r) if r.parent_path == r"C:\" && r.depth == 0));
+        let busy_interval = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryInterval { drive: "C:".to_string(), range: QueryRange::new(0, 2_000_000_000).unwrap(), folder_limit: 10, file_limit: 10 }).unwrap();
+        assert!(matches!(busy_interval, IpcResponse::Interval(_)));
+        let busy_timeline = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryTimeline { drive: "C:".to_string(), range: QueryRange::new(0, 2_000_000_000).unwrap(), bucket_count: 8 }).unwrap();
+        assert!(matches!(busy_timeline, IpcResponse::Timeline(_)));
+        let busy_patch = IpcClient::send_oneshot(&pipe_name, &IpcRequest::QueryLevelPatch {
+            drive: "C:".to_string(),
+            query: LevelPatchQuery { range: QueryRange::new(0, 2_000_000_000).unwrap(), parent_path: r"C:\".to_string(), bucket_count: 4, since_delta_id: 0, since_file_id: 0, since_snapshot_id: 0 },
+        }).unwrap();
+        assert!(matches!(busy_patch, IpcResponse::LevelPatch(_)));
+        let busy_ignores = IpcClient::send_oneshot(&pipe_name, &IpcRequest::ListIgnoreRules).unwrap();
+        assert!(matches!(busy_ignores, IpcResponse::IgnoreRules(ref rules) if rules.len() == 1));
     }
     server.signal_stop();
     handle.join().unwrap();

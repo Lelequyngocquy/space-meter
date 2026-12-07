@@ -42,6 +42,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     let wxs = fs::read_to_string(root.join("packaging/wix/spacemeter.wxs")).unwrap();
     assert!(wxs.contains(expected_ver));
     assert!(wxs.contains("ServiceInstall"));
+    assert!(wxs.contains("DelayedAutoStart=\"yes\""));
     assert!(wxs.contains("ServiceControl"));
     assert!(wxs.contains("SpaceMeterService"));
     let wg_ver = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.yaml")).unwrap();

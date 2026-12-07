@@ -3,13 +3,13 @@ use crate::pipe_server::{PipeServer, ServiceRuntime};
 use crate::scheduler::MultiVolumeScheduler;
 use spacemeter_core::ipc::DEFAULT_PIPE_NAME;
 use spacemeter_core::{
-    default_config_path, default_data_dir, default_rules_path, enumerate_fixed_ntfs_volumes, AppConfig, CoreError,
-    NtfsBackend, PathExcluder, Result, RootCauseMatcher, SemVer, Storage, SystemCurlTransport, UpdateManager,
-    DEFAULT_MANIFEST_URL,
+    default_config_path, default_data_dir, default_rules_path, enumerate_fixed_ntfs_volumes, AppConfig,
+    BackgroundPriorityGuard, CoreError, NtfsBackend, PathExcluder, Result, RootCauseMatcher, SemVer, Storage,
+    SystemCurlTransport, UpdateManager, DEFAULT_MANIFEST_URL,
 };
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_service::service::{
@@ -32,7 +32,7 @@ pub fn run_service_dispatcher() -> Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(|e| CoreError::Storage(format!("SCM start failed: {e}")))
 }
 
-/// Registers `SpaceMeterService` under `LocalSystem` with automatic startup (requires Admin).
+/// Registers `SpaceMeterService` under `LocalSystem` with Automatic (Delayed Start) (requires Admin).
 pub fn install_service() -> Result<()> {
     let exe_path = std::env::current_exe()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
@@ -51,6 +51,7 @@ pub fn install_service() -> Result<()> {
     };
     let svc = manager.create_service(&info, ServiceAccess::CHANGE_CONFIG).map_err(|e| CoreError::Storage(format!("service install failed: {e}")))?;
     let _ = svc.set_description("Ultra-low overhead NTFS storage delta & root-cause background monitor.");
+    let _ = svc.set_delayed_auto_start(true);
     Ok(())
 }
 
@@ -68,10 +69,16 @@ pub fn uninstall_service() -> Result<()> {
 
 /// Runs the SpaceMeter background engine + Named Pipe server until `stop_flag` is raised.
 pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<()> {
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+    run_service_loop_with_wake(stop_flag, wake, pipe_name)
+}
+
+/// Event-driven background collector loop sleeping on a `Condvar` (zero 1s CPU polling, off-lock updater).
+pub fn run_service_loop_with_wake(stop_flag: Arc<AtomicBool>, stop_wake: Arc<(Mutex<bool>, Condvar)>, pipe_name: &str) -> Result<()> {
     let data_dir = default_data_dir();
     let current_ver = SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer { major: 0, minor: 1, patch: 0 });
-    let startup_updater = UpdateManager::new(SystemCurlTransport, DEFAULT_MANIFEST_URL, current_ver, &data_dir);
-    if startup_updater.launch_verified_installer_if_pending().ok().flatten().is_some() {
+    let mut updater = UpdateManager::new(SystemCurlTransport, DEFAULT_MANIFEST_URL, current_ver, &data_dir);
+    if updater.launch_verified_installer_if_pending().ok().flatten().is_some() {
         return Ok(());
     }
     let db_path = data_dir.join("spacemeter.db");
@@ -81,7 +88,7 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
     let drives: Vec<String> = enumerate_fixed_ntfs_volumes()?.into_iter().map(|v| v.drive_letter).collect();
     let storage = Storage::open(&db_path)?;
     let scheduler = MultiVolumeScheduler::new(NtfsBackend::new(), WindowsIdleDetector, storage, config, PathExcluder::with_default_data_dir(), matcher, drives)
-        .with_auto_updater_enabled(true);
+        .with_windows_power_aware();
     let runtime = Arc::new(ServiceRuntime::new(scheduler, config_path));
     runtime.prime_cached_status();
     let server = Arc::new(PipeServer::new(pipe_name, stop_flag.clone()));
@@ -91,22 +98,32 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
         let _ = pipe_server_ref.serve(runtime_pipe);
     });
     {
+        let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
         let mut sched = runtime.scheduler.lock().unwrap();
         let _ = sched.ensure_baselines(unix_now());
     }
-    let watchdog_secs = runtime.scheduler.lock().unwrap().config().system.watchdog_interval_secs.max(5);
-    let mut elapsed_secs = 0u64;
+    let (wake_lock, wake_cvar) = &*stop_wake;
     while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_secs(1));
-        elapsed_secs += 1;
-        if elapsed_secs >= watchdog_secs {
-            elapsed_secs = 0;
-            let now = unix_now();
-            let tick_res = runtime.scheduler.lock().unwrap().tick(now);
-            if let Ok(report) = tick_res {
-                runtime.push_alerts(report.alerts);
-            }
+        let watchdog_secs = runtime.current_watchdog_secs();
+        let stopped = wake_lock.lock().unwrap();
+        if *stopped || stop_flag.load(Ordering::SeqCst) {
+            break;
         }
+        let (guard, _) = wake_cvar.wait_timeout(stopped, Duration::from_secs(watchdog_secs)).unwrap();
+        if *guard || stop_flag.load(Ordering::SeqCst) {
+            break;
+        }
+        drop(guard);
+        let now = unix_now();
+        let tick_res = {
+            let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
+            runtime.scheduler.lock().unwrap().tick(now)
+        };
+        if let Ok(report) = tick_res {
+            runtime.push_alerts(report.alerts);
+        }
+        let update_mode = runtime.current_auto_update_mode();
+        let _ = updater.check_and_stage(update_mode, now);
     }
     server.signal_stop();
     let _ = pipe_thread.join();
@@ -115,10 +132,17 @@ pub fn run_service_loop(stop_flag: Arc<AtomicBool>, pipe_name: &str) -> Result<(
 
 fn windows_service_main(_args: Vec<OsString>) {
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_wake = Arc::new((Mutex::new(false), Condvar::new()));
     let handler_stop = stop_flag.clone();
+    let handler_wake = stop_wake.clone();
     let Ok(status_handle) = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             handler_stop.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*handler_wake;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+                cvar.notify_all();
+            }
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -135,7 +159,7 @@ fn windows_service_main(_args: Vec<OsString>) {
         wait_hint: Duration::default(),
         process_id: None,
     });
-    let _ = run_service_loop(stop_flag, DEFAULT_PIPE_NAME);
+    let _ = run_service_loop_with_wake(stop_flag, stop_wake, DEFAULT_PIPE_NAME);
     let _ = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Stopped,

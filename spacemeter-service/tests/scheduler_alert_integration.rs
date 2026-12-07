@@ -117,7 +117,9 @@ fn watchdog_wakes_early_on_2_5gb_spike_ignores_3gb_move_and_enforces_cooldown_an
             RawUsnRecord { usn: 210, timestamp_unix: t0 + 120, frn: Frn(11), parent_frn: Frn(20), reason: reasons::RENAME_NEW_NAME | reasons::CLOSE, file_attributes: reasons::ATTR_DIRECTORY, file_name: "BigGame".to_string() },
         ];
     }
-    let move_tick = scheduler.tick(t0 + 600).unwrap();
+    let still_quiet = scheduler.tick(t0 + 600).unwrap();
+    assert!(still_quiet.syncs.is_empty(), "default 15m cadence must remain quiet at 10m");
+    let move_tick = scheduler.tick(t0 + 900).unwrap();
     assert_eq!(move_tick.syncs.len(), 1);
     assert!(move_tick.alerts.is_empty(), "3 GB move must not trigger false spike alert");
     let spike_bytes = (25 * GIB) / 10;
@@ -126,33 +128,33 @@ fn watchdog_wakes_early_on_2_5gb_spike_ignores_3gb_move_and_enforces_cooldown_an
         st.live_sizes.insert(Frn(99), (spike_bytes, 1));
         st.space.free_bytes = 100 * GIB - spike_bytes;
         st.journal.next_usn = 400;
-        st.usn_records.push(RawUsnRecord { usn: 350, timestamp_unix: t0 + 660, frn: Frn(99), parent_frn: Frn(30), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "ext4.vhdx".to_string() });
+        st.usn_records.push(RawUsnRecord { usn: 350, timestamp_unix: t0 + 960, frn: Frn(99), parent_frn: Frn(30), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "ext4.vhdx".to_string() });
     }
-    let wake_tick = scheduler.tick(t0 + 660).unwrap();
+    let wake_tick = scheduler.tick(t0 + 960).unwrap();
     assert_eq!(wake_tick.watchdog_wakes, vec!["C:".to_string()]);
     assert_eq!(wake_tick.syncs[0].sync_kind, SyncKind::Watchdog);
     assert_eq!(wake_tick.alerts.len(), 1);
-    assert!(matches!(wake_tick.alerts[0].kind, AlertKind::StorageSpike { .. }));
+    assert!(matches!(wake_tick.alerts[0].kind, AlertKind::StorageSpike { window_secs } if window_secs >= 900));
     assert_eq!(wake_tick.alerts[0].delta_bytes, spike_bytes as i64);
     {
         let mut st = backend.state.lock().unwrap();
         st.live_sizes.insert(Frn(100), (spike_bytes, 1));
         st.space.free_bytes = 100 * GIB - 2 * spike_bytes;
         st.journal.next_usn = 500;
-        st.usn_records.push(RawUsnRecord { usn: 450, timestamp_unix: t0 + 720, frn: Frn(100), parent_frn: Frn(30), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "docker_data.vhdx".to_string() });
+        st.usn_records.push(RawUsnRecord { usn: 450, timestamp_unix: t0 + 1020, frn: Frn(100), parent_frn: Frn(30), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "docker_data.vhdx".to_string() });
     }
-    let cooldown_tick = scheduler.tick(t0 + 720).unwrap();
+    let cooldown_tick = scheduler.tick(t0 + 1020).unwrap();
     assert_eq!(cooldown_tick.watchdog_wakes, vec!["C:".to_string()]);
     assert!(cooldown_tick.alerts.is_empty(), "cooldown must suppress repeated alert for same source");
-    scheduler.storage_mut().add_ignore_rule(r"C:\WSL", t0 + 720, Some(3600)).unwrap();
+    scheduler.storage_mut().add_ignore_rule(r"C:\WSL", t0 + 1020, Some(3600)).unwrap();
     {
         let mut st = backend.state.lock().unwrap();
         st.live_sizes.insert(Frn(101), (spike_bytes, 1));
         st.space.free_bytes = 100 * GIB - 3 * spike_bytes;
         st.journal.next_usn = 600;
-        st.usn_records.push(RawUsnRecord { usn: 550, timestamp_unix: t0 + 3000, frn: Frn(101), parent_frn: Frn(30), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "extra.vhdx".to_string() });
+        st.usn_records.push(RawUsnRecord { usn: 550, timestamp_unix: t0 + 3600, frn: Frn(101), parent_frn: Frn(30), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "extra.vhdx".to_string() });
     }
-    let muted_tick = scheduler.tick(t0 + 3000).unwrap();
+    let muted_tick = scheduler.tick(t0 + 3600).unwrap();
     assert!(muted_tick.alerts.is_empty(), "active 1h mute must suppress alert after cooldown expires");
 }
 
@@ -184,11 +186,74 @@ fn idle_confirm_upgrades_estimated_storm_automatically_when_machine_is_idle() {
         st.journal.next_usn = 1000;
         st.space.free_bytes = 100 * GIB - 600 * 8192;
     }
-    let sync_tick = scheduler.tick(t0 + 600).unwrap();
+    let sync_tick = scheduler.tick(t0 + 900).unwrap();
     assert!(sync_tick.syncs[0].estimated_entries > 500);
+    assert!(scheduler.has_pending_estimates("C:"));
     assert!(sync_tick.idle_confirmations.is_empty());
     idle_secs.store(400, Ordering::Relaxed);
-    let idle_tick = scheduler.tick(t0 + 660).unwrap();
+    let idle_tick = scheduler.tick(t0 + 960).unwrap();
     assert_eq!(idle_tick.idle_confirmations.len(), 1);
     assert!(idle_tick.idle_confirmations[0].confirmed_frns > 500);
+    assert!(!scheduler.has_pending_estimates("C:"));
+}
+
+#[test]
+fn battery_mode_relaxes_cadence_to_30m_defers_idle_confirm_and_pure_collector_skips_alerts() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempdir().unwrap();
+    let storage = Storage::open(dir.path().join("battery_pure.db")).unwrap();
+    let baseline = vec![entry(5, 5, "", 0, true), entry(10, 5, "Build", 0, true)];
+    let backend = SimBackend::new(100 * GIB, baseline);
+    let idle_secs = Arc::new(AtomicU64::new(600));
+    let on_battery = Arc::new(AtomicBool::new(true));
+    let bat_flag = on_battery.clone();
+    let mut cfg = AppConfig::default();
+    cfg.user.alerts_enabled = false;
+    let mut scheduler = MultiVolumeScheduler::new(
+        backend.clone(),
+        MockIdle(idle_secs),
+        storage,
+        cfg,
+        PathExcluder::with_default_data_dir(),
+        RootCauseMatcher::builtin(),
+        vec!["C:".to_string()],
+    )
+    .with_power_probe(move || bat_flag.load(Ordering::Relaxed));
+    let t0 = 1_700_000_000i64;
+    scheduler.ensure_baselines(t0).unwrap();
+    assert!(!scheduler.has_pending_estimates("C:"));
+    {
+        let mut st = backend.state.lock().unwrap();
+        for i in 0..600u64 {
+            let frn = Frn(7000 + i);
+            st.live_sizes.insert(frn, (8192, 1));
+            st.usn_records.push(RawUsnRecord { usn: 200 + i as i64, timestamp_unix: t0 + 900, frn, parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::CLOSE, file_attributes: 0x20, file_name: format!("b_{i}.o") });
+        }
+        st.journal.next_usn = 1000;
+        st.space.free_bytes = 100 * GIB - 600 * 8192;
+    }
+    let bat_15m = scheduler.tick(t0 + 900).unwrap();
+    assert!(bat_15m.syncs.is_empty(), "battery mode must relax cadence from 15m to 30m");
+    assert!(!bat_15m.retention_ran, "battery mode must defer retention compaction");
+    let bat_30m = scheduler.tick(t0 + 1800).unwrap();
+    assert_eq!(bat_30m.syncs.len(), 1);
+    assert!(scheduler.has_pending_estimates("C:"));
+    assert!(bat_30m.idle_confirmations.is_empty(), "battery mode must defer idle_confirm");
+    assert!(!bat_30m.retention_ran);
+    {
+        let mut st = backend.state.lock().unwrap();
+        let spike = 3 * GIB;
+        st.live_sizes.insert(Frn(9999), (spike, 1));
+        st.space.free_bytes -= spike;
+        st.journal.next_usn = 1100;
+        st.usn_records.push(RawUsnRecord { usn: 1050, timestamp_unix: t0 + 1860, frn: Frn(9999), parent_frn: Frn(10), reason: reasons::FILE_CREATE | reasons::DATA_EXTEND | reasons::CLOSE, file_attributes: 0x20, file_name: "huge.bin".to_string() });
+    }
+    let pure_spike = scheduler.tick(t0 + 1860).unwrap();
+    assert_eq!(pure_spike.watchdog_wakes, vec!["C:".to_string()]);
+    assert!(pure_spike.alerts.is_empty(), "pure collector with alerts_enabled=false must emit zero alerts");
+    on_battery.store(false, Ordering::Relaxed);
+    let ac_tick = scheduler.tick(t0 + 4000).unwrap();
+    assert_eq!(ac_tick.idle_confirmations.len(), 1, "plugged-in AC tick must run deferred idle_confirm");
+    assert!(ac_tick.retention_ran, "plugged-in AC tick must run deferred retention");
+    assert!(!scheduler.has_pending_estimates("C:"));
 }
