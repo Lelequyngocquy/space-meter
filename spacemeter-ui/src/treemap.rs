@@ -3,8 +3,8 @@ use crate::format::format_signed_bytes;
 use crate::i18n::strings;
 use crate::loading::view_panel_loading;
 use crate::theme::{
-    panel_style, CANVAS_BG, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
-    SURFACE,
+    panel_style, CANVAS_BG, DELETED_CYAN, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN,
+    SELECTION_BLUE, SURFACE,
 };
 use crate::timeline::is_series_hidden;
 use iced::border::Radius;
@@ -125,8 +125,10 @@ fn short_treemap_label(path: &str) -> String {
 fn tile_color(delta_bytes: i64, is_deleted: bool, rank_ratio: f32, hovered: bool) -> Color {
     let boost = if hovered { 0.10 } else { 0.0 };
     if is_deleted {
-        let v = (0.22 + 0.14 * rank_ratio + boost).min(0.55);
-        return Color::from_rgb(v, v + 0.02, v + 0.05);
+        let r = (0.09 + 0.06 * rank_ratio + boost * 0.3).min(0.35);
+        let g = (0.38 + 0.24 * rank_ratio + boost).min(0.76);
+        let b = (0.44 + 0.26 * rank_ratio + boost).min(0.84);
+        return Color::from_rgb(r, g, b);
     }
     if delta_bytes > 0 {
         let r = (0.50 + 0.45 * rank_ratio + boost).min(1.0);
@@ -283,7 +285,7 @@ pub fn view_delta_treemap_panel<'a>(props: DeltaTreemapProps<'a>) -> Element<'a,
             text("|").size(11).color(INK_MUTED),
             text(s.treemap_legend_green).size(11).color(REDUCTION_GREEN),
             text("|").size(11).color(INK_MUTED),
-            text(s.treemap_legend_deleted).size(11).color(INK_MUTED),
+            text(s.treemap_legend_deleted).size(11).color(DELETED_CYAN),
             text("|").size(11).color(INK_MUTED),
             text(s.treemap_legend_area).size(11).color(INK_MUTED),
         ]

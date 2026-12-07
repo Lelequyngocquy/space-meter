@@ -4,7 +4,7 @@ use crate::i18n::strings;
 use crate::loading::view_panel_loading;
 use crate::theme::{
     badge_style, delta_color, divider_style, nav_button, panel_style, slate_input, tag_pill_style, tree_row_button,
-    BORDER, ESTIMATE_AMBER, FOLDER_GOLD, INK_MUTED, INK_PRIMARY, SELECTION_BLUE,
+    BORDER, DELETED_CYAN, ESTIMATE_AMBER, FOLDER_GOLD, INK_MUTED, INK_PRIMARY, SELECTION_BLUE,
 };
 use crate::timeline::is_series_hidden;
 use iced::border::Radius;
@@ -234,10 +234,10 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
             let is_file = r.entry_kind != LevelEntryKind::Directory;
             let chip_style = if r.is_deleted { deleted_chip_style } else if is_file { file_chip_style } else { folder_chip_style };
             let item_glyph = container(space::horizontal().width(Length::Fixed(10.0)).height(Length::Fixed(8.0))).style(chip_style);
-            let name_col = if r.is_deleted { INK_MUTED } else { INK_PRIMARY };
+            let name_col = if r.is_deleted { DELETED_CYAN } else { INK_PRIMARY };
             let name_clip = container(text(r.display_name).size(12).color(name_col).wrapping(text::Wrapping::None)).width(Length::Fill).center_y(Length::Fill).clip(true);
             let path_cell = row![item_glyph, name_clip].spacing(COL_GAP).align_y(Alignment::Center).width(Length::Fill).height(Length::Fill);
-            let d_col = if r.is_deleted { INK_MUTED } else { delta_color(r.delta_bytes) };
+            let d_col = if r.is_deleted { DELETED_CYAN } else { delta_color(r.delta_bytes) };
             let delta_label = container(text(format_signed_bytes(r.delta_bytes)).size(12).font(Font::MONOSPACE).color(d_col).wrapping(text::Wrapping::None))
                 .width(Length::Fixed(DELTA_TEXT_W))
                 .center_y(Length::Fill)
@@ -248,7 +248,7 @@ pub fn view_delta_tree_panel<'a>(props: DeltaTreeProps<'a>) -> Element<'a, Messa
                 .width(Length::Fixed(COL_DELTA_W))
                 .height(Length::Fill);
             let size_cell: Element<'a, Message> = if r.is_deleted {
-                container(text(s.label_deleted_status).size(12).color(INK_MUTED).wrapping(text::Wrapping::None))
+                container(text(s.label_deleted_status).size(12).color(DELETED_CYAN).wrapping(text::Wrapping::None))
                     .width(Length::Fixed(COL_SIZE_W))
                     .center_y(Length::Fill)
                     .clip(true)
@@ -363,7 +363,7 @@ fn file_chip_style(_theme: &iced::Theme) -> container::Style {
 fn deleted_chip_style(_theme: &iced::Theme) -> container::Style {
     container::Style {
         text_color: None,
-        background: Some(Background::Color(INK_MUTED)),
+        background: Some(Background::Color(DELETED_CYAN)),
         border: Border { color: BORDER, width: 0.5, radius: Radius::from(2.0) },
         shadow: Shadow::default(),
         snap: true,

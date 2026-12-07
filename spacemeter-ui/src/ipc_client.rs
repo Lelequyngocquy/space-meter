@@ -1,7 +1,7 @@
 use spacemeter_core::ipc::{IpcClient, IpcRequest, IpcResponse, ServiceStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
-    AppConfig, ConfirmSummary, FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery,
-    QueryRange, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
+    AppConfig, ConfirmSummary, ExportContextPayload, ExportContextQuery, FolderLevelReport, IgnoreRule, IntervalReport,
+    LevelDeltaPatch, LevelPatchQuery, QueryRange, SyncSummary, SystemSettings, TimelineBucket, UserSettings,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -51,6 +51,7 @@ pub trait ServiceClient: Send + Sync {
     fn query_timeline(&self, drive: &str, range: QueryRange, bucket_count: usize) -> Result<Vec<TimelineBucket>, IpcError>;
     fn query_folder_level(&self, drive: &str, parent_path: &str, range: QueryRange, bucket_count: usize) -> Result<FolderLevelReport, IpcError>;
     fn query_level_patch(&self, drive: &str, query: LevelPatchQuery) -> Result<LevelDeltaPatch, IpcError>;
+    fn query_export_context(&self, drive: &str, query: ExportContextQuery) -> Result<ExportContextPayload, IpcError>;
     fn trigger_sync(&self, drive: &str, exact: bool) -> Result<SyncSummary, IpcError>;
     fn trigger_confirm(&self, drive: &str, path: Option<String>) -> Result<ConfirmSummary, IpcError>;
     fn update_user_config(&self, settings: UserSettings) -> Result<(), IpcError>;
@@ -142,6 +143,14 @@ impl ServiceClient for NamedPipeClient {
         match self.call(&req)? {
             IpcResponse::LevelPatch(patch) => Ok(patch),
             other => Err(IpcError::Protocol(format!("unexpected level patch response: {other:?}"))),
+        }
+    }
+
+    fn query_export_context(&self, drive: &str, query: ExportContextQuery) -> Result<ExportContextPayload, IpcError> {
+        let req = IpcRequest::QueryExportContext { drive: drive.to_string(), query };
+        match self.call(&req)? {
+            IpcResponse::ExportContext(payload) => Ok(*payload),
+            other => Err(IpcError::Protocol(format!("unexpected export context response: {other:?}"))),
         }
     }
 

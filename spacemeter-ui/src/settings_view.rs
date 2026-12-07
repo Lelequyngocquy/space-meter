@@ -1,16 +1,20 @@
-use crate::app::Message;
+use crate::app::{ActiveView, Message};
 use crate::i18n::strings;
 use crate::theme::{
-    amber_button, badge_style, nav_button, panel_style, primary_button, slate_input, strip_style, ESTIMATE_AMBER,
-    GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+    amber_button, badge_style, divider_style, modal_backdrop_style, modal_panel_style, nav_button, panel_style,
+    primary_button, slate_input, strip_style, ESTIMATE_AMBER, GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN,
+    SELECTION_BLUE,
 };
-use iced::widget::{button, checkbox, column, container, row, space, text, text_input};
-use iced::{Alignment, Element, Font, Length};
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, Path as CanvasPath, Stroke};
+use iced::widget::{button, checkbox, column, container, mouse_area, opaque, row, scrollable, space, stack, text, text_input};
+use iced::{Alignment, Color, Element, Font, Length, Point, Rectangle, Renderer, Theme};
 use spacemeter_core::{
     default_rules_path, normalize_drive_letter, AppConfig, AppLanguage, AutoUpdateMode, IgnoreRule, RootCauseMatcher,
     SystemSettings, UserSettings,
 };
 use std::collections::HashSet;
+use std::f32::consts::TAU;
 use std::path::Path;
 
 const GIB: u64 = 1_073_741_824;
@@ -64,6 +68,7 @@ impl SettingsDraft {
             sync_interval_secs: sync_mins.clamp(1, 1440) * 60,
             idle_confirm_enabled: self.idle_confirm_enabled,
             idle_threshold_secs: base.idle_threshold_secs,
+            alerts_enabled: base.alerts_enabled,
             alert_spike_bytes: spike_gb.clamp(1, 500) * GIB,
             alert_spike_window_secs: base.alert_spike_window_secs,
             alert_low_free_pct: low_pct.clamp(1, 50),
@@ -115,9 +120,103 @@ pub struct SettingsViewProps<'a> {
     pub saving_system: bool,
 }
 
+/// Crisp vector gear icon rendered on `Canvas` so Windows never falls back to emoji or missing glyphs.
+pub struct GearIcon {
+    pub color: Color,
+}
+
+impl canvas::Program<Message> for GearIcon {
+    type State = ();
+
+    fn draw(&self, _state: &Self::State, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let cx = bounds.width * 0.5;
+        let cy = bounds.height * 0.5;
+        let radius = (bounds.width.min(bounds.height) * 0.5 - 1.5).max(3.0);
+        let ring_r = radius * 0.62;
+        let inner_r = radius * 0.28;
+        let tooth_in = ring_r * 0.92;
+        let tooth_out = radius;
+        let center = Point::new(cx, cy);
+        frame.stroke(&CanvasPath::circle(center, ring_r), Stroke::default().with_color(self.color).with_width(2.0));
+        frame.stroke(&CanvasPath::circle(center, inner_r), Stroke::default().with_color(self.color).with_width(1.6));
+        for i in 0..8 {
+            let angle = (i as f32) * (TAU / 8.0);
+            let p1 = Point::new(cx + tooth_in * angle.cos(), cy + tooth_in * angle.sin());
+            let p2 = Point::new(cx + tooth_out * angle.cos(), cy + tooth_out * angle.sin());
+            frame.stroke(&CanvasPath::line(p1, p2), Stroke::default().with_color(self.color).with_width(2.2).with_line_cap(LineCap::Round));
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Renders a crisp `size x size` Fluent gear icon for the header button and Settings modal title.
+pub fn view_gear_icon<'a>(color: Color, size: f32) -> Element<'a, Message> {
+    Canvas::new(GearIcon { color }).width(Length::Fixed(size)).height(Length::Fixed(size)).into()
+}
+
 /// Renders the full 2-column Settings screen separating User-mode preferences from Admin system config.
 pub fn view_settings<'a>(props: SettingsViewProps<'a>) -> Element<'a, Message> {
     let s = strings(props.lang);
+    let mut header = row![text(s.nav_settings).size(18).color(INK_PRIMARY), space::horizontal()].align_y(Alignment::Center);
+    if let Some(msg) = props.notice {
+        header = header.push(container(text(msg).size(12).color(REDUCTION_GREEN)).padding([4, 10]).style(badge_style(REDUCTION_GREEN)));
+    }
+    column![header, view_settings_columns(&props)].spacing(12).width(Length::Fill).into()
+}
+
+/// Renders Settings inside a centered `70% x 70%` modal popup over a dimmed clickable backdrop.
+pub fn view_settings_modal<'a>(props: SettingsViewProps<'a>) -> Element<'a, Message> {
+    let s = strings(props.lang);
+    let mut header = row![
+        view_gear_icon(SELECTION_BLUE, 18.0),
+        text(s.nav_settings).size(17).color(INK_PRIMARY),
+        space::horizontal(),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if let Some(msg) = props.notice {
+        header = header.push(container(text(msg).size(11.5).color(REDUCTION_GREEN)).padding([3, 10]).style(badge_style(REDUCTION_GREEN)));
+    }
+    header = header.push(
+        button(text(format!("✕  {}", s.viz_close)).size(11.5))
+            .padding([5, 11])
+            .style(nav_button(false))
+            .on_press(Message::SwitchView(ActiveView::Dashboard)),
+    );
+    let divider = container(space::horizontal()).width(Length::Fill).height(Length::Fixed(1.0)).style(divider_style);
+    let body = container(view_settings_columns(&props))
+        .padding(iced::Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 0.0 })
+        .width(Length::Fill);
+    let scroll_body = scrollable(body)
+        .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+        .height(Length::Fill);
+    let modal_card = container(column![header, divider, scroll_body].spacing(10).width(Length::Fill).height(Length::Fill))
+        .padding(18)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(modal_panel_style);
+    let modal_slot = container(opaque(modal_card)).width(Length::FillPortion(70)).height(Length::Fill);
+    let middle_row = row![
+        space::horizontal().width(Length::FillPortion(15)),
+        modal_slot,
+        space::horizontal().width(Length::FillPortion(15)),
+    ]
+    .width(Length::Fill)
+    .height(Length::FillPortion(70));
+    let centered_layer = column![
+        space::vertical().height(Length::FillPortion(15)),
+        middle_row,
+        space::vertical().height(Length::FillPortion(15)),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let backdrop = mouse_area(container(space::horizontal()).width(Length::Fill).height(Length::Fill).style(modal_backdrop_style))
+        .on_press(Message::SwitchView(ActiveView::Dashboard));
+    stack![backdrop, centered_layer].width(Length::Fill).height(Length::Fill).into()
+}
+
+fn view_settings_columns<'a>(props: &SettingsViewProps<'a>) -> Element<'a, Message> {
     let draft = props.draft;
     let user_card = view_user_settings_card(draft, props.lang);
     let ignore_card = view_ignore_rules_card(draft, props.ignore_rules, props.lang);
@@ -125,25 +224,11 @@ pub fn view_settings<'a>(props: SettingsViewProps<'a>) -> Element<'a, Message> {
     let system_card = view_system_settings_card(draft, props.available_drives, props.lang, props.saving_system);
     let left_col = column![user_card, ignore_card].spacing(12).width(Length::FillPortion(6));
     let right_col = column![system_card, rules_card].spacing(12).width(Length::FillPortion(4));
-    let mut header = row![text(s.nav_settings).size(18).color(INK_PRIMARY), space::horizontal()].align_y(Alignment::Center);
-    if let Some(msg) = props.notice {
-        header = header.push(container(text(msg).size(12).color(REDUCTION_GREEN)).padding([4, 10]).style(badge_style(REDUCTION_GREEN)));
-    }
-    column![header, row![left_col, right_col].spacing(14).width(Length::Fill)].spacing(12).width(Length::Fill).into()
+    row![left_col, right_col].spacing(14).width(Length::Fill).into()
 }
 
 fn view_user_settings_card<'a>(draft: &'a SettingsDraft, lang: AppLanguage) -> Element<'a, Message> {
     let s = strings(lang);
-    let cadence_row = row![
-        text(s.settings_sync_interval).size(13).color(INK_PRIMARY),
-        space::horizontal(),
-        button(text("10m").size(12)).padding([4, 9]).style(nav_button(draft.sync_minutes == "10")).on_press(Message::SettingsSyncMinutes("10".to_string())),
-        button(text("30m").size(12)).padding([4, 9]).style(nav_button(draft.sync_minutes == "30")).on_press(Message::SettingsSyncMinutes("30".to_string())),
-        text_input("10", &draft.sync_minutes).on_input(Message::SettingsSyncMinutes).padding([5, 8]).size(12).width(Length::Fixed(64.0)).style(slate_input),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    let idle_row = checkbox(draft.idle_confirm_enabled).label(s.settings_idle_confirm).on_toggle(Message::SettingsIdleConfirm).size(16);
     let lang_row = row![
         text(s.settings_language).size(13).color(INK_PRIMARY),
         space::horizontal(),
@@ -152,6 +237,16 @@ fn view_user_settings_card<'a>(draft: &'a SettingsDraft, lang: AppLanguage) -> E
     ]
     .spacing(6)
     .align_y(Alignment::Center);
+    let cadence_row = row![
+        text(s.settings_sync_interval).size(13).color(INK_PRIMARY),
+        space::horizontal(),
+        button(text("15m").size(12)).padding([4, 9]).style(nav_button(draft.sync_minutes == "15")).on_press(Message::SettingsSyncMinutes("15".to_string())),
+        button(text("30m").size(12)).padding([4, 9]).style(nav_button(draft.sync_minutes == "30")).on_press(Message::SettingsSyncMinutes("30".to_string())),
+        text_input("15", &draft.sync_minutes).on_input(Message::SettingsSyncMinutes).padding([5, 8]).size(12).width(Length::Fixed(64.0)).style(slate_input),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let idle_row = checkbox(draft.idle_confirm_enabled).label(s.settings_idle_confirm).on_toggle(Message::SettingsIdleConfirm).size(16);
     let update_row = row![
         text(s.settings_auto_update).size(13).color(INK_PRIMARY),
         space::horizontal(),
@@ -171,9 +266,9 @@ fn view_user_settings_card<'a>(draft: &'a SettingsDraft, lang: AppLanguage) -> E
     let col = column![
         text(s.settings_user_section).size(15).color(INK_PRIMARY),
         text(s.settings_user_desc).size(12).color(INK_MUTED),
+        lang_row,
         cadence_row,
         idle_row,
-        lang_row,
         update_row,
         alert_grid,
         row![space::horizontal(), button(text(s.btn_save).size(13)).padding([7, 16]).style(primary_button).on_press(Message::SaveUserSettings)],

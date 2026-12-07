@@ -80,6 +80,7 @@ pub fn view_panel_loading<'a>(label: &'a str, phase: f32) -> Element<'a, Message
 pub enum StatusStripTone {
     Loading,
     Estimated,
+    PreInstallHistory,
     Ready,
 }
 
@@ -88,18 +89,21 @@ pub enum StatusStripTone {
 pub struct StatusStripProps<'a> {
     pub loading_label: Option<&'a str>,
     pub confirm_drive: Option<String>,
+    pub has_cold_start_history: bool,
     pub is_confirming: bool,
     pub last_sync_info: String,
     pub phase: f32,
     pub lang: AppLanguage,
 }
 
-/// Resolves which single status strip tone is active (`Loading > Estimated > Ready`).
+/// Resolves which single status strip tone is active (`Loading > Estimated > PreInstallHistory > Ready`).
 pub fn resolve_status_strip_tone(props: &StatusStripProps<'_>) -> StatusStripTone {
     if props.loading_label.is_some() {
         StatusStripTone::Loading
     } else if props.confirm_drive.is_some() {
         StatusStripTone::Estimated
+    } else if props.has_cold_start_history {
+        StatusStripTone::PreInstallHistory
     } else {
         StatusStripTone::Ready
     }
@@ -216,6 +220,10 @@ pub fn view_fixed_status_strip<'a>(props: StatusStripProps<'a>) -> Element<'a, M
             let est_text = format!("{}: {}", s.label_est_badge, s.label_estimated_banner);
             (solid_strip_bar(ESTIMATE_AMBER), status_summary_row(Some(confirm_btn.into()), ESTIMATE_AMBER, est_text, props.last_sync_info))
         }
+        StatusStripTone::PreInstallHistory => {
+            let cs_text = format!("{}: {}", s.label_est_badge, s.label_cold_start_banner);
+            (solid_strip_bar(ESTIMATE_AMBER), status_summary_row(None, ESTIMATE_AMBER, cs_text, props.last_sync_info))
+        }
         StatusStripTone::Ready => {
             (solid_strip_bar(REDUCTION_GREEN), status_summary_row(None, REDUCTION_GREEN, s.loading_ready.to_string(), props.last_sync_info))
         }
@@ -250,15 +258,18 @@ mod tests {
         let loading_with_est = StatusStripProps {
             loading_label: Some("Syncing"),
             confirm_drive: Some("C:".to_string()),
+            has_cold_start_history: true,
             is_confirming: false,
             last_sync_info: String::new(),
             phase: 0.0,
             lang: AppLanguage::Vi,
         };
         let estimated = StatusStripProps { loading_label: None, ..loading_with_est.clone() };
-        let ready = StatusStripProps { loading_label: None, confirm_drive: None, is_confirming: false, last_sync_info: String::new(), phase: 0.0, lang: AppLanguage::Vi };
+        let cold_start = StatusStripProps { confirm_drive: None, ..estimated.clone() };
+        let ready = StatusStripProps { has_cold_start_history: false, ..cold_start.clone() };
         assert_eq!(resolve_status_strip_tone(&loading_with_est), StatusStripTone::Loading);
         assert_eq!(resolve_status_strip_tone(&estimated), StatusStripTone::Estimated);
+        assert_eq!(resolve_status_strip_tone(&cold_start), StatusStripTone::PreInstallHistory);
         assert_eq!(resolve_status_strip_tone(&ready), StatusStripTone::Ready);
     }
 }

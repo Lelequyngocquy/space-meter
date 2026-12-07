@@ -2,7 +2,7 @@ use iced::border::Radius;
 use iced::overlay::menu;
 use iced::theme::Palette;
 use iced::widget::{button, container, pick_list, text_input};
-use iced::{Background, Border, Color, Shadow, Theme};
+use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 /// Exact Windows 11 Fluent Dark palette specified in `docs/ui.txt` (SSOT).
 /// Semantic convention: Red `#F85149` = Growth (`+bytes`), Green `#3FB950` = Reduction (`-bytes`).
@@ -15,6 +15,7 @@ pub const INK_PRIMARY: Color = Color::from_rgb(0.902, 0.929, 0.953);
 pub const INK_MUTED: Color = Color::from_rgb(0.545, 0.580, 0.620);
 pub const GROWTH_RED: Color = Color::from_rgb(0.9725, 0.3176, 0.2863);
 pub const REDUCTION_GREEN: Color = Color::from_rgb(0.247, 0.725, 0.314);
+pub const DELETED_CYAN: Color = Color::from_rgb(0.224, 0.773, 0.812);
 pub const SELECTION_BLUE: Color = Color::from_rgb(0.345, 0.651, 1.000);
 pub const ESTIMATE_AMBER: Color = Color::from_rgb(0.890, 0.702, 0.255);
 pub const FOLDER_GOLD: Color = Color::from_rgb(0.898, 0.725, 0.298);
@@ -66,6 +67,28 @@ pub fn panel_style(_theme: &Theme) -> container::Style {
         background: Some(Background::Color(SURFACE)),
         border: Border { color: BORDER, width: 1.0, radius: Radius::from(10.0) },
         shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Semi-transparent dark scrim dimming the main dashboard behind modal popups.
+pub fn modal_backdrop_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: None,
+        background: Some(Background::Color(Color::from_rgba(0.020, 0.027, 0.043, 0.72))),
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Elevated Fluent Dark modal card floating over the dimmed dashboard (`70%` viewport popup).
+pub fn modal_panel_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(INK_PRIMARY),
+        background: Some(Background::Color(Color::from_rgb(0.067, 0.086, 0.114))),
+        border: Border { color: Color::from_rgba(0.345, 0.651, 1.000, 0.38), width: 1.0, radius: Radius::from(12.0) },
+        shadow: Shadow { color: Color::from_rgba(0.0, 0.0, 0.0, 0.65), offset: Vector::new(0.0, 14.0), blur_radius: 36.0 },
         snap: true,
     }
 }

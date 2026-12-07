@@ -1,5 +1,6 @@
 pub mod app;
 pub mod elevation;
+pub mod export_log;
 pub mod format;
 pub mod i18n;
 pub mod ipc_client;
@@ -13,6 +14,11 @@ pub mod treemap;
 
 pub use app::{ActiveView, DriveChoice, LaunchOptions, Message, SpaceMeterApp};
 pub use elevation::{apply_system_config_file, save_system_settings_selective, ApplyOutcome, UacElevationRunner, WindowsUacElevator};
+pub use export_log::{
+    build_export_context_query, build_export_document, can_export_visible_log, collect_visible_export_scope,
+    default_export_filename, render_and_write_export, DiagnosticExportDocument, ExportBuildInput, ExportEligibility,
+    LogSaveTarget, WindowsLogSaveTarget,
+};
 pub use i18n::{strings, toggle_language, Strings};
 pub use ipc_client::{ConnectionState, IpcError, NamedPipeClient, ServiceClient, ServiceSnapshot};
 pub use root_cause_view::{

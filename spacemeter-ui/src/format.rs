@@ -75,6 +75,11 @@ pub fn format_short_datetime(ts: i64) -> String {
     format_short_parts(split_unix_local(ts))
 }
 
+/// Formats a Unix timestamp with 2-digit year as `"Nov 12 '25"` for multi-month and 1-year chart axes.
+pub fn format_short_date_year(ts: i64) -> String {
+    format_short_date_year_parts(split_unix_local(ts))
+}
+
 /// Formats a Unix timestamp in local time as `"Nov 12, 09:00 AM"`.
 pub fn format_12h_datetime(ts: i64) -> String {
     let (_, month, day, hour, min) = split_unix_local(ts);
@@ -93,6 +98,11 @@ fn format_short_parts((_year, month, day, hour, min): (i64, u32, u32, u32, u32))
     format!("{mon} {day:02}, {hour:02}:{min:02}")
 }
 
+fn format_short_date_year_parts((year, month, day, _hour, _min): (i64, u32, u32, u32, u32)) -> String {
+    let mon = MONTHS[(month.saturating_sub(1) as usize).min(11)];
+    format!("{mon} {day:02} '{:02}", year.rem_euclid(100))
+}
+
 /// Formats a duration in seconds as concise `"7h 30m"`, `"24h"`, or `"15m"`.
 pub fn format_duration_human(secs: i64) -> String {
     let total_mins = (secs.max(0) + 30) / 60;
@@ -106,6 +116,19 @@ pub fn format_duration_human(secs: i64) -> String {
     } else {
         format!("{}m", mins.max(1))
     }
+}
+
+/// Formats a Unix timestamp in local time as `"2026-12-06 14:05:00"`.
+pub fn format_iso_local_datetime(ts: i64) -> String {
+    let (year, month, day, hour, min) = split_unix_local(ts);
+    let sec = ts.rem_euclid(60);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}")
+}
+
+/// Formats a Unix timestamp in local time as compact filename stamp `"20261206-1405"`.
+pub fn format_filename_stamp(ts: i64) -> String {
+    let (year, month, day, hour, min) = split_unix_local(ts);
+    format!("{year:04}{month:02}{day:02}-{hour:02}{min:02}")
 }
 
 /// Formats an interval range for the Top Bar header (`"Nov 12, 09:00 AM -> Nov 13, 09:00 AM (24h)"`).
@@ -175,6 +198,8 @@ mod tests {
         assert_eq!(format_count_commas(999), "999");
         assert_eq!(format_duration_human(7 * 3600 + 30 * 60), "7h 30m");
         assert_eq!(format_short_parts(split_unix_utc(1_700_000_000)), "Nov 14, 22:13");
+        assert_eq!(format_short_date_year_parts(split_unix_utc(1_700_000_000)), "Nov 14 '23");
+        assert_eq!(format_short_date_year(1_700_000_000), format_short_date_year_parts(split_unix_local(1_700_000_000)));
         assert_eq!(format_short_parts(split_unix_utc(1_700_000_000 + 7 * 3600)), "Nov 15, 05:13");
         assert_eq!(format_short_datetime(1_700_000_000), format_short_parts(split_unix_local(1_700_000_000)));
         assert_eq!(format_clock_hm(1_700_000_000), {

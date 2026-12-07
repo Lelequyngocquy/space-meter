@@ -2,8 +2,8 @@ use crate::app::Message;
 use crate::format::format_signed_bytes;
 use crate::i18n::strings;
 use crate::theme::{
-    amber_button, badge_style, delta_color, nav_button, panel_style, strip_style, ESTIMATE_AMBER, GROWTH_RED,
-    INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
+    amber_button, badge_style, delta_color, nav_button, panel_style, strip_style, DELETED_CYAN, ESTIMATE_AMBER,
+    GROWTH_RED, INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
 };
 use iced::widget::{button, column, container, row, scrollable, space, text};
 use iced::{Alignment, Color, Element, Font, Length};
@@ -255,7 +255,13 @@ const fn category_accent(cat: RootCauseCategory) -> Color {
 }
 
 /// Renders the inline Root-Cause Detail card replacing Delta Treemap (`47%` right split) with identical bounds.
-pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool, is_confirming: bool, lang: AppLanguage) -> Element<'a, Message> {
+pub fn view_root_cause_drawer<'a>(
+    detail: RootCauseDetail,
+    can_drill_into: bool,
+    can_confirm_exact: bool,
+    is_confirming: bool,
+    lang: AppLanguage,
+) -> Element<'a, Message> {
     let s = strings(lang);
     let mut header = row![
         text("●").size(12).color(detail.accent),
@@ -267,12 +273,12 @@ pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool,
         header = header.push(container(text(s.label_est_badge).size(10).font(Font::MONOSPACE).color(ESTIMATE_AMBER)).padding([2, 6]).style(badge_style(ESTIMATE_AMBER)));
     }
     if detail.is_deleted {
-        header = header.push(container(text(s.label_deleted_status).size(10).font(Font::MONOSPACE).color(INK_MUTED)).padding([2, 6]).style(badge_style(INK_MUTED)));
+        header = header.push(container(text(s.label_deleted_status).size(10).font(Font::MONOSPACE).color(DELETED_CYAN)).padding([2, 6]).style(badge_style(DELETED_CYAN)));
     }
     if detail.moved_bytes != 0 && detail.net_delta_bytes == 0 {
         header = header.push(container(text(s.label_moved_badge).size(10).font(Font::MONOSPACE).color(SELECTION_BLUE)).padding([2, 6]).style(badge_style(SELECTION_BLUE)));
     }
-    let delta_col = if detail.is_deleted { INK_MUTED } else { delta_color(detail.net_delta_bytes) };
+    let delta_col = if detail.is_deleted { DELETED_CYAN } else { delta_color(detail.net_delta_bytes) };
     header = header
         .push(text(format_signed_bytes(detail.net_delta_bytes)).size(13.5).font(Font::MONOSPACE).color(delta_col))
         .push(button(text(s.viz_close).size(11)).padding([3, 9]).style(nav_button(false)).on_press(Message::CloseInspectDrawer));
@@ -327,7 +333,7 @@ pub fn view_root_cause_drawer<'a>(detail: RootCauseDetail, can_drill_into: bool,
         if can_drill_into {
             actions = actions.push(button(text(format!("{} →", s.btn_drill_into)).size(11)).padding([4, 7]).style(nav_button(false)).on_press(Message::DrillDownFolder(p.clone())));
         }
-        if detail.has_estimated {
+        if detail.has_estimated && can_confirm_exact {
             let mut confirm_btn = button(text(if is_confirming { s.btn_confirming } else { s.btn_confirm_exact }).size(11)).padding([4, 7]).style(amber_button);
             if !is_confirming {
                 confirm_btn = confirm_btn.on_press(Message::TriggerConfirm { drive: detail.drive, path: Some(p) });

@@ -1,4 +1,8 @@
 use crate::elevation::{save_system_settings_selective, ApplyOutcome, WindowsUacElevator};
+use crate::export_log::{
+    build_export_context_query, build_export_document, can_export_visible_log, default_export_filename,
+    render_and_write_export, ExportBuildInput, LogSaveTarget, WindowsLogSaveTarget,
+};
 use crate::format::{
     format_12h_datetime, format_bytes, format_count_commas, format_interval_header, format_relative_ts,
     format_signed_bytes,
@@ -12,7 +16,7 @@ use crate::loading::{advance_loading_phase, view_fixed_status_strip, view_state_
 use crate::root_cause_view::{
     resolve_root_cause_detail, view_root_cause_drawer, InspectedTarget, SafeOsActions, WindowsSafeActions,
 };
-use crate::settings_view::{validate_rules_toml, view_settings, SettingsDraft, SettingsViewProps};
+use crate::settings_view::{validate_rules_toml, view_gear_icon, view_settings_modal, SettingsDraft, SettingsViewProps};
 use crate::theme::{
     divider_style, fluent_menu, fluent_pick_list, nav_button, panel_style, primary_button, spacemeter_theme, GROWTH_RED,
     INK_MUTED, INK_PRIMARY, REDUCTION_GREEN, SELECTION_BLUE,
@@ -24,17 +28,19 @@ use crate::timeline::{
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
 use iced::clipboard;
-use iced::widget::{button, column, container, pick_list, row, scrollable, space, text};
+use iced::widget::{button, column, container, pick_list, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
 use spacemeter_core::ipc::{ServiceStatusDto, VolumeStatusDto, DEFAULT_PIPE_NAME};
 use spacemeter_core::{
     apply_level_patch, build_grid_timestamps, default_rules_path, derive_level_interval_report,
     enumerate_fixed_ntfs_volumes, normalize_drive_letter, normalize_level_path, parent_level_path,
-    selection_index_range, AppConfig, AppLanguage, AutoUpdateMode, ConfirmSummary, FolderLevelReport, IgnoreRule,
-    IntervalReport, LevelDeltaPatch, LevelPatchQuery, QueryRange, RootCauseMatcher, SyncSummary,
+    selection_index_range, AppConfig, AppLanguage, AutoUpdateMode, ConfirmSummary, ExportContextPayload,
+    FolderLevelReport, IgnoreRule, IntervalReport, LevelDeltaPatch, LevelPatchQuery, QueryRange, RootCauseMatcher,
+    SyncSummary,
 };
 use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Startup parameters passed via CLI flags (including launches from `spacemeter-tray` and Toast buttons).
@@ -99,6 +105,10 @@ pub enum Message {
     IsolateSeriesVisibility(String),
     ShowAllSeries,
     HideAllSeries,
+    ExportVisibleLog,
+    ExportPathChosen(Option<PathBuf>),
+    ExportContextLoaded(PathBuf, Result<Box<ExportContextPayload>, IpcError>),
+    ExportFinished(Result<(PathBuf, usize), String>),
     SearchQueryChanged(String),
     SelectInspectFolder { drive: String, path: String },
     CloseInspectDrawer,
@@ -181,6 +191,7 @@ pub struct SpaceMeterApp {
     pub is_loading_timeline: bool,
     pub is_syncing: bool,
     pub is_confirming: bool,
+    pub is_exporting_log: bool,
     pub loading_phase: f32,
     pub now_ts: i64,
     pub status_notice: Option<String>,
@@ -244,6 +255,7 @@ impl SpaceMeterApp {
             is_loading_timeline: false,
             is_syncing: false,
             is_confirming: false,
+            is_exporting_log: false,
             loading_phase: 0.0,
             now_ts,
             status_notice: None,
@@ -357,6 +369,11 @@ impl SpaceMeterApp {
             return true;
         }
         self.active_volume().is_some_and(|v| v.estimated_entries > 0)
+    }
+
+    /// Returns true when the active drive has pending post-install file-storm FRNs eligible for exact confirmation.
+    pub fn has_pending_storm_frns(&self) -> bool {
+        !self.chart_selection.is_single_point() && self.active_volume().is_some_and(|v| v.estimated_entries > 0)
     }
 
     /// Returns the active discrete X-axis time marks (`N` points) for the Hero chart.
@@ -854,7 +871,14 @@ impl SpaceMeterApp {
             Message::SettingsLanguage(lang) => {
                 self.settings_draft.language = lang;
                 self.language = lang;
-                Task::none()
+                self.config.user.language = lang;
+                if matches!(self.connection, ConnectionState::Connected | ConnectionState::InitialScanning) {
+                    let client = self.client.clone();
+                    let user_cfg = self.config.user.clone();
+                    Task::perform(spawn_blocking(move || client.update_user_config(user_cfg)), Message::LanguagePersisted)
+                } else {
+                    Task::none()
+                }
             }
             Message::SettingsAutoUpdate(mode) => {
                 self.settings_draft.auto_update_mode = mode;
@@ -981,10 +1005,110 @@ impl SpaceMeterApp {
                 }
                 Task::none()
             }
+            Message::ExportVisibleLog => {
+                let eligibility = can_export_visible_log(
+                    matches!(self.connection, ConnectionState::Connected),
+                    self.is_syncing,
+                    self.is_exporting_log,
+                    self.folder_level.as_ref(),
+                    &self.hidden_series,
+                    self.chart_selection,
+                );
+                if !eligibility.is_enabled() {
+                    return Task::none();
+                }
+                let drive = self.selected_drive.as_deref().unwrap_or("C:");
+                let default_name = default_export_filename(drive, &self.current_path, self.selected_range.start_ts, self.selected_range.end_ts);
+                let lang = self.language;
+                self.is_exporting_log = true;
+                Task::perform(spawn_blocking(move || WindowsLogSaveTarget.pick_save_path(&default_name, lang)), Message::ExportPathChosen)
+            }
+            Message::ExportPathChosen(path_opt) => {
+                let Some(path) = path_opt else {
+                    self.is_exporting_log = false;
+                    return Task::none();
+                };
+                let s = strings(self.language);
+                let eligibility = can_export_visible_log(
+                    matches!(self.connection, ConnectionState::Connected),
+                    self.is_syncing,
+                    false,
+                    self.folder_level.as_ref(),
+                    &self.hidden_series,
+                    self.chart_selection,
+                );
+                let Some(level) = self.folder_level.as_ref() else {
+                    self.is_exporting_log = false;
+                    self.status_notice = Some(s.export_tooltip_no_data.to_string());
+                    return Task::none();
+                };
+                if !eligibility.is_enabled() {
+                    self.is_exporting_log = false;
+                    self.status_notice = Some(s.export_err_all_hidden.to_string());
+                    return Task::none();
+                }
+                let drive = self.selected_drive.clone().unwrap_or_else(|| "C:".to_string());
+                let query = build_export_context_query(&self.current_path, self.selected_range, level, &self.hidden_series);
+                let client = self.client.clone();
+                Task::perform(
+                    spawn_blocking(move || (path, client.query_export_context(&drive, query).map(Box::new))),
+                    |(p, res)| Message::ExportContextLoaded(p, res),
+                )
+            }
+            Message::ExportContextLoaded(path, ctx_res) => {
+                let s = strings(self.language);
+                let Some(level) = self.folder_level.as_ref() else {
+                    self.is_exporting_log = false;
+                    self.status_notice = Some(s.export_tooltip_no_data.to_string());
+                    return Task::none();
+                };
+                let drive = self.selected_drive.as_deref().unwrap_or("C:");
+                let inspected_path = self.inspected_target.as_ref().map(|InspectedTarget::Folder { path, .. }| path.as_str());
+                let (total_fb, free_fb) = self.active_volume().map(|v| (v.total_bytes, v.free_bytes)).unwrap_or((0, 0));
+                let ctx_ref = ctx_res.as_deref().ok();
+                let Some(doc) = build_export_document(&ExportBuildInput {
+                    drive,
+                    current_path: &self.current_path,
+                    range: self.selected_range,
+                    preset: self.timeline_preset,
+                    selection: self.chart_selection,
+                    level_report: level,
+                    interval_report: self.interval_report.as_ref(),
+                    hidden_series: &self.hidden_series,
+                    search_query: &self.search_query,
+                    inspected_path,
+                    ignore_rules: &self.ignore_rules,
+                    matcher: &self.matcher,
+                    total_bytes_fallback: total_fb,
+                    free_bytes_fallback: free_fb,
+                    backend_context: ctx_ref,
+                }) else {
+                    self.is_exporting_log = false;
+                    self.status_notice = Some(s.export_err_all_hidden.to_string());
+                    return Task::none();
+                };
+                Task::perform(
+                    spawn_blocking(move || render_and_write_export(&WindowsLogSaveTarget, &path, &doc).map(|bytes| (path, bytes))),
+                    Message::ExportFinished,
+                )
+            }
+            Message::ExportFinished(res) => {
+                self.is_exporting_log = false;
+                let s = strings(self.language);
+                match res {
+                    Ok((path, bytes)) => {
+                        self.status_notice = Some(format!("{}: {} ({})", s.export_saved_ok, path.display(), format_bytes(bytes as u64)));
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(format!("{}: {err}", s.export_err_prefix));
+                    }
+                }
+                Task::none()
+            }
         }
     }
 
-    /// Renders the Fluent Dark SpaceMeter layout matching `docs/ui.txt`.
+    /// Renders the Fluent Dark SpaceMeter layout with an optional 70% Settings modal overlay.
     pub fn view(&self) -> Element<'_, Message> {
         let s = strings(self.language);
         let main_area = match &self.connection {
@@ -996,7 +1120,19 @@ impl SpaceMeterApp {
         };
         let footer = self.view_bottom_status_bar(s);
         let layout = column![main_area, footer].spacing(6).padding([8, 14]).width(Length::Fill).height(Length::Fill);
-        container(layout).width(Length::Fill).height(Length::Fill).into()
+        let base_page = container(layout).width(Length::Fill).height(Length::Fill);
+        if self.active_view == ActiveView::Settings && matches!(self.connection, ConnectionState::Connected) && self.status.is_some() {
+            let modal = view_settings_modal(SettingsViewProps {
+                draft: &self.settings_draft,
+                available_drives: &self.available_drives,
+                ignore_rules: &self.ignore_rules,
+                lang: self.language,
+                notice: self.status_notice.as_deref(),
+                saving_system: self.saving_system_settings,
+            });
+            return stack![base_page, modal].width(Length::Fill).height(Length::Fill).into();
+        }
+        base_page.into()
     }
 
     fn view_state_card<'a>(&'a self, title: &'a str, body: &'a str, hint: Option<String>, show_retry: bool, show_spinner: bool) -> Element<'a, Message> {
@@ -1008,26 +1144,18 @@ impl SpaceMeterApp {
             return self.view_state_card(s.status_connecting, s.status_initial_scan_body, None, false, true);
         };
         let top_bar = self.view_top_bar(status, s);
-        if self.active_view == ActiveView::Settings {
-            let settings_body = container(view_settings(SettingsViewProps {
-                draft: &self.settings_draft,
-                available_drives: &self.available_drives,
-                ignore_rules: &self.ignore_rules,
-                lang: self.language,
-                notice: self.status_notice.as_deref(),
-                saving_system: self.saving_system_settings,
-            }))
-            .padding(iced::Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 })
-            .width(Length::Fill);
-            let settings_panel = scrollable(settings_body)
-                .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4)))
-                .height(Length::Fill);
-            return column![top_bar, settings_panel].spacing(10).width(Length::Fill).height(Length::Fill).into();
-        }
         let drive = self.selected_drive.as_deref().unwrap_or("C:");
         let has_gap = self.folder_level.as_ref().is_some_and(|r| !r.resync_gaps.is_empty())
             || self.interval_report.as_ref().is_some_and(|r| !r.resync_gaps.is_empty());
         let is_single_point = self.chart_selection.is_single_point();
+        let export_eligibility = can_export_visible_log(
+            matches!(self.connection, ConnectionState::Connected),
+            self.is_syncing,
+            self.is_exporting_log,
+            self.folder_level.as_ref(),
+            &self.hidden_series,
+            self.chart_selection,
+        );
         let line_chart = view_timeline_panel(TimelinePanelProps {
             drive,
             current_path: &self.current_path,
@@ -1040,6 +1168,7 @@ impl SpaceMeterApp {
             has_resync_gap: has_gap,
             is_loading: self.is_loading_timeline || self.is_syncing,
             loading_phase: self.loading_phase,
+            export_eligibility,
             lang: self.language,
         });
         let selected_path = self.inspected_target.as_ref().map(|InspectedTarget::Folder { path, .. }| path.as_str());
@@ -1057,13 +1186,14 @@ impl SpaceMeterApp {
             matcher: &self.matcher,
             lang: self.language,
         });
+        let can_confirm = self.has_pending_storm_frns();
         let right_lower_panel: Element<'a, Message> = if let Some(target) = &self.inspected_target {
             let scoped = self.folder_level.as_ref().map(|r| r.window_files.as_slice());
             let detail = resolve_root_cause_detail(target, self.interval_report.as_ref(), scoped, &self.matcher, self.language);
             let can_drill = match target {
                 InspectedTarget::Folder { path, .. } => !detail.is_file && !path.eq_ignore_ascii_case(&self.current_path),
             };
-            view_root_cause_drawer(detail, can_drill, self.is_confirming, self.language)
+            view_root_cause_drawer(detail, can_drill, can_confirm, self.is_confirming, self.language)
         } else {
             view_delta_treemap_panel(DeltaTreemapProps {
                 drive,
@@ -1080,10 +1210,12 @@ impl SpaceMeterApp {
         let split_lower = row![tree_panel, right_lower_panel].spacing(10).width(Length::Fill).height(Length::FillPortion(44));
         let sync_ts = self.active_volume().map(|v| v.last_sync_ts).unwrap_or(0);
         let sync_info = format!("({}: {})", s.label_last_sync, format_relative_ts(sync_ts, self.now_ts, self.language));
-        let confirm_drive = self.has_unconfirmed_estimates().then(|| drive.to_string());
+        let confirm_drive = can_confirm.then(|| drive.to_string());
+        let has_cold_start_history = !can_confirm && self.has_unconfirmed_estimates();
         let status_strip = view_fixed_status_strip(StatusStripProps {
             loading_label: self.loading_message(),
             confirm_drive,
+            has_cold_start_history,
             is_confirming: self.is_confirming,
             last_sync_info: sync_info,
             phase: self.loading_phase,
@@ -1157,17 +1289,21 @@ impl SpaceMeterApp {
         if !self.is_syncing {
             scan_btn = scan_btn.on_press(Message::TriggerLiveScan);
         }
-        let next_view = if self.active_view == ActiveView::Settings { ActiveView::Dashboard } else { ActiveView::Settings };
-        let nav_label = if self.active_view == ActiveView::Settings { s.nav_visualize } else { s.nav_settings };
-        let lang_code = if self.language == AppLanguage::Vi { "VI" } else { "EN" };
-        let right_actions = row![
-            stat_card,
-            scan_btn,
-            button(text(nav_label).size(11)).padding([8, 10]).style(nav_button(self.active_view == ActiveView::Settings)).on_press(Message::SwitchView(next_view)),
-            button(text(lang_code).size(11).font(Font::MONOSPACE)).padding([8, 8]).style(nav_button(false)).on_press(Message::ToggleLanguage),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let settings_open = self.active_view == ActiveView::Settings;
+        let next_view = if settings_open { ActiveView::Dashboard } else { ActiveView::Settings };
+        let gear_color = if settings_open { SELECTION_BLUE } else { INK_PRIMARY };
+        let gear_btn = tooltip(
+            button(view_gear_icon(gear_color, 16.0))
+                .padding([8, 9])
+                .style(nav_button(settings_open))
+                .on_press(Message::SwitchView(next_view)),
+            text(s.nav_settings).size(11).color(INK_PRIMARY),
+            tooltip::Position::Bottom,
+        )
+        .padding(6.0)
+        .gap(6.0)
+        .style(panel_style);
+        let right_actions = row![stat_card, scan_btn, gear_btn].spacing(8).align_y(Alignment::Center);
         row![drives_col, preset_col, interval_text, space::horizontal(), right_actions].spacing(10).align_y(Alignment::End).width(Length::Fill).into()
     }
 

@@ -1,5 +1,9 @@
 use crate::app::Message;
-use crate::format::{format_bytes, format_clock_hm, format_duration_human, format_short_datetime, format_signed_bytes};
+use crate::export_log::ExportEligibility;
+use crate::format::{
+    format_bytes, format_clock_hm, format_duration_human, format_short_date_year, format_short_datetime,
+    format_signed_bytes,
+};
 use crate::i18n::strings;
 use crate::loading::view_panel_loading;
 use crate::theme::{
@@ -49,12 +53,24 @@ pub enum TimelinePreset {
     Last1h,
     Last24h,
     Last7d,
+    Last30d,
+    Last90d,
+    Last365d,
     Custom,
 }
 
 impl TimelinePreset {
     /// All presets shown inside the Fluent `Quick preset` dropdown.
-    pub const ALL: [Self; 5] = [Self::Last15m, Self::Last1h, Self::Last24h, Self::Last7d, Self::Custom];
+    pub const ALL: [Self; 8] = [
+        Self::Last15m,
+        Self::Last1h,
+        Self::Last24h,
+        Self::Last7d,
+        Self::Last30d,
+        Self::Last90d,
+        Self::Last365d,
+        Self::Custom,
+    ];
 
     /// Returns the number of discrete segments (`N - 1`) across the Line Chart X-axis.
     pub const fn segment_count(self) -> usize {
@@ -63,6 +79,9 @@ impl TimelinePreset {
             Self::Last1h => 12,
             Self::Last24h | Self::Custom => 24,
             Self::Last7d => 28,
+            Self::Last30d => 30,
+            Self::Last90d => 45,
+            Self::Last365d => 52,
         }
     }
 
@@ -78,6 +97,9 @@ impl TimelinePreset {
             Self::Last1h => 3600,
             Self::Last24h | Self::Custom => 24 * 3600,
             Self::Last7d => 7 * 24 * 3600,
+            Self::Last30d => 30 * 24 * 3600,
+            Self::Last90d => 90 * 24 * 3600,
+            Self::Last365d => 365 * 24 * 3600,
         };
         QueryRange { start_ts: now_ts - secs, end_ts: now_ts }
     }
@@ -90,6 +112,9 @@ impl fmt::Display for TimelinePreset {
             Self::Last1h => f.write_str("Last 1h"),
             Self::Last24h => f.write_str("Last 24h"),
             Self::Last7d => f.write_str("Last 7d"),
+            Self::Last30d => f.write_str("Last 30d"),
+            Self::Last90d => f.write_str("Last 90d"),
+            Self::Last365d => f.write_str("Last 365d"),
             Self::Custom => f.write_str("Custom Range"),
         }
     }
@@ -409,7 +434,13 @@ impl canvas::Program<Message> for MultiLineStorageChart {
             frame.stroke(&Path::line(Point::new(gx, PAD_TOP), Point::new(gx, plot_bottom)), Stroke::default().with_color(Color { a: 0.24, ..BORDER }).with_width(0.8));
             if idx % label_stride == 0 || idx + 1 == n {
                 let ts = self.point_timestamps.get(idx).copied().unwrap_or(0);
-                let tick_str = if span_secs > 90_000 { format_short_datetime(ts) } else { format_clock_hm(ts) };
+                let tick_str = if span_secs > 30 * 86_400 {
+                    format_short_date_year(ts)
+                } else if span_secs > 90_000 {
+                    format_short_datetime(ts)
+                } else {
+                    format_clock_hm(ts)
+                };
                 let approx_half = tick_str.len() as f32 * 3.1;
                 let tx = (gx - approx_half).clamp(PAD_LEFT, (PAD_LEFT + plot_w - approx_half * 2.0).max(PAD_LEFT));
                 frame.fill_text(Text { content: tick_str, position: Point::new(tx, plot_bottom + 27.0), color: INK_MUTED, size: iced::Pixels(10.0), font: Font::MONOSPACE, ..Text::default() });
@@ -747,6 +778,7 @@ pub struct TimelinePanelProps<'a> {
     pub has_resync_gap: bool,
     pub is_loading: bool,
     pub loading_phase: f32,
+    pub export_eligibility: ExportEligibility,
     pub lang: AppLanguage,
 }
 
@@ -760,6 +792,27 @@ pub fn view_timeline_panel<'a>(props: TimelinePanelProps<'a>) -> Element<'a, Mes
     if props.has_resync_gap {
         header = header.push(container(text(s.label_resync_gap).size(11).color(ESTIMATE_AMBER)).padding([2, 8]).style(badge_style(ESTIMATE_AMBER)));
     }
+    let (export_label, export_tip, tip_accent) = match props.export_eligibility {
+        ExportEligibility::Ready { visible_count, is_single_point } => (
+            format!("↓ {} ({visible_count})", s.btn_export_log),
+            if is_single_point { s.export_tooltip_single_point } else { s.export_tooltip_ready },
+            SELECTION_BLUE,
+        ),
+        ExportEligibility::Busy => (s.btn_exporting_log.to_string(), s.btn_exporting_log, SELECTION_BLUE),
+        ExportEligibility::DisabledAllHidden => (format!("↓ {}", s.btn_export_log), s.export_tooltip_all_hidden, ESTIMATE_AMBER),
+        ExportEligibility::DisabledNoData => (format!("↓ {}", s.btn_export_log), s.export_tooltip_no_data, BORDER),
+    };
+    let mut export_btn = button(text(export_label).size(10).color(if props.export_eligibility.is_enabled() { INK_PRIMARY } else { INK_MUTED }))
+        .padding([2, 8])
+        .style(nav_button(false));
+    if props.export_eligibility.is_enabled() {
+        export_btn = export_btn.on_press(Message::ExportVisibleLog);
+    }
+    let export_with_tip = tooltip(export_btn, text(export_tip).size(11).color(INK_PRIMARY), tooltip::Position::Bottom)
+        .padding(6.0)
+        .gap(6.0)
+        .style(legend_tooltip_style(tip_accent));
+    header = header.push(export_with_tip);
     if any_visible {
         header = header.push(button(text(s.chart_hide_all_lines).size(10)).padding([2, 7]).style(nav_button(false)).on_press(Message::HideAllSeries));
     }
@@ -902,6 +955,11 @@ mod tests {
         assert_eq!(TimelinePreset::Last1h.point_count(), 13);
         assert_eq!(TimelinePreset::Last24h.point_count(), 25);
         assert_eq!(TimelinePreset::Last7d.point_count(), 29);
+        assert_eq!(TimelinePreset::Last30d.point_count(), 31);
+        assert_eq!(TimelinePreset::Last90d.point_count(), 46);
+        assert_eq!(TimelinePreset::Last365d.point_count(), 53);
+        let r365 = TimelinePreset::Last365d.chart_range(1_800_000_000);
+        assert_eq!(r365.end_ts - r365.start_ts, 365 * 86_400);
         assert!((index_to_x(0, 25, 480.0) - 0.0).abs() < 1e-4);
         assert!((index_to_x(12, 25, 480.0) - 240.0).abs() < 1e-4);
         assert!((index_to_x(24, 25, 480.0) - 480.0).abs() < 1e-4);
