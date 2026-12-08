@@ -160,7 +160,7 @@ SpaceMeter/
 
 #### Option 1 — Installer or WinGet (Recommended)
 
-Download and run the checksummed `SpaceMeter-Setup-v0.1.1-x64.exe` (Inno Setup) or `SpaceMeter-v0.1.1-x64.msi` (WiX MSI) from [GitHub Releases][releases-url], or install via WinGet once published:
+Download and run the checksummed `SpaceMeter-Setup-v0.1.2-x64.exe` (Inno Setup) or `SpaceMeter-v0.1.2-x64.msi` (WiX MSI) from [GitHub Releases][releases-url], or install via WinGet once published:
 
 ```powershell
 winget install SpaceMeter.SpaceMeter
