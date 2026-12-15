@@ -100,7 +100,9 @@ pub fn run_service_loop_with_wake(stop_flag: Arc<AtomicBool>, stop_wake: Arc<(Mu
     {
         let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
         let mut sched = runtime.scheduler.lock().unwrap();
-        let _ = sched.ensure_baselines(unix_now());
+        if let Err(e) = sched.ensure_baselines(unix_now()) {
+            eprintln!("spacemeter-service: ensure_baselines failed: {e}");
+        }
     }
     let (wake_lock, wake_cvar) = &*stop_wake;
     while !stop_flag.load(Ordering::SeqCst) {
@@ -119,8 +121,9 @@ pub fn run_service_loop_with_wake(stop_flag: Arc<AtomicBool>, stop_wake: Arc<(Mu
             let _bg_guard = BackgroundPriorityGuard::enter_thread_background();
             runtime.scheduler.lock().unwrap().tick(now)
         };
-        if let Ok(report) = tick_res {
-            runtime.push_alerts(report.alerts);
+        match tick_res {
+            Ok(report) => runtime.push_alerts(report.alerts),
+            Err(e) => eprintln!("spacemeter-service: tick failed: {e}"),
         }
         let update_mode = runtime.current_auto_update_mode();
         let _ = updater.check_and_stage(update_mode, now);
