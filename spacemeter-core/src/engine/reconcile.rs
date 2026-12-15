@@ -92,6 +92,9 @@ pub fn reconcile_mft_diff(
         folder_deltas.push(FolderDelta { volume_id, bucket_ts, tier: 0, dir_frn, path_hint, delta_bytes, moved_bytes, estimate_status: EstimateStatus::Exact, root_cause_id });
     }
     let _ = ClusterCount(0);
+    // Sort mutations by FRN for sequential chunk-cache and B-tree access.
+    upserted_frns.sort_by_key(|e| e.frn.0);
+    deleted_frns.sort_by_key(|f| f.0);
     ReconciliationDiff { upserted_frns, deleted_frns, folder_deltas, file_events, tracked_delta_bytes }
 }
 

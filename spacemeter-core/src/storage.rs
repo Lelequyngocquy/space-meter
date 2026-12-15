@@ -824,6 +824,18 @@ impl Storage {
 
     /// Commits USN sync changes, FRN updates, deltas, events, and snapshot atomically.
     pub fn commit_sync_batch(&mut self, batch: &SyncCommitBatch) -> Result<()> {
+        let large_batch = batch.upserted_frns.len() + batch.deleted_frns.len() > LARGE_COMMIT_BATCH_THRESHOLD;
+        if large_batch {
+            let _ = self.conn.execute_batch("PRAGMA cache_size = -65536;");
+        }
+        let res = self.commit_sync_batch_inner(batch, large_batch);
+        if large_batch {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA cache_size = -1500; PRAGMA shrink_memory;");
+        }
+        res
+    }
+
+    fn commit_sync_batch_inner(&mut self, batch: &SyncCommitBatch, large_batch: bool) -> Result<()> {
         let tx = self.conn.transaction()?;
         let updated = tx.execute(
             "UPDATE volumes SET journal_id = ?1, last_usn = ?2, last_sync_ts = ?3, allocated_bytes = MAX(0, allocated_bytes + ?4) WHERE volume_id = ?5",
@@ -832,11 +844,25 @@ impl Storage {
         if updated != 1 {
             return Err(CoreError::VolumeNotFound(format!("volume_id={}", batch.volume_id)));
         }
-        let stats = apply_frn_mutations_and_dir_sizes(&tx, batch.volume_id, &batch.upserted_frns, &batch.deleted_frns, false)?;
-        let _ = tx.execute(
-            "UPDATE volumes SET file_count = MAX(0, file_count + ?1), dir_count = MAX(0, dir_count + ?2) WHERE volume_id = ?3",
-            params![stats.file_delta, stats.dir_delta, batch.volume_id],
-        )?;
+        if large_batch {
+            let cluster_size = tx
+                .query_row("SELECT cluster_size FROM volumes WHERE volume_id = ?1", params![batch.volume_id], |r| r.get::<_, i64>(0))
+                .optional()?
+                .unwrap_or(4096)
+                .max(512) as u32;
+            let (file_count, dir_count, allocated_bytes) = apply_large_sync_batch_tx(&tx, batch.volume_id, cluster_size, &batch.upserted_frns, &batch.deleted_frns)?;
+            // Self-heal cached volume counters directly from the rewritten FRN set.
+            let _ = tx.execute(
+                "UPDATE volumes SET file_count = ?1, dir_count = ?2, allocated_bytes = ?3 WHERE volume_id = ?4",
+                params![file_count, dir_count, allocated_bytes, batch.volume_id],
+            )?;
+        } else {
+            let stats = apply_frn_mutations_and_dir_sizes(&tx, batch.volume_id, &batch.upserted_frns, &batch.deleted_frns, false)?;
+            let _ = tx.execute(
+                "UPDATE volumes SET file_count = MAX(0, file_count + ?1), dir_count = MAX(0, dir_count + ?2) WHERE volume_id = ?3",
+                params![stats.file_delta, stats.dir_delta, batch.volume_id],
+            )?;
+        }
         {
             let mut interner = PathInterner::default();
             let mut ins_folder = tx.prepare_cached(
@@ -3242,6 +3268,80 @@ struct MutationStats {
     cluster_delta: i64,
 }
 
+/// Batches exceeding this mutation count use the bulk in-memory commit path to avoid read amplification.
+const LARGE_COMMIT_BATCH_THRESHOLD: usize = 10_000;
+
+/// Computes the post-commit FRN set in memory, applying upserts, deletes, and orphan reparenting.
+fn compute_final_entries(
+    mut final_map: HashMap<Frn, FrnEntry>,
+    upserted_frns: &[FrnEntry],
+    deleted_frns: &[Frn],
+) -> (Vec<FrnEntry>, usize) {
+    for entry in upserted_frns {
+        final_map.insert(entry.frn, entry.clone());
+    }
+    // Capture post-upsert parent chains of deleted dirs to match per-FRN ordering.
+    let mut deleted_dir_parents: HashMap<u64, u64> = HashMap::new();
+    for &del_frn in deleted_frns {
+        if let Some(old) = final_map.get(&del_frn) {
+            if old.is_dir {
+                deleted_dir_parents.insert(del_frn.0, old.parent_frn.0);
+            }
+        }
+    }
+    for &del_frn in deleted_frns {
+        final_map.remove(&del_frn);
+    }
+    let mut reparented = 0usize;
+    if !deleted_dir_parents.is_empty() {
+        let mut surviving_ancestor: HashMap<u64, u64> = HashMap::with_capacity(deleted_dir_parents.len());
+        for &del_dir in deleted_dir_parents.keys() {
+            let mut cur = del_dir;
+            let mut surviving = 0u64;
+            for _ in 0..64 {
+                let Some(&parent) = deleted_dir_parents.get(&cur) else { break };
+                if parent == cur || parent == 0 {
+                    break;
+                }
+                if !deleted_dir_parents.contains_key(&parent) {
+                    if final_map.get(&Frn(parent)).is_some_and(|e| e.is_dir) {
+                        surviving = parent;
+                    }
+                    break;
+                }
+                cur = parent;
+            }
+            surviving_ancestor.insert(del_dir, surviving);
+        }
+        for entry in final_map.values_mut() {
+            if let Some(&surviving) = surviving_ancestor.get(&entry.parent_frn.0) {
+                if surviving != 0 && surviving != entry.frn.0 {
+                    entry.parent_frn = Frn(surviving);
+                    reparented += 1;
+                }
+            }
+        }
+    }
+    let mut entries: Vec<FrnEntry> = final_map.into_values().collect();
+    entries.sort_by_key(|e| e.frn.0);
+    (entries, reparented)
+}
+
+/// Bulk-rewrites FRN tables and `dir_sizes` in memory, returning exact `(file_count, dir_count, allocated_bytes)`.
+fn apply_large_sync_batch_tx(
+    tx: &Transaction<'_>,
+    volume_id: VolumeId,
+    cluster_size: u32,
+    upserted_frns: &[FrnEntry],
+    deleted_frns: &[Frn],
+) -> Result<(i64, i64, i64)> {
+    let old_map = frn_store::load_all_frns_conn(tx, volume_id)?;
+    let (final_entries, _) = compute_final_entries(old_map, upserted_frns, deleted_frns);
+    let counts = baseline_counts(&final_entries, cluster_size);
+    rewrite_baseline_frn_tables(tx, volume_id, &final_entries)?;
+    Ok(counts)
+}
+
 fn apply_frn_mutations_and_dir_sizes(
     tx: &Transaction<'_>,
     volume_id: VolumeId,
@@ -3250,7 +3350,8 @@ fn apply_frn_mutations_and_dir_sizes(
     force_exact: bool,
 ) -> Result<MutationStats> {
     let mut stats = MutationStats { file_delta: 0, dir_delta: 0, cluster_delta: 0 };
-    let mut tx_cache = ChunkCache::new(64);
+    let tx_cache_capacity = ((upserted_frns.len() + deleted_frns.len()) / 1024).clamp(64, 1024);
+    let mut tx_cache = ChunkCache::new(tx_cache_capacity);
     let mut dirty_est_chunks: HashSet<i64> = HashSet::new();
     let mut moved_dirs: Vec<(u64, u64, u64, i64)> = Vec::new();
     let mut moved_dir_set: HashSet<u64> = HashSet::new();
@@ -3633,6 +3734,7 @@ fn map_volume_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ClusterCount;
     use tempfile::tempdir;
 
     #[test]
@@ -3805,4 +3907,116 @@ mod tests {
         assert_eq!(all.len(), (file_count + 3) as usize);
         assert!(storage.integrity_ok().unwrap());
     }
+    fn entry(frn: u64, parent: u64, name: &str, clusters: u32, is_dir: bool) -> FrnEntry {
+        FrnEntry {
+            frn: Frn(frn),
+            parent_frn: Frn(parent),
+            name: name.to_string(),
+            allocated_clusters: ClusterCount(clusters),
+            is_dir,
+            estimate_status: EstimateStatus::Exact,
+            hardlink_count: 1,
+        }
+    }
+
+    #[test]
+    fn compute_final_entries_reparents_orphans_and_delete_wins() {
+        let old: HashMap<Frn, FrnEntry> = [
+            entry(5, 5, ".", 0, true),
+            entry(10, 5, "Outer", 0, true),
+            entry(11, 10, "Mid", 0, true),
+            entry(12, 11, "Inner", 0, true),
+            entry(100, 12, "", 10, false),
+            entry(101, 11, "", 20, false),
+            entry(102, 10, "", 30, false),
+        ]
+        .into_iter()
+        .map(|e| (e.frn, e))
+        .collect();
+        // Move dir 12 under dir 5 via upsert while also deleting dir 12; post-upsert parent must win.
+        let upserted = vec![entry(12, 5, "Inner", 0, true), entry(102, 10, "", 99, false), entry(103, 12, "", 40, false)];
+        let deleted = vec![Frn(11), Frn(12), Frn(102)];
+        let (final_entries, reparented) = compute_final_entries(old, &upserted, &deleted);
+        let by_frn: HashMap<Frn, &FrnEntry> = final_entries.iter().map(|e| (e.frn, e)).collect();
+        assert_eq!(final_entries.len(), 5);
+        assert!(!by_frn.contains_key(&Frn(102)));
+        assert_eq!(by_frn[&Frn(100)].parent_frn, Frn(5));
+        assert_eq!(by_frn[&Frn(101)].parent_frn, Frn(10));
+        assert_eq!(by_frn[&Frn(103)].parent_frn, Frn(5));
+        assert_eq!(reparented, 3);
+        assert!(final_entries.windows(2).all(|w| w[0].frn.0 < w[1].frn.0), "final entries sorted by FRN");
+    }
+
+    #[test]
+    fn large_batch_commit_matches_small_batch_path() {
+        let mut baseline = vec![
+            entry(5, 5, ".", 0, true),
+            entry(10, 5, "Outer", 0, true),
+            entry(11, 10, "Mid", 0, true),
+            entry(12, 11, "Inner", 0, true),
+            entry(20_000, 12, "", 50, false),
+            entry(20_001, 10, "", 60, false),
+        ];
+        for i in 0..12_000u64 {
+            baseline.push(entry(1_000 + i, 11, "", (i % 7) as u32, false));
+        }
+        let mut upserted: Vec<FrnEntry> = (0..11_000u64).map(|i| entry(1_000 + i, 11, "", (i % 7) as u32 + 1, false)).collect();
+        upserted.push(entry(13, 10, "NewDir", 0, true));
+        upserted.push(entry(30_000, 13, "", 70, false));
+        let mut deleted: Vec<Frn> = (0..100u64).map(|i| Frn(12_500 + i)).collect();
+        deleted.push(Frn(12));
+        assert!(upserted.len() + deleted.len() > LARGE_COMMIT_BATCH_THRESHOLD);
+        let volume = VolumeInfo {
+            volume_id: 0,
+            drive_letter: "C:".to_string(),
+            volume_guid: "g".to_string(),
+            journal_id: 1,
+            last_usn: 100,
+            cluster_size: 4096,
+            enabled: true,
+            last_sync_ts: 1000,
+        };
+        let snapshot = |vol_id: VolumeId, ts: i64, tracked_delta_bytes: i64| VolumeSnapshot {
+            volume_id: vol_id,
+            ts,
+            total_bytes: 1_000_000_000,
+            free_bytes: 500_000_000,
+            tracked_delta_bytes,
+            hidden_delta_bytes: 0,
+            sync_kind: SyncKind::Scheduled,
+        };
+        let batch = |vol_id: VolumeId, ts: i64, up: Vec<FrnEntry>, del: Vec<Frn>, delta: i64| SyncCommitBatch {
+            volume_id: vol_id,
+            journal_id: 1,
+            new_last_usn: ts,
+            sync_ts: ts,
+            upserted_frns: up,
+            deleted_frns: del,
+            folder_deltas: vec![],
+            file_events: vec![],
+            snapshot: snapshot(vol_id, ts, delta),
+        };
+        let deleted_clusters: i64 = (0..100u64).map(|i| ((11_500 + i) % 7) as i64).sum();
+        let total_delta_bytes = (11_000i64 + 70 - deleted_clusters) * 4096;
+        let mut bulk = Storage::open_in_memory().unwrap();
+        let bulk_vol = bulk.replace_baseline(&volume, &baseline, &snapshot(0, 1000, 0)).unwrap();
+        bulk.commit_sync_batch(&batch(bulk_vol, 2000, upserted.clone(), deleted.clone(), 0)).unwrap();
+        let mut small = Storage::open_in_memory().unwrap();
+        let small_vol = small.replace_baseline(&volume, &baseline, &snapshot(0, 1000, 0)).unwrap();
+        for (n, chunk) in upserted.chunks(5_000).enumerate() {
+            let chunk_delta = if n == 0 { total_delta_bytes } else { 0 };
+            small.commit_sync_batch(&batch(small_vol, 2000 + n as i64, chunk.to_vec(), vec![], chunk_delta)).unwrap();
+        }
+        small.commit_sync_batch(&batch(small_vol, 3000, vec![], deleted.clone(), 0)).unwrap();
+        assert_eq!(bulk.load_all_frns(bulk_vol).unwrap(), small.load_all_frns(small_vol).unwrap());
+        for dir in [5u64, 10, 11, 13] {
+            assert_eq!(bulk.subtree_allocated_clusters(bulk_vol, Frn(dir)).unwrap(), small.subtree_allocated_clusters(small_vol, Frn(dir)).unwrap(), "subtree mismatch for dir {dir}");
+            assert_eq!(bulk.direct_file_allocated_clusters(bulk_vol, Frn(dir)).unwrap(), small.direct_file_allocated_clusters(small_vol, Frn(dir)).unwrap(), "direct mismatch for dir {dir}");
+        }
+        assert_eq!(bulk.subtree_allocated_clusters(bulk_vol, Frn(12)).unwrap(), 0);
+        assert_eq!(bulk.get_frn(bulk_vol, Frn(20_000)).unwrap().unwrap().parent_frn, Frn(11));
+        assert_eq!(bulk.fast_volume_stats(bulk_vol).unwrap(), bulk.volume_index_stats(bulk_vol, 4096).unwrap());
+        assert_eq!(bulk.fast_volume_stats(bulk_vol).unwrap(), small.fast_volume_stats(small_vol).unwrap());
+    }
+
 }
