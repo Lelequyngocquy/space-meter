@@ -29,6 +29,9 @@ const MFT_FLAG_IN_USE: u16 = 0x0001;
 const MFT_FLAG_DIRECTORY: u16 = 0x0002;
 const ATTR_FLAG_COMPRESSED: u16 = 0x0001;
 const ATTR_FLAG_SPARSE: u16 = 0x8000;
+const NTFS_RESERVED_MFT_RECORDS: u64 = 24;
+const NTFS_ROOT_MFT_INDEX: u64 = 5;
+const NTFS_EXTEND_MFT_INDEX: u64 = 11;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Decoded intermediate record parsed from a single NTFS MFT FILE entry.
@@ -78,7 +81,13 @@ pub fn apply_usa_fixup(record: &mut [u8]) -> bool {
 
 /// Decodes NTFS non-resident mapping pairs into `(start_lcn, cluster_count)` extents.
 pub fn parse_data_runs(runs: &[u8]) -> Vec<(u64, u64)> {
+    parse_data_runs_with_vcn(runs).0
+}
+
+/// Decodes NTFS mapping pairs into physical `(start_lcn, cluster_count)` extents plus total VCN cluster span.
+fn parse_data_runs_with_vcn(runs: &[u8]) -> (Vec<(u64, u64)>, u64) {
     let mut extents = Vec::new();
+    let mut total_vcn_clusters = 0u64;
     let mut pos = 0usize;
     let mut current_lcn = 0i64;
     while pos < runs.len() {
@@ -97,6 +106,7 @@ pub fn parse_data_runs(runs: &[u8]) -> Vec<(u64, u64)> {
             cluster_count |= (runs[pos + i] as u64) << (i * 8);
         }
         pos += len_size;
+        total_vcn_clusters = total_vcn_clusters.saturating_add(cluster_count);
         if off_size > 0 {
             let mut lcn_delta = 0i64;
             for i in 0..off_size {
@@ -112,7 +122,7 @@ pub fn parse_data_runs(runs: &[u8]) -> Vec<(u64, u64)> {
             }
         }
     }
-    extents
+    (extents, total_vcn_clusters)
 }
 
 /// Parses a single raw NTFS MFT record buffer into structured metadata.
@@ -241,6 +251,43 @@ pub fn finalize_mft_records(records: Vec<ParsedMftRecord>, cluster_size: u32) ->
     Ok(finalize_mft_cold_start(records, cluster_size, false)?.entries)
 }
 
+/// Returns true when an MFT index is a reserved NTFS system metafile (excluding root directory 5).
+fn is_ntfs_system_metafile(mft_index: u64) -> bool {
+    mft_index < NTFS_RESERVED_MFT_RECORDS && mft_index != NTFS_ROOT_MFT_INDEX
+}
+
+fn is_under_ntfs_extend(mft_index: u64, parent_idx_map: &HashMap<u64, u64>, cache: &mut HashMap<u64, bool>) -> bool {
+    if let Some(&cached) = cache.get(&mft_index) {
+        return cached;
+    }
+    let mut chain = Vec::new();
+    let mut cur = mft_index;
+    let mut result = false;
+    for _ in 0..64 {
+        if let Some(&cached) = cache.get(&cur) {
+            result = cached;
+            break;
+        }
+        if cur == NTFS_EXTEND_MFT_INDEX {
+            result = true;
+            break;
+        }
+        if cur == NTFS_ROOT_MFT_INDEX || cur == 0 {
+            break;
+        }
+        chain.push(cur);
+        let Some(&next) = parent_idx_map.get(&cur) else { break };
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    for idx in chain {
+        cache.insert(idx, result);
+    }
+    result
+}
+
 /// Finalizes parsed `$MFT` records into `FrnEntry` rows plus optional `ColdStartFileMeta` timestamps.
 pub fn finalize_mft_cold_start(records: Vec<ParsedMftRecord>, cluster_size: u32, collect_timestamps: bool) -> Result<ColdStartBaseline> {
     let mut base_map: HashMap<u64, ParsedMftRecord> = HashMap::with_capacity(records.len());
@@ -266,13 +313,19 @@ pub fn finalize_mft_cold_start(records: Vec<ParsedMftRecord>, cluster_size: u32,
             }
         }
     }
+    let parent_idx_map: HashMap<u64, u64> = base_map.iter().map(|(&idx, r)| (idx, r.parent_frn.mft_index())).collect();
+    let mut extend_cache: HashMap<u64, bool> = HashMap::new();
     let mut entries = Vec::with_capacity(base_map.len());
     let mut file_timestamps = Vec::new();
-    for (_, rec) in base_map {
-        if rec.is_dir && rec.is_reparse_point && rec.frn.mft_index() != 5 {
+    for (idx, rec) in base_map {
+        // Exclude reserved NTFS metafiles ($MFT, $BadClus, $LogFile, $Extend, etc.) and $Extend descendants.
+        if is_ntfs_system_metafile(idx) || is_under_ntfs_extend(idx, &parent_idx_map, &mut extend_cache) {
             continue;
         }
-        if rec.name.is_empty() && rec.frn.mft_index() != 5 {
+        if rec.is_dir && rec.is_reparse_point && idx != NTFS_ROOT_MFT_INDEX {
+            continue;
+        }
+        if rec.name.is_empty() && idx != NTFS_ROOT_MFT_INDEX {
             continue;
         }
         let clusters = ClusterCount::from_bytes(rec.allocated_bytes, cluster_size)?;
@@ -329,7 +382,7 @@ fn try_scan_via_mft_stream(
     mft_valid_len: u64,
     collect_timestamps: bool,
 ) -> std::result::Result<ColdStartBaseline, String> {
-    let runs = collect_mft_data_runs(handle, mft_zero, cluster_size, rec_size).map_err(|e| {
+    let runs = collect_mft_data_runs(handle, mft_zero, cluster_size, rec_size, mft_valid_len).map_err(|e| {
         let msg = format!("{source_label} run collection failed ({e})");
         eprintln!("spacemeter-core: $MFT {msg} on {drive_letter}");
         msg
@@ -497,7 +550,7 @@ fn read_raw_mft_record_zero(handle: HANDLE, vol_data: &NTFS_VOLUME_DATA_BUFFER, 
     Ok(raw)
 }
 
-fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<(u64, Vec<(u64, u64)>)> {
+fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<(u64, u64, Vec<(u64, u64)>)> {
     if fixed_record.len() < 48 || &fixed_record[0..4] != b"FILE" {
         return Vec::new();
     }
@@ -514,13 +567,14 @@ fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<(u64, Vec<(u64, u64)>)
             break;
         }
         let attr = &fixed_record[offset..offset + attr_len];
-        if attr_type == ATTR_DATA && attr[8] != 0 && attr[9] == 0 && attr.len() >= 64 {
+        // Non-resident extension $DATA headers (starting_vcn > 0) may start runs at offset 40.
+        if attr_type == ATTR_DATA && attr[8] != 0 && attr[9] == 0 && attr.len() >= 40 {
             let starting_vcn = u64::from_le_bytes(attr[16..24].try_into().unwrap_or([0; 8]));
             let run_off = u16::from_le_bytes([attr[32], attr[33]]) as usize;
             if run_off < attr.len() {
-                let runs = parse_data_runs(&attr[run_off..]);
-                if !runs.is_empty() {
-                    out.push((starting_vcn, runs));
+                let (runs, vcn_span) = parse_data_runs_with_vcn(&attr[run_off..]);
+                if vcn_span > 0 {
+                    out.push((starting_vcn, vcn_span, runs));
                 }
             }
         }
@@ -647,7 +701,7 @@ fn prepare_fsctl_mft_record(record: &mut [u8]) -> std::result::Result<(), String
     Err(format!("corrupt USA fixup/attr layout (len={}, usa_off={usa_off}, usa_cnt={usa_cnt}, first_attr={first_attr}, in_use={bytes_in_use})", record.len()))
 }
 
-fn collect_mft_data_runs(handle: HANDLE, mft_zero_raw: &[u8], cluster_size: u32, rec_size: usize) -> Result<Vec<(u64, u64)>> {
+fn collect_mft_data_runs(handle: HANDLE, mft_zero_raw: &[u8], cluster_size: u32, rec_size: usize, mft_valid_len: u64) -> Result<Vec<(u64, u64)>> {
     let mut buf = mft_zero_raw.to_vec();
     prepare_fsctl_mft_record(&mut buf).map_err(|reason| CoreError::Storage(format!("invalid $MFT record 0 ({reason})")))?;
     let mut chunks = extract_attr_data_vcn_runs(&buf);
@@ -694,8 +748,74 @@ fn collect_mft_data_runs(handle: HANDLE, mft_zero_raw: &[u8], cluster_size: u32,
         prepare_fsctl_mft_record(&mut raw_ext).map_err(|reason| CoreError::Storage(format!("invalid $MFT ext record {ext_rec} ({reason})")))?;
         chunks.extend(extract_attr_data_vcn_runs(&raw_ext));
     }
-    chunks.sort_by_key(|(vcn, _)| *vcn);
-    Ok(chunks.into_iter().flat_map(|(_, r)| r).collect())
+    validate_mft_vcn_chunks_with_spans(chunks, cluster_size, rec_size, mft_valid_len)
+}
+
+/// Hard cap on bytes a single `$MFT` stream may cover, accommodating preallocated MFT tails.
+pub fn mft_stream_byte_bound(mft_valid_len: u64, cluster_size: u32, rec_size: usize) -> u64 {
+    let align = (cluster_size as u64).max(rec_size as u64).max(512);
+    let rounded = mft_valid_len.div_ceil(align).saturating_mul(align);
+    let slack = rounded.max(256 * 1024 * 1024);
+    rounded.saturating_add(slack)
+}
+
+/// Validates contiguous `$DATA` VCN chunks and bounds total extent bytes against `mft_valid_len`.
+pub fn validate_mft_vcn_chunks(chunks: Vec<(u64, Vec<(u64, u64)>)>, cluster_size: u32, mft_valid_len: u64) -> Result<Vec<(u64, u64)>> {
+    let spanned = chunks
+        .into_iter()
+        .map(|(vcn, runs)| {
+            let span: u64 = runs.iter().map(|&(_, c)| c).sum();
+            (vcn, span, runs)
+        })
+        .collect();
+    validate_mft_vcn_chunks_with_spans(spanned, cluster_size, 1024, mft_valid_len)
+}
+
+fn validate_mft_vcn_chunks_with_spans(
+    mut chunks: Vec<(u64, u64, Vec<(u64, u64)>)>,
+    cluster_size: u32,
+    rec_size: usize,
+    mft_valid_len: u64,
+) -> Result<Vec<(u64, u64)>> {
+    if mft_valid_len == 0 {
+        return Err(CoreError::Storage("$MFT valid data length is 0; refusing unbounded stream".to_string()));
+    }
+    chunks.sort_by_key(|(vcn, _, _)| *vcn);
+    chunks.dedup();
+    let mut extents: Vec<(u64, u64)> = Vec::new();
+    let mut expected_vcn: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    for (starting_vcn, vcn_span, runs) in chunks {
+        if starting_vcn != expected_vcn {
+            return Err(CoreError::Storage(format!(
+                "$MFT data-run VCN coverage broken: expected chunk at VCN {expected_vcn}, got {starting_vcn} (overlap or gap; refusing to stream)"
+            )));
+        }
+        if vcn_span == 0 {
+            return Err(CoreError::Storage("$MFT data run chunk with zero clusters".to_string()));
+        }
+        for &(start_lcn, clusters) in &runs {
+            if clusters == 0 {
+                return Err(CoreError::Storage("$MFT data run with zero clusters".to_string()));
+            }
+            total_bytes = total_bytes.saturating_add(clusters.saturating_mul(cluster_size as u64));
+            extents.push((start_lcn, clusters));
+        }
+        expected_vcn = expected_vcn.saturating_add(vcn_span);
+    }
+    let bound = mft_stream_byte_bound(mft_valid_len, cluster_size, rec_size);
+    if total_bytes > bound {
+        return Err(CoreError::Storage(format!(
+            "$MFT extents total {total_bytes} bytes exceeds bound {bound} (mft_valid_len={mft_valid_len}); runlist likely misparsed, refusing to stream"
+        )));
+    }
+    Ok(extents)
+}
+
+/// Returns true when an enumeration cursor strictly advanced; a stalled cursor would
+/// otherwise re-read the same page forever.
+pub fn enum_cursor_advanced(previous: u64, next: u64) -> bool {
+    next > previous
 }
 
 fn stream_mft_extents(
@@ -710,7 +830,12 @@ fn stream_mft_extents(
     let chunk_aligned = (STREAM_CHUNK_BYTES / align).max(1) * align;
     let mut buf = vec![0u8; chunk_aligned];
     let mut scratch = vec![0u8; rec_size];
-    let valid_records_cap = if mft_valid_len > 0 { mft_valid_len / rec_size as u64 } else { u64::MAX };
+    if mft_valid_len == 0 {
+        return Err(CoreError::Storage("$MFT valid data length is 0; refusing unbounded stream".to_string()));
+    }
+    let valid_records_cap = mft_valid_len / rec_size as u64;
+    let byte_bound = mft_stream_byte_bound(mft_valid_len, cluster_size, rec_size);
+    let mut total_read: u64 = 0;
     let mut record_index = 0u64;
     for &(start_lcn, clusters) in extents {
         if record_index >= valid_records_cap {
@@ -725,11 +850,11 @@ fn stream_mft_extents(
                     .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
             }
             let recs_left = valid_records_cap - record_index;
-            let needed_aligned = if valid_records_cap == u64::MAX {
-                extent_remaining
-            } else {
-                recs_left.saturating_mul(rec_size as u64).div_ceil(align as u64).saturating_mul(align as u64).min(extent_remaining)
-            };
+            let needed_aligned = recs_left
+                .saturating_mul(rec_size as u64)
+                .div_ceil(align as u64)
+                .saturating_mul(align as u64)
+                .min(extent_remaining);
             let want = ((needed_aligned as usize).min(buf.len()) / align) * align;
             if want == 0 {
                 break;
@@ -738,6 +863,12 @@ fn stream_mft_extents(
             unsafe {
                 ReadFile(handle, Some(&mut buf[..want]), Some(&mut read_bytes), None)
                     .map_err(|e| CoreError::Io(std::io::Error::from_raw_os_error(e.code().0)))?;
+            }
+            total_read = total_read.saturating_add(read_bytes as u64);
+            if total_read > byte_bound {
+                return Err(CoreError::Storage(format!(
+                    "$MFT stream read {total_read} bytes exceeding bound {byte_bound} (mft_valid_len={mft_valid_len}); aborting scan"
+                )));
             }
             let recs_read = ((read_bytes as usize) / rec_size).min((valid_records_cap - record_index) as usize);
             if recs_read == 0 {
@@ -790,8 +921,14 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
         if (returned as usize) <= size_of::<i64>() {
             break;
         }
-        let next_frn = i64::from_le_bytes(out_buf[0..8].try_into().unwrap_or([0; 8]));
-        enum_data.StartFileReferenceNumber = next_frn as u64;
+        let next_frn = i64::from_le_bytes(out_buf[0..8].try_into().unwrap_or([0; 8])) as u64;
+        if !enum_cursor_advanced(enum_data.StartFileReferenceNumber, next_frn) {
+            return Err(CoreError::Storage(format!(
+                "FSCTL_ENUM_USN_DATA cursor did not advance on {drive_letter} (stuck at FRN {next_frn} after {} entries); aborting enum",
+                entries.len()
+            )));
+        }
+        enum_data.StartFileReferenceNumber = next_frn;
         let mut offset = size_of::<i64>();
         while offset + size_of::<USN_RECORD_V2>() <= returned as usize {
             let rec_len = u32::from_le_bytes(out_buf[offset..offset + 4].try_into().unwrap_or([0; 4])) as usize;
@@ -802,7 +939,7 @@ fn fallback_enum_usn_baseline(drive_letter: &str, vol_handle: HANDLE, cluster_si
             let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
             let is_reparse = (rec.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
             let frn = Frn(rec.FileReferenceNumber);
-            if !(is_dir && is_reparse && frn.mft_index() != 5) {
+            if !is_ntfs_system_metafile(frn.mft_index()) && !(is_dir && is_reparse && frn.mft_index() != 5) {
                 let name_start = offset + rec.FileNameOffset as usize;
                 let name_end = name_start + rec.FileNameLength as usize;
                 if name_end <= offset + rec_len {
@@ -975,8 +1112,8 @@ mod tests {
         let mut ext = build_synthetic_mft_record(42, 1, 1, false, 0, 5, None, Some((4096, false, None)), false);
         assert!(apply_usa_fixup(&mut ext));
         let mut chunks = extract_attr_data_vcn_runs(&ext);
-        chunks.push((100, vec![(500, 10)]));
-        chunks.sort_by_key(|(vcn, _)| *vcn);
+        chunks.push((100, 10, vec![(500, 10)]));
+        chunks.sort_by_key(|(vcn, _, _)| *vcn);
         assert_eq!(chunks.last().unwrap().0, 100);
     }
 
@@ -1052,5 +1189,102 @@ mod tests {
         let cs = finalize_mft_cold_start(vec![parsed], 4096, true).unwrap();
         assert_eq!(cs.file_timestamps.len(), 1);
         assert_eq!(cs.file_timestamps[0].fn_create_ts, 1_730_000_000);
+    }
+
+    #[test]
+    fn validates_contiguous_mft_vcn_chunks_and_dedups_identical() {
+        // Chunk at VCN 0 covers 100 clusters, chunk at VCN 100 covers 50; the first
+        // chunk is duplicated identically (record 0 + extension record) and deduped.
+        let chunks = vec![(100, vec![(5000, 50)]), (0, vec![(1000, 100)]), (0, vec![(1000, 100)])];
+        let extents = validate_mft_vcn_chunks(chunks, 4096, 150 * 4096).unwrap();
+        assert_eq!(extents, vec![(1000, 100), (5000, 50)]);
+    }
+
+    #[test]
+    fn rejects_overlapping_or_gapped_mft_vcn_chunks() {
+        // Overlap: second chunk starts before the first one ends.
+        let overlap = vec![(0, vec![(1000, 100)]), (50, vec![(5000, 50)])];
+        assert!(validate_mft_vcn_chunks(overlap, 4096, 150 * 4096).is_err());
+        // Gap: VCN 100..200 missing.
+        let gap = vec![(0, vec![(1000, 100)]), (200, vec![(5000, 50)])];
+        assert!(validate_mft_vcn_chunks(gap, 4096, 250 * 4096).is_err());
+        // Does not start at VCN 0.
+        let no_head = vec![(100, vec![(5000, 50)])];
+        assert!(validate_mft_vcn_chunks(no_head, 4096, 150 * 4096).is_err());
+    }
+
+    #[test]
+    fn rejects_mft_extents_far_beyond_valid_length() {
+        // 10 million clusters = ~41 GB of extents against a 600 KiB valid length:
+        // a misparsed runlist must error instead of streaming the whole volume.
+        let chunks = vec![(0, vec![(1000, 10_000_000)])];
+        assert!(validate_mft_vcn_chunks(chunks, 4096, 150 * 4096).is_err());
+        // Zero valid length never streams unbounded.
+        let chunks = vec![(0, vec![(1000, 100)])];
+        assert!(validate_mft_vcn_chunks(chunks, 4096, 0).is_err());
+    }
+
+    #[test]
+    fn mft_stream_byte_bound_rounds_up_with_slack() {
+        let bound = mft_stream_byte_bound(150 * 4096, 4096, 1024);
+        assert!(bound >= 150 * 4096);
+        assert!(bound <= 150 * 4096 + 256 * 1024 * 1024 + 4096);
+        let big = mft_stream_byte_bound(4 * 1024 * 1024 * 1024, 4096, 1024);
+        assert!(big >= 4 * 1024 * 1024 * 1024);
+        assert!(big <= 8 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn enum_cursor_must_strictly_advance() {
+        assert!(enum_cursor_advanced(0, 100));
+        assert!(enum_cursor_advanced(100, 101));
+        assert!(!enum_cursor_advanced(100, 100));
+        assert!(!enum_cursor_advanced(100, 99));
+    }
+
+    #[test]
+    fn filters_ntfs_system_metafiles_and_extend_descendants_while_keeping_root() {
+        let root_raw = build_synthetic_mft_record(5, 5, 1, true, 0, 5, Some((".", 3)), None, false);
+        let mft_raw = build_synthetic_mft_record(0, 1, 1, false, 0, 5, Some(("$MFT", 3)), Some((2 * 1024 * 1024 * 1024, false, None)), false);
+        let badclus_raw = build_synthetic_mft_record(8, 8, 1, false, 0, 5, Some(("$BadClus", 3)), Some((400 * 1024 * 1024 * 1024, false, None)), false);
+        let extend_raw = build_synthetic_mft_record(11, 11, 1, true, 0, 5, Some(("$Extend", 3)), None, false);
+        let usnjrnl_raw = build_synthetic_mft_record(40, 1, 1, false, 0, (11u64 << 48) | 11, Some(("$UsnJrnl", 3)), Some((32 * 1024 * 1024, false, None)), false);
+        let user_raw = build_synthetic_mft_record(50, 1, 1, false, 0, 5, Some(("$Recycle.Bin.txt", 3)), Some((8192, false, None)), false);
+        let parsed = vec![
+            parse_mft_record(&root_raw, 5, false).unwrap(),
+            parse_mft_record(&mft_raw, 0, false).unwrap(),
+            parse_mft_record(&badclus_raw, 8, false).unwrap(),
+            parse_mft_record(&extend_raw, 11, false).unwrap(),
+            parse_mft_record(&usnjrnl_raw, 40, false).unwrap(),
+            parse_mft_record(&user_raw, 50, false).unwrap(),
+        ];
+        let entries = finalize_mft_records(parsed, 4096).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(entries.len(), 2);
+        assert!(names.contains(&"."));
+        assert!(names.contains(&"$Recycle.Bin.txt"));
+    }
+
+    #[test]
+    fn accepts_short_extension_data_attr_and_sparse_vcn_span() {
+        let mut ext = vec![0u8; 1024];
+        ext[0..4].copy_from_slice(b"FILE");
+        ext[20..22].copy_from_slice(&56u16.to_le_bytes());
+        let off = 56usize;
+        let attr_len = 48usize;
+        ext[off..off + 4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        ext[off + 4..off + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        ext[off + 8] = 1;
+        ext[off + 16..off + 24].copy_from_slice(&100u64.to_le_bytes());
+        ext[off + 32..off + 34].copy_from_slice(&40u16.to_le_bytes());
+        ext[off + 40..off + 44].copy_from_slice(&[0x11, 0x10, 0x05, 0x00]);
+        ext[off + attr_len..off + attr_len + 4].copy_from_slice(&ATTR_END.to_le_bytes());
+        let chunks = extract_attr_data_vcn_runs(&ext);
+        assert_eq!(chunks, vec![(100, 16, vec![(5, 16)])]);
+        let (extents, span) = parse_data_runs_with_vcn(&[0x11, 0x10, 0x05, 0x01, 0x04, 0x00]);
+        assert_eq!(extents, vec![(5, 16)]);
+        assert_eq!(span, 20);
+        let validated = validate_mft_vcn_chunks_with_spans(vec![(0, 20, vec![(5, 16)]), (20, 10, vec![(50, 10)])], 4096, 1024, 30 * 4096).unwrap();
+        assert_eq!(validated, vec![(5, 16), (50, 10)]);
     }
 }
