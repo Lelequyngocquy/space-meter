@@ -98,7 +98,6 @@ From the very first launch, SpaceMeter reconstructs up to **365 days of pre-inst
 - **Ultra-Light Collector & Hybrid Packed Storage (`< 1–15 MB` idle RAM):**
   - `spacemeter-service`: LocalSystem Windows Service (Delayed Auto-Start) with thread-level **EcoQoS** (`SetThreadInformation` + `IoPriorityVeryLow`), power-aware cadence (`15m` AC / `30m` Battery), `Condvar` event-driven sleep (~0% idle CPU), O(1) `dir_sizes` index, and lock-free read-only WAL IPC.
   - **Schema v10 Compact SQLite WAL:** Hybrid packed FRN store (`frn_chunks` with PresenceBitmap + Varint/RLE + `frn_hot_buffer`), deduplicated `path_dict`, and 4-tier 365-day `history_packed_blocks` (`1.5 MB` page cache cap + working-set trim).
-  - `spacemeter-tray`: Pure Win32 System Tray stub (`~2–3 MB` RAM, zero GPU/wgpu overhead) delivering interactive 3-button Windows Toast spike alerts.
 - **Native Fluent Dark GUI (`spacemeter-ui`, `iced`) & AI-Ready Log Export:**
   - **Multi-Line Storage History Chart:** Plots real folder sizes starting at drive root (`L1 -> L2 -> ... -> Ln`) with direct click-on-line drill-down, cached Breadcrumb/Back navigation, `15m / 1h / 24h / 7d / 30d / 90d / 365d` presets, `Linear / Log` scaling, per-line hide/isolate toggles, and `#58A6FF` discrete interval dragging (`x1 -> x2`) with **0-IPC live in-RAM slicing**.
   - **Single-Level Delta Breakdown & Treemap:** Strictly synced to the active level and `(x1 -> x2)` interval (Red `#F85149` = Growth, Green `#3FB950` = Reduction), with direct-file visibility and single-point (`x1 == x2`) fallback.
@@ -130,7 +129,6 @@ flowchart LR
     Core <--> DB[("SQLite WAL (Schema v10)\nfrn_chunks · path_dict · history_packed_blocks")]
     DB <--> Svc["spacemeter-service\nLocalSystem · EcoQoS · 2-Tier ACL Pipe"]
     Svc <-->|Named Pipe IPC| UI["spacemeter-ui\nFluent Dark GUI (iced) · AI Log Export"]
-    Svc <-->|Named Pipe IPC| Tray["spacemeter-tray\nPure Win32 Tray · Toast Alerts"]
     DB <--> CLI["spacemeter-cli\nPortable Admin CLI · JSON/Table"]
 ```
 
@@ -139,7 +137,6 @@ SpaceMeter/
 ├── spacemeter-core/      # NTFS MFT/USN engine, Cold-Start reconstruction, packed FRN/history SQLite WAL, rules, IPC, SHA-256 updater
 ├── spacemeter-cli/       # Elevated / Portable CLI for scripting, benchmarks, and JSON output
 ├── spacemeter-service/   # LocalSystem Windows Service, O(1) Watchdog, EcoQoS power-aware scheduler, read-only WAL Named Pipe server
-├── spacemeter-tray/      # Pure Win32 tray icon, menu, Windows Toast notifications, on-demand UI launcher
 ├── spacemeter-ui/        # Native Fluent Dark desktop GUI built with iced (EN/VI, wgpu + tiny-skia, AI-ready log exporter)
 └── packaging/            # Inno Setup (.iss), WiX MSI (.wxs), WinGet manifests, release packager (.ps1)
 ```
@@ -153,7 +150,7 @@ SpaceMeter/
 ### Prerequisites
 
 - **OS:** Windows 10 / Windows 11 (x64) with NTFS fixed volumes
-- **Privileges:** Administrator access is required once to install `SpaceMeterService` (or to run standalone `spacemeter-cli.exe` MFT/USN scans); day-to-day GUI and Tray usage runs as a standard user with zero UAC prompts.
+- **Privileges:** Administrator access is required once to install `SpaceMeterService` (or to run standalone `spacemeter-cli.exe` MFT/USN scans); day-to-day GUI usage runs as a standard user with zero UAC prompts.
 - **Building from source:** [Rust toolchain](https://rustup.rs/) `1.85+` (`x86_64-pc-windows-msvc`)
 
 ### Installation
@@ -182,9 +179,8 @@ winget install SpaceMeter.SpaceMeter
    .\target\release\spacemeter-service.exe install
    sc.exe start SpaceMeterService
    ```
-4. Launch the Tray monitor or Desktop GUI (**standard user PowerShell**):
+4. Launch the Desktop GUI (**standard user PowerShell**):
    ```powershell
-   .\target\release\spacemeter-tray.exe
    .\target\release\spacemeter-ui.exe
    ```
 

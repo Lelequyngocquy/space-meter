@@ -7,19 +7,19 @@
 ## 0. Chạy & Dừng nhanh bản Debug (`start.ps1` / `stop.ps1`)
 
 ```powershell
-# Build debug + bật Service console (tự hỏi quyền Admin UAC) + chờ Pipe sẵn sàng + bật Tray & UI
+# Build debug + bật Service console (tự hỏi quyền Admin UAC) + chờ Pipe sẵn sàng + bật UI
 .\scripts\start.ps1
 
-# Hoặc chạy đúng dạng Windows Service nền (LocalSystem: SpaceMeterService) + Tray & UI
+# Hoặc chạy đúng dạng Windows Service nền (LocalSystem: SpaceMeterService) + UI
 .\scripts\start.ps1 -AsService
 
 # Mở lại nhanh không cần build lại
 .\scripts\start.ps1 -NoBuild
 
-# Các tùy chọn khác: -Release | -AsService | -ServiceOnly | -NoTray | -NoUi
+# Các tùy chọn khác: -Release | -AsService | -ServiceOnly | -NoUi
 .\scripts\start.ps1 -Release -AsService
 
-# Dừng sạch UI + Tray + Service (tự hỏi UAC nếu cần dừng service đang chạy quyền Admin)
+# Dừng sạch UI + Service (tự hỏi UAC nếu cần dừng service đang chạy quyền Admin)
 .\scripts\stop.ps1
 ```
 

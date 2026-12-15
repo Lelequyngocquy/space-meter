@@ -43,7 +43,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Startup parameters passed via CLI flags (including launches from `spacemeter-tray` and Toast buttons).
+/// Startup parameters passed via CLI flags.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub pipe_name: String,
@@ -264,7 +264,7 @@ impl SpaceMeterApp {
         (app, task)
     }
 
-    /// Returns the canonical window title expected by `spacemeter-tray` foreground focus.
+    /// Returns the canonical window title for SpaceMeter.
     pub fn title(&self) -> String {
         strings(self.language).app_title.to_string()
     }

@@ -35,9 +35,8 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     let iss = fs::read_to_string(root.join("packaging/inno/spacemeter.iss")).unwrap();
     assert!(iss.contains(expected_ver));
     assert!(iss.contains("SpaceMeterService"));
-    assert!(iss.contains("spacemeter-tray.exe"));
-    assert!(iss.contains("Software\\Microsoft\\Windows\\CurrentVersion\\Run"));
-    assert!(iss.contains("URL:SpaceMeter Protocol") && iss.contains("--action"));
+    assert!(iss.contains("spacemeter-ui.exe"));
+    assert!(!iss.contains("spacemeter-tray.exe"));
     assert!(iss.contains("uninstall"));
     assert!(iss.contains("{commonappdata}\\SpaceMeter"));
     let wxs = fs::read_to_string(root.join("packaging/wix/spacemeter.wxs")).unwrap();
@@ -46,7 +45,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     assert!(wxs.contains("DelayedAutoStart=\"yes\""));
     assert!(wxs.contains("ServiceControl"));
     assert!(wxs.contains("SpaceMeterService"));
-    assert!(wxs.contains("Software\\Classes\\spacemeter") && wxs.contains("URL Protocol"));
+    assert!(!wxs.contains("spacemeter-tray.exe"));
     let wg_ver = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.yaml")).unwrap();
     let wg_inst = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.installer.yaml")).unwrap();
     let wg_en = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.locale.en-US.yaml")).unwrap();
@@ -65,7 +64,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     let data_dir = sandbox.path().join("ProgramData").join("SpaceMeter");
     fs::create_dir_all(&install_dir).unwrap();
     fs::create_dir_all(&data_dir).unwrap();
-    for bin in ["spacemeter-service.exe", "spacemeter-tray.exe", "spacemeter-ui.exe", "spacemeter-cli.exe"] {
+    for bin in ["spacemeter-service.exe", "spacemeter-ui.exe", "spacemeter-cli.exe"] {
         fs::write(install_dir.join(bin), b"v0.1.0").unwrap();
     }
     let db_path = data_dir.join("spacemeter.db");

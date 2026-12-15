@@ -1,5 +1,5 @@
 # Local debug stop helper for SpaceMeter (gitignored under /scripts/).
-# Stops UI, Tray, debug console service, and SCM SpaceMeterService (elevates via UAC only if needed).
+# Stops UI, debug console service, and SCM SpaceMeterService (elevates via UAC only if needed).
 # Usage:
 #   .\scripts\stop.ps1
 #   .\scripts\stop.ps1 -Quiet
@@ -42,7 +42,7 @@ function Stop-ElevatedTargets {
             Start-Sleep -Milliseconds 150
         }
     }
-    Stop-TargetProcesses -Names @("spacemeter-service", "spacemeter-tray", "spacemeter-ui")
+    Stop-TargetProcesses -Names @("spacemeter-service", "spacemeter-ui")
 }
 
 if ($ElevatedOnly) {
@@ -50,14 +50,14 @@ if ($ElevatedOnly) {
     exit 0
 }
 
-Stop-TargetProcesses -Names @("spacemeter-ui", "spacemeter-tray", "spacemeter-service")
+Stop-TargetProcesses -Names @("spacemeter-ui", "spacemeter-service")
 
 $svcRunning = $false
 $svc = Get-Service -Name "SpaceMeterService" -ErrorAction SilentlyContinue
 if ($null -ne $svc -and $svc.Status -ne "Stopped") {
     $svcRunning = $true
 }
-$remaining = @(Get-Process -Name "spacemeter-service", "spacemeter-tray", "spacemeter-ui" -ErrorAction SilentlyContinue)
+$remaining = @(Get-Process -Name "spacemeter-service", "spacemeter-ui" -ErrorAction SilentlyContinue)
 
 if ($svcRunning -or $remaining.Count -gt 0) {
     if (Test-IsAdmin) {
@@ -78,13 +78,13 @@ if ($svcRunning -or $remaining.Count -gt 0) {
 
 $waitDeadline = (Get-Date).AddSeconds(3)
 while ((Get-Date) -lt $waitDeadline) {
-    $alive = @(Get-Process -Name "spacemeter-service", "spacemeter-tray", "spacemeter-ui" -ErrorAction SilentlyContinue)
+    $alive = @(Get-Process -Name "spacemeter-service", "spacemeter-ui" -ErrorAction SilentlyContinue)
     if ($alive.Count -eq 0) { break }
     Start-Sleep -Milliseconds 100
 }
 
 if (-not $Quiet) {
-    $stillAlive = @(Get-Process -Name "spacemeter-service", "spacemeter-tray", "spacemeter-ui" -ErrorAction SilentlyContinue)
+    $stillAlive = @(Get-Process -Name "spacemeter-service", "spacemeter-ui" -ErrorAction SilentlyContinue)
     if ($stillAlive.Count -eq 0) {
         Write-Host "==> SpaceMeter stopped cleanly." -ForegroundColor Green
     } else {

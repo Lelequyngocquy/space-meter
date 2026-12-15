@@ -29,7 +29,7 @@ try {
 
     $SuiteStaging = Join-Path $DistDir "suite"
     New-Item -ItemType Directory -Path $SuiteStaging | Out-Null
-    foreach ($bin in @("spacemeter-service.exe", "spacemeter-tray.exe", "spacemeter-ui.exe", "spacemeter-cli.exe")) {
+    foreach ($bin in @("spacemeter-service.exe", "spacemeter-ui.exe", "spacemeter-cli.exe")) {
         Copy-Item (Join-Path "target\release" $bin) $SuiteStaging
     }
     Copy-Item "README.md" $SuiteStaging

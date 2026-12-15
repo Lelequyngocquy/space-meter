@@ -5,7 +5,6 @@
 #define MyAppPublisher "SpaceMeter Contributors"
 #define MyAppURL "https://github.com/Lelequyngocquy/space-meter"
 #define MyAppExeName "spacemeter-ui.exe"
-#define MyTrayExeName "spacemeter-tray.exe"
 #define MyServiceExeName "spacemeter-service.exe"
 #define MyCliExeName "spacemeter-cli.exe"
 
@@ -40,7 +39,6 @@ Name: "addtopath"; Description: "Add Portable CLI (spacemeter-cli) directory to 
 
 [Files]
 Source: "..\..\target\release\{#MyServiceExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\target\release\{#MyTrayExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\release\{#MyCliExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -50,21 +48,12 @@ Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Comment: "Open SpaceMeter Storage Timeline & Root-Cause Analyzer"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
-[Registry]
-Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SpaceMeterTray"; ValueData: """{app}\{#MyTrayExeName}"""; Flags: uninsdeletevalue
-Root: HKCR; Subkey: "spacemeter"; ValueType: string; ValueName: ""; ValueData: "URL:SpaceMeter Protocol"; Flags: uninsdeletekey
-Root: HKCR; Subkey: "spacemeter"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: uninsdeletekey
-Root: HKCR; Subkey: "spacemeter\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyTrayExeName}"" --action ""%1"""; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\spacemeter"; Flags: dontcreatekey uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\AppUserModelId\SpaceMeter.Desktop.Monitor"; Flags: dontcreatekey uninsdeletekey
-
 [Run]
 Filename: "{app}\{#MyServiceExeName}"; Parameters: "install"; StatusMsg: "Registering SpaceMeterService..."; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start SpaceMeterService"; StatusMsg: "Starting SpaceMeterService..."; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyTrayExeName}"; Description: "Start SpaceMeter System Tray Monitor"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch SpaceMeter"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyTrayExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopTray"
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden waituntilterminated; RunOnceId: "StopUi"
 Filename: "{sys}\sc.exe"; Parameters: "stop SpaceMeterService"; Flags: runhidden waituntilterminated; RunOnceId: "StopSvc"
 Filename: "{app}\{#MyServiceExeName}"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "UninstallSvc"
@@ -74,7 +63,6 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyTrayExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop SpaceMeterService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(600);

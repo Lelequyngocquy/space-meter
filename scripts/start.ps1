@@ -1,20 +1,18 @@
 # Local debug launcher for SpaceMeter (gitignored under /scripts/).
 # Builds debug binaries, starts SpaceMeter service (console Admin by default, or LocalSystem SCM with -AsService),
-# waits until Named Pipe `\\.\pipe\SpaceMeterService` is ready, then launches Tray + UI in the current user session.
+# waits until Named Pipe `\\.\pipe\SpaceMeterService` is ready, then launches UI in the current user session.
 # Usage:
-#   .\scripts\start.ps1                # Debug build + start Service (Admin console) + Tray + UI
-#   .\scripts\start.ps1 -AsService     # Register & start LocalSystem Windows Service (SpaceMeterService) + Tray + UI
+#   .\scripts\start.ps1                # Debug build + start Service (Admin console) + UI
+#   .\scripts\start.ps1 -AsService     # Register & start LocalSystem Windows Service (SpaceMeterService) + UI
 #   .\scripts\start.ps1 -NoBuild       # Skip cargo build and relaunch existing debug binaries
 #   .\scripts\start.ps1 -Release       # Build & launch target\release instead of target\debug
 #   .\scripts\start.ps1 -ServiceOnly   # Start only the background service
-#   .\scripts\start.ps1 -NoTray        # Start Service + UI without Tray
-#   .\scripts\start.ps1 -NoUi          # Start Service + Tray without opening UI window
+#   .\scripts\start.ps1 -NoUi          # Start Service without opening UI window
 
 param(
     [switch]$Release,
     [switch]$AsService,
     [switch]$NoBuild,
-    [switch]$NoTray,
     [switch]$NoUi,
     [switch]$ServiceOnly,
     [switch]$StartScmElevatedOnly,
@@ -80,10 +78,8 @@ try {
     }
 
     $ServiceExe = Join-Path $BinDir "spacemeter-service.exe"
-    $TrayExe = Join-Path $BinDir "spacemeter-tray.exe"
     $UiExe = Join-Path $BinDir "spacemeter-ui.exe"
     $RequiredBins = @($ServiceExe)
-    if (-not $ServiceOnly -and -not $NoTray) { $RequiredBins += $TrayExe }
     if (-not $ServiceOnly -and -not $NoUi) { $RequiredBins += $UiExe }
     foreach ($exe in $RequiredBins) {
         if (-not (Test-Path $exe)) {
@@ -130,11 +126,6 @@ try {
     }
     if (-not $pipeReady) {
         Write-Warning "Named Pipe '\\.\pipe\SpaceMeterService' did not appear within 45s; UI will retry automatically every 2s."
-    }
-
-    if (-not $ServiceOnly -and -not $NoTray) {
-        Write-Host "==> Starting spacemeter-tray ($ProfileDir)..." -ForegroundColor Cyan
-        Start-Process -FilePath $TrayExe -WorkingDirectory $RepoRoot -WindowStyle Hidden | Out-Null
     }
 
     if (-not $ServiceOnly -and -not $NoUi) {
