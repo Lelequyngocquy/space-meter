@@ -6,7 +6,7 @@ pub mod reconcile;
 use crate::engine::coalesce::{coalesce_usn_records, is_watched_long_lived_file, CoalescedFrnChange};
 use crate::engine::cold_start::{build_cold_start_payload, ColdStartInput};
 use crate::engine::estimator::{build_estimation_plan, compute_calibration_scale, should_use_estimation};
-use crate::engine::reconcile::reconcile_mft_diff;
+use crate::engine::reconcile::reconcile_mft_diff_with_timestamps;
 use crate::error::{CoreError, Result};
 use crate::model::{
     ClusterCount, EstimateStatus, FileEvent, FileEventKind, FolderDelta, Frn, FrnEntry, SyncKind, VolumeBackend,
@@ -149,23 +149,27 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             sync_kind: SyncKind::Scheduled,
         };
         vol_info.volume_id = self.storage.replace_baseline(&vol_info, &entries, &snapshot)?;
-        let policy = RetentionPolicy::default();
-        let payload = build_cold_start_payload(&ColdStartInput {
-            volume_id: vol_info.volume_id,
-            drive_letter: &drive,
-            cluster_size: space.cluster_size,
-            space,
-            anchor_free_bytes: space.free_bytes,
-            cutoff_ts: ts,
-            is_backfill: false,
-            entries: &entries,
-            file_timestamps: &cs_baseline.file_timestamps,
-            usn_records: &usn_records,
-            excluder: &self.excluder,
-            root_cause: &self.root_cause,
-            policy: &policy,
-        });
-        self.storage.persist_cold_start_history(vol_info.volume_id, ts, &payload)?;
+        let has_allocated_files = entries.iter().any(|e| !e.is_dir && e.allocated_clusters.0 > 0);
+        // Do not lock cold_start_done when $MFT streaming fell back to USN enum without timestamps.
+        if !cs_baseline.file_timestamps.is_empty() || !has_allocated_files {
+            let policy = RetentionPolicy::default();
+            let payload = build_cold_start_payload(&ColdStartInput {
+                volume_id: vol_info.volume_id,
+                drive_letter: &drive,
+                cluster_size: space.cluster_size,
+                space,
+                anchor_free_bytes: space.free_bytes,
+                cutoff_ts: ts,
+                is_backfill: false,
+                entries: &entries,
+                file_timestamps: &cs_baseline.file_timestamps,
+                usn_records: &usn_records,
+                excluder: &self.excluder,
+                root_cause: &self.root_cause,
+                policy: &policy,
+            });
+            self.storage.persist_cold_start_history(vol_info.volume_id, ts, &payload)?;
+        }
         self.seed_dirty_open_files(&entries);
         Ok(vol_info)
     }
@@ -183,6 +187,10 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         let cs_baseline = self.backend.scan_cold_start_baseline(&drive)?;
         let usn_records = self.backend.read_cold_start_usn(&drive, &journal).unwrap_or_default();
         let entries = self.excluder.filter_baseline_entries(&drive, cs_baseline.entries);
+        let has_allocated_files = entries.iter().any(|e| !e.is_dir && e.allocated_clusters.0 > 0);
+        if cs_baseline.file_timestamps.is_empty() && has_allocated_files {
+            return Ok(false);
+        }
         let eff_free = if anchor_free > 0 { anchor_free } else { space.free_bytes };
         let policy = RetentionPolicy::default();
         let payload = build_cold_start_payload(&ColdStartInput {
@@ -624,10 +632,17 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
         prev_snap: Option<&VolumeSnapshot>,
         ts: i64,
     ) -> Result<SyncSummary> {
+        let drive = &vol.drive_letter;
         let old_map = self.storage.load_all_frns(vol.volume_id)?;
-        let raw_entries = self.backend.scan_baseline(&vol.drive_letter)?;
-        let new_entries = self.excluder.filter_baseline_entries(&vol.drive_letter, raw_entries);
-        let diff = reconcile_mft_diff(vol, ts, self.config.notable_file_threshold_bytes, &old_map, &new_entries, &self.root_cause);
+        let cs_baseline = self.backend.scan_cold_start_baseline(drive)?;
+        let new_entries = self.excluder.filter_baseline_entries(drive, cs_baseline.entries);
+        let gap_ts = prev_snap.map(|s| (s.ts, cs_baseline.file_timestamps.as_slice()));
+        let diff = reconcile_mft_diff_with_timestamps(vol, ts, self.config.notable_file_threshold_bytes, &old_map, &new_entries, &self.root_cause, gap_ts);
+        self.seed_dirty_open_files(&new_entries);
+        // Release large in-memory maps before bulk commit re-reads the index.
+        drop(old_map);
+        drop(new_entries);
+        drop(cs_baseline.file_timestamps);
         let os_used_delta = prev_snap.map(|s| (s.free_bytes as i64) - (space.free_bytes as i64)).unwrap_or(diff.tracked_delta_bytes);
         let hidden_delta_bytes = os_used_delta - diff.tracked_delta_bytes;
         let snapshot = VolumeSnapshot {
@@ -639,6 +654,8 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             hidden_delta_bytes,
             sync_kind: SyncKind::ResyncGap,
         };
+        let folder_deltas_count = diff.folder_deltas.len();
+        let file_events_count = diff.file_events.len();
         let batch = SyncCommitBatch {
             volume_id: vol.volume_id,
             journal_id: new_journal_id,
@@ -646,19 +663,18 @@ impl<'a, B: VolumeBackend> SyncEngine<'a, B> {
             sync_ts: ts,
             upserted_frns: diff.upserted_frns,
             deleted_frns: diff.deleted_frns,
-            folder_deltas: diff.folder_deltas.clone(),
-            file_events: diff.file_events.clone(),
+            folder_deltas: diff.folder_deltas,
+            file_events: diff.file_events,
             snapshot,
         };
         self.storage.commit_sync_batch(&batch)?;
-        self.seed_dirty_open_files(&new_entries);
         Ok(SyncSummary {
             drive_letter: vol.drive_letter.clone(),
             sync_kind: SyncKind::ResyncGap,
             tracked_delta_bytes: diff.tracked_delta_bytes,
             hidden_delta_bytes,
-            folder_deltas_count: diff.folder_deltas.len(),
-            file_events_count: diff.file_events.len(),
+            folder_deltas_count,
+            file_events_count,
             cancelled_transient_count: 0,
             dirty_open_tracked: self.dirty_open_files.len(),
             estimated_entries: 0,

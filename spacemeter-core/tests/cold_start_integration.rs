@@ -167,3 +167,61 @@ fn upgraded_install_backfills_once_strictly_before_first_live_snapshot() {
     };
     assert!(!again, "backfill runs exactly once per volume");
 }
+
+#[test]
+fn fallback_without_timestamps_does_not_lock_cold_start_backfill() {
+    let dir_tmp = tempdir().unwrap();
+    let mut storage = Storage::open(dir_tmp.path().join("fallback.db")).unwrap();
+    let mut fallback_backend = build_backend();
+    fallback_backend.timestamps.clear();
+    fallback_backend.history_usn.clear();
+    let vol = {
+        let mut engine = SyncEngine::new(&fallback_backend, &mut storage, excluder(), SyncConfig::default());
+        engine.scan_baseline("C:", "vol-c".to_string(), Some(NOW)).unwrap()
+    };
+    assert!(storage.volume_needs_cold_start_backfill("C:").unwrap(), "fallback without MFT timestamps must allow later backfill");
+    let full_backend = build_backend();
+    let reconstructed = {
+        let mut engine = SyncEngine::new(&full_backend, &mut storage, excluder(), SyncConfig::default());
+        engine.backfill_cold_start_history("C:", NOW + 600).unwrap()
+    };
+    assert!(reconstructed);
+    assert!(!storage.volume_needs_cold_start_backfill("C:").unwrap());
+    let report = storage.query_interval(vol.volume_id, QueryRange::new(NOW - 365 * DAY, NOW).unwrap(), 50, 50).unwrap();
+    assert!(report.has_estimated);
+    assert_eq!(report.total_added_bytes, ((40 + 120 + 300) * MIB) as i64);
+}
+
+#[test]
+fn reconcile_gap_reconstructs_in_gap_file_timestamps_without_double_counting() {
+    let dir_tmp = tempdir().unwrap();
+    let mut storage = Storage::open(dir_tmp.path().join("gap.db")).unwrap();
+    let mut backend = build_backend();
+    let vol = {
+        let mut engine = SyncEngine::new(&backend, &mut storage, excluder(), SyncConfig::default());
+        engine.scan_baseline("C:", "vol-c".to_string(), Some(NOW)).unwrap()
+    };
+    // Advance 5 days with a wrapped USN journal and two new files created inside the gap.
+    let gap_end = NOW + 5 * DAY;
+    backend.journal.lowest_valid_usn = 500;
+    backend.journal.next_usn = 900;
+    backend.space.free_bytes -= 75 * MIB;
+    backend.entries.push(file(200, 10, "day2_drop.iso", 50));
+    backend.entries.push(file(201, 11, "day4_patch.pak", 25));
+    backend.timestamps.push(ColdStartFileMeta { frn: Frn(200), si_create_ts: NOW + 2 * DAY, fn_create_ts: NOW + 2 * DAY, last_write_ts: NOW + 2 * DAY });
+    backend.timestamps.push(ColdStartFileMeta { frn: Frn(201), si_create_ts: 1_500_000_000, fn_create_ts: NOW + 4 * DAY + 1800, last_write_ts: 1_500_000_000 });
+    let summary = {
+        let mut engine = SyncEngine::new(&backend, &mut storage, excluder(), SyncConfig::default());
+        engine.sync_volume("C:", SyncKind::Scheduled, Some(gap_end)).unwrap()
+    };
+    assert_eq!(summary.sync_kind, SyncKind::ResyncGap);
+    assert_eq!(summary.tracked_delta_bytes, (75 * MIB) as i64);
+    assert_eq!(summary.estimated_entries, 0);
+    let mid_gap = storage.query_interval(vol.volume_id, QueryRange::new(NOW + DAY, NOW + 3 * DAY).unwrap(), 50, 50).unwrap();
+    assert!(mid_gap.has_estimated);
+    assert_eq!(mid_gap.total_added_bytes, (50 * MIB) as i64);
+    assert!(mid_gap.top_files.iter().any(|f| f.file_name == "day2_drop.iso" && f.estimate_status == EstimateStatus::Estimated));
+    let full_gap = storage.query_interval(vol.volume_id, QueryRange::new(NOW + 1, gap_end).unwrap(), 50, 50).unwrap();
+    assert_eq!(full_gap.total_added_bytes, (75 * MIB) as i64);
+    assert_eq!(full_gap.resync_gaps, vec![gap_end]);
+}
