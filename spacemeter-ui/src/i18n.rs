@@ -387,7 +387,7 @@ mod tests {
         assert_ne!(en.chart_no_changed_series, vi.chart_no_changed_series);
         assert_eq!(en.btn_back_parent, "Back");
         assert_eq!(vi.btn_back_parent, "Quay lại");
-        assert_eq!(en.chart_scale_log, "Log");
+        assert_eq!(en.chart_scale_log, "Logarith");
         assert_ne!(en.chart_scale_linear, vi.chart_scale_linear);
         assert_ne!(en.chart_show_all_lines, vi.chart_show_all_lines);
         assert_ne!(en.chart_hide_all_lines, vi.chart_hide_all_lines);
