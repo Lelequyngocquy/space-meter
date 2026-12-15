@@ -27,6 +27,7 @@ use crate::timeline::{
 };
 use crate::tree_view::{view_delta_tree_panel, DeltaTreeProps, TreeSortMode};
 use crate::treemap::{view_delta_treemap_panel, DeltaTreemapProps};
+use crate::window_chrome::apply_native_window_chrome;
 use iced::clipboard;
 use iced::widget::{button, column, container, pick_list, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Font, Length, Subscription, Task, Theme};
@@ -85,6 +86,7 @@ impl fmt::Display for DriveChoice {
 /// Elm messages driving `SpaceMeterApp` state transitions.
 #[derive(Debug, Clone)]
 pub enum Message {
+    WindowOpened(iced::window::Id),
     RefreshNow,
     AutoPollTick,
     LoadingTick,
@@ -260,7 +262,11 @@ impl SpaceMeterApp {
             now_ts,
             status_notice: None,
         };
-        let task = fetch_snapshot_task(client);
+        let chrome_task = iced::window::oldest().then(|id| match id {
+            Some(win_id) => iced::window::run(win_id, |w| apply_native_window_chrome(w)).discard(),
+            None => Task::none(),
+        });
+        let task = Task::batch([chrome_task, fetch_snapshot_task(client)]);
         (app, task)
     }
 
@@ -311,11 +317,12 @@ impl SpaceMeterApp {
             ConnectionState::Error(_) => 5,
         };
         let poll = iced::time::every(Duration::from_secs(poll_secs)).map(|_| Message::AutoPollTick);
+        let opened = iced::window::open_events().map(Message::WindowOpened);
         if self.is_loading_any() {
             let anim = iced::time::every(Duration::from_millis(80)).map(|_| Message::LoadingTick);
-            Subscription::batch([poll, anim])
+            Subscription::batch([opened, poll, anim])
         } else {
-            poll
+            Subscription::batch([opened, poll])
         }
     }
 
@@ -532,6 +539,7 @@ impl SpaceMeterApp {
     /// Handles UI events and async IPC completions.
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::WindowOpened(id) => iced::window::run(id, |w| apply_native_window_chrome(w)).discard(),
             Message::RefreshNow => {
                 self.force_next_reload = true;
                 self.level_cache.clear();

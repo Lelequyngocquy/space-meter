@@ -1,9 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clap::Parser;
-use iced::{Font, Size};
+use iced::{window, Font, Size};
 use spacemeter_core::ipc::DEFAULT_PIPE_NAME;
-use spacemeter_ui::{apply_system_config_file, LaunchOptions, SpaceMeterApp};
+use spacemeter_ui::{apply_system_config_file, load_window_icon, LaunchOptions, SpaceMeterApp};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -31,13 +31,18 @@ fn main() -> iced::Result {
         return Ok(());
     }
     let options = LaunchOptions { pipe_name: cli.pipe, open_settings: cli.settings, focus_drive: cli.drive, focus_path: cli.path };
+    let window_settings = window::Settings {
+        size: Size::new(1360.0, 820.0),
+        position: window::Position::Centered,
+        icon: load_window_icon(),
+        exit_on_close_request: true,
+        ..Default::default()
+    };
     iced::application(move || SpaceMeterApp::boot(options.clone()), SpaceMeterApp::update, SpaceMeterApp::view)
         .title(SpaceMeterApp::title)
         .theme(SpaceMeterApp::theme)
         .subscription(SpaceMeterApp::subscription)
-        .window_size(Size::new(1360.0, 820.0))
-        .centered()
-        .exit_on_close_request(true)
+        .window(window_settings)
         .antialiasing(true)
         .default_font(Font::with_name("Segoe UI"))
         .run()

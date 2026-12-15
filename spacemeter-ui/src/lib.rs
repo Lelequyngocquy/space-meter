@@ -11,6 +11,7 @@ pub mod theme;
 pub mod timeline;
 pub mod tree_view;
 pub mod treemap;
+pub mod window_chrome;
 
 pub use app::{ActiveView, DriveChoice, LaunchOptions, Message, SpaceMeterApp};
 pub use elevation::{apply_system_config_file, save_system_settings_selective, ApplyOutcome, UacElevationRunner, WindowsUacElevator};
@@ -36,3 +37,4 @@ pub use tree_view::{
     build_level_rows, ChangedLevelRow, LevelBuildConfig, TreeSortMode, COMPACT_DELTA_PANEL_HEIGHT,
 };
 pub use treemap::{build_treemap_items, compute_treemap_layout, TreemapItem, TreemapRect};
+pub use window_chrome::{apply_native_window_chrome, load_window_icon};
