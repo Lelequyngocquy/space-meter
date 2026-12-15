@@ -1,6 +1,6 @@
 #define MyAppName "SpaceMeter"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 #define MyAppPublisher "SpaceMeter Contributors"
 #define MyAppURL "https://github.com/Lelequyngocquy/space-meter"

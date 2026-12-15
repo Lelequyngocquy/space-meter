@@ -1,6 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <?ifndef ProductVersion?>
-    <?define ProductVersion = "0.2.0"?>
+    <?define ProductVersion = "0.2.1"?>
   <?endif?>
   <?ifndef ReleaseDir?>
     <?define ReleaseDir = "target\release"?>
