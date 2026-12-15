@@ -33,6 +33,7 @@ const NTFS_RESERVED_MFT_RECORDS: u64 = 24;
 const NTFS_ROOT_MFT_INDEX: u64 = 5;
 const NTFS_EXTEND_MFT_INDEX: u64 = 11;
 const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+type MftVcnChunk = (u64, u64, Vec<(u64, u64)>);
 
 /// Decoded intermediate record parsed from a single NTFS MFT FILE entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -550,7 +551,7 @@ fn read_raw_mft_record_zero(handle: HANDLE, vol_data: &NTFS_VOLUME_DATA_BUFFER, 
     Ok(raw)
 }
 
-fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<(u64, u64, Vec<(u64, u64)>)> {
+fn extract_attr_data_vcn_runs(fixed_record: &[u8]) -> Vec<MftVcnChunk> {
     if fixed_record.len() < 48 || &fixed_record[0..4] != b"FILE" {
         return Vec::new();
     }
@@ -772,7 +773,7 @@ pub fn validate_mft_vcn_chunks(chunks: Vec<(u64, Vec<(u64, u64)>)>, cluster_size
 }
 
 fn validate_mft_vcn_chunks_with_spans(
-    mut chunks: Vec<(u64, u64, Vec<(u64, u64)>)>,
+    mut chunks: Vec<MftVcnChunk>,
     cluster_size: u32,
     rec_size: usize,
     mft_valid_len: u64,
