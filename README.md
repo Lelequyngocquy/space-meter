@@ -138,6 +138,7 @@ SpaceMeter/
 ├── spacemeter-cli/       # Elevated / Portable CLI for scripting, benchmarks, and JSON output
 ├── spacemeter-service/   # LocalSystem Windows Service, O(1) Watchdog, EcoQoS power-aware scheduler, read-only WAL Named Pipe server
 ├── spacemeter-ui/        # Native Fluent Dark desktop GUI built with iced (EN/VI, wgpu + tiny-skia, AI-ready log exporter)
+├── assets/               # Application logo PNG and multi-resolution Windows ICO
 └── packaging/            # Inno Setup (.iss), WiX MSI (.wxs), WinGet manifests, release packager (.ps1)
 ```
 

@@ -13,6 +13,8 @@
     Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of SpaceMeter is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="SpaceMeterIcon.ico" SourceFile="assets\spacemeter.ico" />
+    <Property Id="ARPPRODUCTICON" Value="SpaceMeterIcon.ico" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="SpaceMeter" />

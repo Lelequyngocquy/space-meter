@@ -36,6 +36,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     assert!(iss.contains(expected_ver));
     assert!(iss.contains("SpaceMeterService"));
     assert!(iss.contains("spacemeter-ui.exe"));
+    assert!(iss.contains("SetupIconFile="));
     assert!(!iss.contains("spacemeter-tray.exe"));
     assert!(iss.contains("uninstall"));
     assert!(iss.contains("{commonappdata}\\SpaceMeter"));
@@ -45,6 +46,7 @@ fn validates_packaging_manifests_readme_and_full_install_upgrade_uninstall_lifec
     assert!(wxs.contains("DelayedAutoStart=\"yes\""));
     assert!(wxs.contains("ServiceControl"));
     assert!(wxs.contains("SpaceMeterService"));
+    assert!(wxs.contains("SpaceMeterIcon.ico"));
     assert!(!wxs.contains("spacemeter-tray.exe"));
     let wg_ver = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.yaml")).unwrap();
     let wg_inst = fs::read_to_string(root.join("packaging/winget/SpaceMeter.SpaceMeter.installer.yaml")).unwrap();
